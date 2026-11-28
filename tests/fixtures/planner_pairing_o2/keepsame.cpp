@@ -1,9 +1,9 @@
 // WP-64 (R-72, ADR-0048): WP-60's spike case h9_keep_helper as it was written, a kept `static` helper in the edited file itself.
-// o2_ksame_step() inlines ksame_name() (__forceinline), whose `static O2Name ks` has no procedure of its own; the edit ksame_10
-// changes o2_ksame_mark() only. Until WP-64 the patch's `ks` was decided new and the patched caller constructed it again (ksame
-// back to 990001, ksmade 2). The planner now finds the record in o2_ksame_step(), but WP-60's patch proof does not hold: the
-// helper's source file is the edited one, so its checksum changed and nothing proves the record is still the helper's static.
-// The reload is refused (CML3207) instead of resetting the static: ksame keeps counting, ksmade stays 1, ksmark stays 1.
+// o2_ksame_step() inlines ksame_name() (__forceinline), whose `static O2Name ks` has no procedure of its own. Until WP-64 any
+// reload of this file decided the patch's `ks` new: the patched caller constructed it again (ksame back to 990001, ksmade 2). WP-60's
+// patch proof cannot hold here (the helper's source file is the edited one), so the record the planner finds in o2_ksame_step() is
+// kept by WP-57's proof instead: ksame_10 changes o2_ksame_mark() only, o2_ksame_step() is the old code and refers to `ks`, and the
+// reload applies with `ks` kept. ksame_11 edits o2_ksame_step() itself: nothing proves the record then, refused (CML3207).
 #include "o2.h"
 
 int g_ksame_value = 0;

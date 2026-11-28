@@ -234,11 +234,13 @@ min_samples = 20
 since_reload = 10
 within_s = 20
 
-# WP-64 (R-72): ksame_10 recompiles keepsame.cpp, WP-60's spike case h9_keep_helper as written: ksame_name(), a `static` helper with
-# `static O2Name ks` (__forceinline), in the edited file itself; the edit changes o2_ksame_mark() only. The planner finds the record
-# in o2_ksame_step(), but the patch proof does not hold (the helper's source file is the edited one: its checksum changed), so the
-# reload is refused with CML3207 in every cell instead of resetting `ks` (until WP-64: applied, ksame back to 990001, ksmade 2).
-# Nothing changes: ksame keeps counting, ksmade and ksmark stay 1.
+# WP-64 (R-72; scope of the review of 2779baf): ksame_10 recompiles keepsame.cpp, WP-60's spike case h9_keep_helper as written:
+# ksame_name(), a `static` helper with `static O2Name ks` (__forceinline), in the edited file itself; the edit changes
+# o2_ksame_mark() only. The planner finds the record in o2_ksame_step(); WP-60's patch proof cannot hold (the helper's source file is
+# the edited one), so the static is paired and listed for WP-57's proof (WP64-LISTED): o2_ksame_step() is the old code under the
+# plan and refers to `ks`, so the record is its object (WP64-HELPER-PROOF ... proven=1). Applied in every cell (no refusal
+# allowed): ksame keeps counting from where it was, ksmade stays 1, ksmark=10 shows the patched code runs (until WP-64: applied
+# with ksame back to 990001 and ksmade 2).
 [[step]]
 kind = "edit"
 patch = "edits/ksame_10.edit"
@@ -246,11 +248,15 @@ patch = "edits/ksame_10.edit"
 [[step]]
 kind = "reload"
 within_s = 120
-expect_error = "CML3207"
+
+[[step]]
+kind = "expect_reload_result"
+key = "patched"
+value = 1
 
 [[step]]
 kind = "expect_stdout"
-regex = "TICK n=\\d+ mark=[12] a=10\\d{4} b=20\\d{4} c=30\\d{4} parts=50\\d{4} pm=1 made=3 nest=7\\d{5} nmade=1 nmark=4 bits=80\\d{4} bsec=90\\d{4} bmade=2 bmark=1 nest2=60\\d{4} n2made=1 help=95\\d{4} hmade=1 hmark=6 r57=9[67]\\d{4} rmade=[12] rmark=[17] keep=98\\d{4} kmade=1 kmark=9 ksame=99\\d{4} ksmade=1 ksmark=1\\b"
+regex = "TICK n=\\d+ mark=[12] a=10\\d{4} b=20\\d{4} c=30\\d{4} parts=50\\d{4} pm=1 made=3 nest=7\\d{5} nmade=1 nmark=4 bits=80\\d{4} bsec=90\\d{4} bmade=2 bmark=1 nest2=60\\d{4} n2made=1 help=95\\d{4} hmade=1 hmark=6 r57=9[67]\\d{4} rmade=[12] rmark=[17] keep=98\\d{4} kmade=1 kmark=9 ksame=99\\d{4} ksmade=1 ksmark=10\\b"
 within_s = 10
 
 [[step]]
@@ -260,10 +266,33 @@ min_samples = 20
 since_reload = 10
 within_s = 20
 
-# ksame_back_11 undoes the refused edit, so that the next reload does not compile keepsame.cpp again (as r57_back_8).
+# WP-64 (R-72): ksame_11 edits o2_ksame_step() itself (n.hits += 2). Its code changed, so nothing proves that the record is the
+# helper's static: refused with CML3207 in every cell (WP64-HELPER-PROOF ... refused=1), and nothing changes (ksame keeps counting,
+# ksmade 1, ksmark 10). ksame_back_12 undoes it, so that the next reload does not compile keepsame.cpp again (as r57_back_8).
 [[step]]
 kind = "edit"
-patch = "edits/ksame_back_11.edit"
+patch = "edits/ksame_11.edit"
+
+[[step]]
+kind = "reload"
+within_s = 120
+expect_error = "CML3207"
+
+[[step]]
+kind = "expect_stdout"
+regex = "TICK n=\\d+ mark=[12] a=10\\d{4} b=20\\d{4} c=30\\d{4} parts=50\\d{4} pm=1 made=3 nest=7\\d{5} nmade=1 nmark=4 bits=80\\d{4} bsec=90\\d{4} bmade=2 bmark=1 nest2=60\\d{4} n2made=1 help=95\\d{4} hmade=1 hmark=6 r57=9[67]\\d{4} rmade=[12] rmark=[17] keep=98\\d{4} kmade=1 kmark=9 ksame=99\\d{4} ksmade=1 ksmark=10\\b"
+within_s = 10
+
+[[step]]
+kind = "expect_monotonic"
+key = "ksame"
+min_samples = 20
+since_reload = 10
+within_s = 20
+
+[[step]]
+kind = "edit"
+patch = "edits/ksame_back_12.edit"
 
 # WP-59 (R-67, ADR-0046): bits_5 recompiles bitmask.cpp (/Zc:threadSafeInit-), whose inline function o2_bits_counter() keeps
 # its two statics in ONE external bitmask, clang-cl's `??_B?1??o2_bits_counter@@YAHXZ@51`. The edit changes o2_bits_mark()

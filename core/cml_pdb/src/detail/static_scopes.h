@@ -13,12 +13,14 @@ namespace cml::pdb::detail {
 // The scopes that are open at one point of a walk over symbol records.
 class ScopeStack {
 public:
-    enum class Kind : std::uint8_t { Proc, Block, Other };
+    // InlineSite (WP-64): an S_INLINESITE / S_INLINESITE2 scope, which open() is given the site's ordinal in the walk (token)
+    // and its inlinee's id; like Other it makes a position not plain.
+    enum class Kind : std::uint8_t { Proc, Block, InlineSite, Other };
     // Deeper nesting than this is not followed (the input is untrusted): a record found there has no usable position.
     static constexpr std::size_t kMaxDepth = 64;
 
-    // `token` is the caller's name for a procedure (Kind::Proc).
-    void open(Kind kind, std::uint32_t token = 0) {
+    // `token` is the caller's name for a procedure (Kind::Proc) or an inline site (Kind::InlineSite, with its `inlinee`).
+    void open(Kind kind, std::uint32_t token = 0, std::uint32_t inlinee = 0) {
         if (frames_.size() >= kMaxDepth) {
             ++overflow_;
             return;
@@ -26,6 +28,7 @@ public:
         Frame f;
         f.kind = kind;
         f.token = token;
+        f.inlinee = inlinee;
         if (kind == Kind::Block && !frames_.empty()) {
             f.index = frames_.back().next_block++;
         }
@@ -74,10 +77,27 @@ public:
         return false;
     }
 
+    // WP-64 (R-72): the innermost inline site open inside the innermost procedure (its token, and its inlinee in `inlinee`);
+    // 0 when there is none (or no procedure is open).
+    std::uint32_t innermost_site(std::uint32_t& inlinee) const {
+        inlinee = 0;
+        for (std::size_t i = frames_.size(); i-- > 0;) {
+            if (frames_[i].kind == Kind::Proc) {
+                return 0;
+            }
+            if (frames_[i].kind == Kind::InlineSite) {
+                inlinee = frames_[i].inlinee;
+                return frames_[i].token;
+            }
+        }
+        return 0;
+    }
+
 private:
     struct Frame {
         Kind kind = Kind::Other;
         std::uint32_t token = 0;
+        std::uint32_t inlinee = 0;     // InlineSite: its inlinee's id
         std::uint32_t index = 0;       // Block: its index among its parent's blocks
         std::uint32_t next_block = 0;  // how many blocks were opened directly inside this scope so far
     };

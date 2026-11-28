@@ -25,7 +25,7 @@ W=$(cd "$W" && pwd)
 cd "$W"
 CL=("$CLANG_CL" --target=x86_64-pc-windows-msvc /O2 /Ob2 /Z7 /std:c++17 /c /GS- '-fdebug-compilation-dir=C:\wp64' "/clang:-fdebug-prefix-map=$W=C:\\wp64" /clang:-gno-codeview-command-line)
 "${CL[@]}" support.cpp /Fosupport.obj
-for c in k1_keep_header k2_keep_samefile k3_header_changed k4_own_and_helper k5_two_callers k6_not_inlined; do
+for c in k1_keep_header k2_keep_samefile k3_header_changed k4_own_and_helper k5_two_callers k6_not_inlined k7_caller_edited k8_own_static k9_template; do
   "${CL[@]}" "$c.old.cpp" "/Fo$c.old.obj"
   "${CL[@]}" "$c.new.cpp" "/Fo$c.new.obj"
   "$LLD_LINK" /DEBUG /NODEFAULTLIB /ENTRY:main /SUBSYSTEM:console '/pdbsourcepath:C:\wp64' "/OUT:$c.exe" "/PDB:$c.pdb" "/PDBALTPATH:$c.pdb" support.obj "$c.old.obj"
@@ -33,14 +33,17 @@ for c in k1_keep_header k2_keep_samefile k3_header_changed k4_own_and_helper k5_
   cp "$c.new.obj" "$HERE/$c.patch.obj"
 done
 # The fixture's own sources (tests/fixtures/planner_pairing_o2): keep.cpp before and after keep_9, keepsame.cpp before and after
-# ksame_10, each linked with fx_support.cpp, the same flags as the fixture's clang-cl cells (/O2 /Ob2).
+# ksame_10 and after ksame_11 on top of it, with the same flags as the fixture's clang-cl cells (/O2 /Ob2).
 FX="$HERE/../../../fixtures/planner_pairing_o2"
 mkdir -p fx/a
 cp "$FX"/o2.h "$FX"/keep.h "$FX"/keep.cpp "$FX"/keepsame.cpp fx/
 cp "$FX"/o2.h "$FX"/keep.h "$FX"/keep.cpp "$FX"/keepsame.cpp fx/a/
 (cd fx/a && patch -s -p1 < "$FX/edits/keep_9.edit" && patch -s -p1 < "$FX/edits/ksame_10.edit")
+mkdir -p fx/b
+cp fx/a/o2.h fx/a/keepsame.cpp fx/b/
+(cd fx/b && patch -s -p1 < "$FX/edits/ksame_11.edit")
 #   fx.exe, fx.pdb           the old image: fx_support.cpp + keep.cpp (compiland fx_keep_9.old.obj) + keepsame.cpp (fx_ksame_10.old.obj)
-#   fx_keep_9.patch.obj, fx_ksame_10.patch.obj   the patches
+#   fx_keep_9.patch.obj, fx_ksame_10.patch.obj, fx_ksame_11.patch.obj   the patches
 "${CL[@]}" fx_support.cpp /Fofx_support.obj
 "${CL[@]}" fx/keep.cpp /Fofx_keep_9.old.obj
 "${CL[@]}" fx/keepsame.cpp /Fofx_ksame_10.old.obj
@@ -50,3 +53,5 @@ cp "$FX"/o2.h "$FX"/keep.h "$FX"/keep.cpp "$FX"/keepsame.cpp fx/a/
 cp fx.exe fx.pdb "$HERE"/
 cp fx_keep_9.new.obj "$HERE/fx_keep_9.patch.obj"
 cp fx_ksame_10.new.obj "$HERE/fx_ksame_10.patch.obj"
+"${CL[@]}" fx/b/keepsame.cpp /Fofx_ksame_11.new.obj
+cp fx_ksame_11.new.obj "$HERE/fx_ksame_11.patch.obj"

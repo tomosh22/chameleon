@@ -324,6 +324,11 @@ struct InlinedOwnerStatic {
     // WP-60 (R-57, ADR-0047): the inlined helper function (not closure code) whose statics the record may be: one whose own
     // procedure holds a record of that name, or whose statics cannot be read. Empty: WP-51's closure risk.
     std::string helper;
+    // WP-64 (R-72, ADR-0048): the static is the helper's own (`?y@?1??h@@...`), the record lies in `proc`, a caller that inlined
+    // it, and the patch did not prove the helper unchanged. The proof then also needs the patch's version of `proc` to refer to
+    // the static (WP-56's check): only then does its unchanged code show that the record is the object the static stands for.
+    // A static held by several callers is listed once per caller, and every one must be proven.
+    bool inlinee_static = false;
 };
 
 struct BindPlan {

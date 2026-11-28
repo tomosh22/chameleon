@@ -18,7 +18,8 @@
 #                nested statics keep counting), bits_5 (bitmask.cpp: applied under clang-cl, the inline function's statics
 #                keep counting; cl: applied or refused), help_6 (helpers.cpp: applied in every cell, `own` keeps counting),
 #                r57_7 (r57.cpp: refused in every cell, CML3207), r57_back_8 (undoes it), keep_9 (keep.cpp: applied in every
-#                cell, `keep` keeps counting), ksame_10 (keepsame.cpp: refused in every cell, CML3207) and ksame_back_11
+#                cell, `keep` keeps counting), ksame_10 (keepsame.cpp, the caller unchanged: applied in every cell, `ksame`
+#                keeps counting), ksame_11 (keepsame.cpp, the caller edited: refused in every cell, CML3207) and ksame_back_12
 #                (undoes it); scenario
 #                tests/harness/scenarios/planner_pairing_o2.toml.
 if(MSVC)

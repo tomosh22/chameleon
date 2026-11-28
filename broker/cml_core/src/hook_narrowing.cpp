@@ -1511,21 +1511,57 @@ std::vector<Diag> prove_inlined_owner_statics(const NarrowInput& input, InlinedP
     std::size_t proven = 0;
     std::size_t refused = 0;
     std::size_t skipped = 0;  // re-decided after the listing (refused or unbound by a later step): nothing to prove
+    // WP-64 (R-72): the statics of inlined helpers, counted apart (one entry per caller that holds the record).
+    std::size_t helper_listed = 0;
+    std::size_t helper_proven = 0;
+    std::size_t helper_refused = 0;
+    NarrowInput refs_input = input;  // WP-64: WP-56's refers-to check
+    refs_input.enabled = true;
+    const Narrower refs(refs_input);
     for (const bind::InlinedOwnerStatic& s : plan.inlined_owner_statics) {
+        helper_listed += s.inlinee_static ? 1u : 0u;
         const bind::SymbolDecision* d = plan.find_decision(s.symbol);
         if (d == nullptr || d->decision != bind::DecisionKind::BindOldData || d->old_address.rva != s.record_rva) {
             CML_LOG(Trace, "WP57-OWNER-PROOF static='%s' proc='%s' skipped (no longer bound to the record at rva %s)", s.display.c_str(), s.proc.c_str(), hex(s.record_rva).c_str());
             ++skipped;
             continue;
         }
-        const std::string why = inlined_proc_verdict(input, s.proc, s.proc_rva, verdicts);
-        CML_LOG(Trace, "WP57-OWNER-PROOF static='%s' record rva=%s proc='%s' (%s) proven=%s%s%s", s.display.c_str(), hex(s.record_rva).c_str(), s.proc.c_str(), s.step.c_str(),
-                why.empty() ? "unchanged" : "refused", why.empty() ? "" : " ", why.c_str());
+        std::string why = inlined_proc_verdict(input, s.proc, s.proc_rva, verdicts);
+        if (why.empty() && s.inlinee_static) {
+            // WP-64 (R-72, ADR-0048): the record lies in a caller of the static's function. The caller's unchanged code shows whose
+            // the record is only where its patch refers to the static: it then used the record where the patch uses the static.
+            const bind::HookEntry* hook = nullptr;
+            for (const bind::HookEntry& h : plan.hooks) {
+                if (s.proc_rva != bind::kNoRva && h.old_rva == s.proc_rva) {
+                    hook = &h;
+                    break;
+                }
+            }
+            if (hook == nullptr) {
+                why = "'" + s.proc + "' has no hook to show it refers to the static";
+            } else if (!refs.refers_to(*hook, s.symbol)) {
+                why = "the patch's '" + s.proc + "' does not refer to the static, so its unchanged code does not show whose the record is";
+            }
+        }
+        CML_LOG(Trace, "%s static='%s' record rva=%s proc='%s' (%s) proven=%s%s%s", s.inlinee_static ? "WP64-HELPER-PROOF" : "WP57-OWNER-PROOF", s.display.c_str(),
+                hex(s.record_rva).c_str(), s.proc.c_str(), s.step.c_str(), why.empty() ? "unchanged" : "refused", why.empty() ? "" : " ", why.c_str());
         if (why.empty()) {
             ++proven;
+            helper_proven += s.inlinee_static ? 1u : 0u;
             continue;
         }
         ++refused;
+        if (s.inlinee_static) {
+            ++helper_refused;
+            out.push_back(Diag::make(bind::diag::kAmbiguousStatic,
+                                     "static data '" + s.display + "' (" + s.symbol + ") in " + plan.object_name + " was paired with the record '" + s.record + "' at rva " +
+                                         hex(s.record_rva) + " of '" + s.proc + "': " + s.risk + "; only an unchanged '" + s.proc +
+                                         "' that refers to the static proves the record is its static (otherwise the patch could take another object, or construct it again), and " +
+                                         why,
+                                     "Leave '" + s.proc + "' unchanged while the program runs (edit other functions of the file), define '" + s.helper +
+                                         "' in a header the edit does not touch, or hot-restart."));
+            continue;
+        }
         // WP-51's message, and why the code of the procedure does not prove the pairing.
         out.push_back(Diag::make(bind::diag::kAmbiguousStatic,
                                  "static data '" + s.display + "' (" + s.symbol + ") in " + plan.object_name + " cannot be paired with the record '" + s.record + "' at rva " +
@@ -1535,6 +1571,9 @@ std::vector<Diag> prove_inlined_owner_statics(const NarrowInput& input, InlinedP
                                  "Leave '" + s.proc + "' unchanged while the program runs (edit other functions of the file), rename the static, or hot-restart."));
     }
     CML_LOG(Info, "WP57-OWNER object=%s listed=%zu proven=%zu refused=%zu skipped=%zu", plan.object_name.c_str(), plan.inlined_owner_statics.size(), proven, refused, skipped);
+    if (helper_listed != 0) {
+        CML_LOG(Info, "WP64-HELPER-PROOF object=%s listed=%zu proven=%zu refused=%zu", plan.object_name.c_str(), helper_listed, helper_proven, helper_refused);
+    }
     return out;
 }
 

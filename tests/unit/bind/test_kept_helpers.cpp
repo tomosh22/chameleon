@@ -26,10 +26,14 @@
 #include "cml/pdb/index.h"
 #include "cml/pe/pe.h"
 #include "doctest.h"
+#include "synth.h"
+#include "worlds.h"
+#include "../pdb/type_builder.h"
 
 using namespace cml;
 using namespace cml::core;
 using namespace cml::core::bind;
+using namespace cml_bind_test;
 
 namespace {
 
@@ -63,7 +67,8 @@ struct Case {
     std::vector<Diag> owner_proof;   // WP-57 / WP-60
 
     // `image_name`: the old image's name when it is not the case's (the fixture's two files share fx.exe).
-    explicit Case(const std::string& n, const std::string& image_name = {}) : name(n) {
+    // `compiland`: the old compiland's case name when it is not the case's (ksame_11 is planned against keepsame.cpp's).
+    explicit Case(const std::string& n, const std::string& image_name = {}, const std::string& compiland = {}) : name(n) {
         const std::string old = image_name.empty() ? n : image_name;
         auto p = pdb::PdbIndex::open_pdb(path_of(old + ".pdb"));
         REQUIRE_MESSAGE(p.has_value(), p.error().message);
@@ -82,7 +87,7 @@ struct Case {
         in.module_pdb = pdb.get();
         in.module_name = old + ".exe";
         in.module_base = 0x140000000ull;
-        in.compiland = n + ".old.obj";
+        in.compiland = (compiland.empty() ? n : compiland) + ".old.obj";
         in.prove_inlined_owners = true;
         BindPlan partial;
         auto r = plan_bind(in, &plan_errors, &partial);
@@ -136,104 +141,309 @@ struct Case {
     }
 };
 
-// The plan refuses the helper's static with WP-64's CML3207, naming `why`.
-void check_refused(const Case& c, const std::string& why) {
+// The plan refuses the helper's static `symbol` with WP-64's CML3207, naming `why`.
+void check_refused(const Case& c, const std::string& why, const std::string& symbol = kHelperY, const std::string& helper = "kh") {
     CAPTURE(c.name);
     const std::string all = c.errors();
     CAPTURE(all);
     CHECK_FALSE(c.planned);
     const Diag* found = nullptr;
     for (const Diag& d : c.plan_errors) {
-        if (contains(d.message, kHelperY)) {
+        if (contains(d.message, symbol)) {
             found = &d;
             break;
         }
     }
     REQUIRE(found != nullptr);
     CHECK(found->id() == "CML3207");
-    CHECK(contains(found->message, "has no record in a procedure of 'kh'"));
+    CHECK(contains(found->message, "has no record in a procedure of '" + helper + "'"));
     CHECK(contains(found->message, "as a new static the patch would construct it again"));
     CHECK(contains(found->message, why));
-    CHECK(contains(found->what_to_do, "Leave the helper's source file unchanged while the program runs"));
-    CHECK(c.decision(kHelperY).decision == DecisionKind::PatchNewData);
+    CHECK(contains(found->what_to_do, "Leave the helper's source file and its callers unchanged while the program runs"));
+    CHECK(c.decision(symbol).decision == DecisionKind::PatchNewData);
 }
 
-}  // namespace
-
-TEST_CASE("WP-64 (R-72): a kept helper from an unchanged header keeps its static (k1, WP-60's h9_keep_helper)") {
-    const Case c("k1_keep_header");
+// Bound to the record of `proc` by WP-60's patch proof: not listed, nothing refused.
+void check_bound_by_patch(const Case& c, const std::string& symbol, const std::string& proc, const std::string& record = "y") {
+    CAPTURE(c.name);
     const std::string all = c.errors();
     CAPTURE(all);
     REQUIRE(c.planned);
-    const SymbolDecision& y = c.decision(kHelperY);
-    CHECK(y.decision == DecisionKind::BindOldData);
-    CHECK(y.source == BindSource::CompilandHelper);
-    CHECK(y.old_address.rva == c.record_rva("f"));
-    const SymbolDecision& guard = c.decision(kHelperGuard);
-    CHECK(guard.decision == DecisionKind::BindOldData);
+    const SymbolDecision& d = c.decision(symbol);
+    CHECK(d.decision == DecisionKind::BindOldData);
+    CHECK(d.source == BindSource::CompilandHelper);
+    CHECK(d.old_address.rva == c.record_rva(proc, record));
+    for (const InlinedOwnerStatic& s : c.plan.inlined_owner_statics) {
+        CHECK_FALSE(s.symbol == symbol);
+    }
     CHECK(c.owner_proof.empty());
     CHECK(c.lambda_proof.empty());
 }
 
-TEST_CASE("WP-64 (R-72): a helper in the edited file is not proven: refused instead of reset (k2, WP-60's h9_keep_helper)") {
-    // WP-60's spike case as it was written: `static Obj& kh()` in the file whose g is edited. The record `y` of f is found, but the
-    // helper's source file is the edited one: its checksum changed, so nothing proves the record is still kh's static.
-    const Case c("k2_keep_samefile");
-    check_refused(c, "the record 'y' at rva ");
-    check_refused(c, "of 'f' (rva ");
-    check_refused(c, "the patch does not prove it unchanged (its source file changed");
+// Paired with the record of `procs` and listed once per procedure for WP-57's proof (`inlinee_static`); `proven`: the proof
+// keeps it, else it refuses it with CML3207 naming `why`.
+void check_by_code(const Case& c, const std::string& symbol, const std::vector<std::string>& procs, bool proven, const std::string& why = {},
+                   const std::string& record = "y") {
+    CAPTURE(c.name);
+    const std::string all = c.errors();
+    CAPTURE(all);
+    REQUIRE(c.planned);
+    const SymbolDecision& d = c.decision(symbol);
+    CHECK(d.decision == DecisionKind::BindOldData);
+    CHECK(d.source == BindSource::CompilandHelper);
+    CHECK(d.old_address.rva == c.record_rva(procs.front(), record));
+    std::vector<std::string> listed;
+    for (const InlinedOwnerStatic& s : c.plan.inlined_owner_statics) {
+        if (s.symbol == symbol) {
+            CHECK(s.inlinee_static);
+            CHECK(s.step == "WP-64");
+            CHECK(s.record_rva == d.old_address.rva);
+            CHECK(contains(s.risk, "which has no procedure of its own, and the patch does not prove it unchanged ("));
+            listed.push_back(s.proc);
+        }
+    }
+    std::sort(listed.begin(), listed.end());
+    std::vector<std::string> want = procs;
+    std::sort(want.begin(), want.end());
+    CHECK(listed == want);
+    if (proven) {
+        const std::string proof = c.owner_proof.empty() ? std::string() : c.owner_proof.front().message;
+        CAPTURE(proof);
+        CHECK(c.owner_proof.empty());
+        return;
+    }
+    REQUIRE(c.owner_proof.size() >= 1);
+    const Diag& r = c.owner_proof.front();
+    CAPTURE(r.message);
+    CHECK(r.id() == "CML3207");
+    CHECK(contains(r.message, "static data '"));
+    CHECK(contains(r.message, "that refers to the static proves the record is its static"));
+    CHECK(contains(r.message, why));
+    CHECK(contains(r.what_to_do, "unchanged while the program runs (edit other functions of the file)"));
 }
 
-TEST_CASE("WP-64 (R-72): a helper from a header whose content changed is not proven (k3)") {
+}  // namespace
+
+TEST_CASE("WP-64 (R-72): a kept helper from an unchanged header keeps its static by the patch proof (k1)") {
+    const Case c("k1_keep_header");
+    check_bound_by_patch(c, kHelperY, "f");
+    CHECK(c.decision(kHelperGuard).decision == DecisionKind::BindOldData);  // clang-cl: placed by pass C from the layout
+}
+
+TEST_CASE("WP-64 (R-72): a helper in the edited file keeps its static while its caller is unchanged (k2, WP-60's h9_keep_helper)") {
+    // WP-60's spike case as written: `static Obj& kh()` in the file whose g is edited. The patch proof fails (the helper's source
+    // file changed), and f, which holds the record, is the old code and refers to kh's static: WP-57's proof keeps it.
+    const Case c("k2_keep_samefile");
+    check_by_code(c, kHelperY, {"f"}, true);
+    CHECK(c.decision(kHelperGuard).decision == DecisionKind::BindOldData);
+}
+
+TEST_CASE("WP-64 (R-72, review of 2779baf): a helper in the edited file whose caller is edited too is refused (k7)") {
+    const Case c("k7_caller_edited");
+    check_by_code(c, kHelperY, {"f"}, false, "the code of 'f' changed");
+}
+
+TEST_CASE("WP-64 (R-72): a helper from a header whose content changed: the caller's code changed with it, refused (k3)") {
     const Case c("k3_header_changed");
-    check_refused(c, "its source file changed (the checksums its inlinee lines name differ)");
+    check_by_code(c, kHelperY, {"f"}, false, "the code of 'f' changed");
+    CHECK(contains(c.plan.inlined_owner_statics.front().risk, "its source file changed (the checksums its inlinee lines name differ)"));
 }
 
 TEST_CASE("WP-64 (R-72): a caller with an own static of the name holds two records: refused (k4)") {
     // f's own `y` and kh's `y` are both plain records `y` of f: which one is kh's cannot be told.
     const Case c("k4_own_and_helper");
-    check_refused(c, "'f' holds 2 records 'y' (its own statics and those of what it inlined are recorded alike)");
+    check_refused(c, "'f' holds records 'y' at 2 addresses (its own statics and those of what it inlined are recorded alike)");
 }
 
-TEST_CASE("WP-64 (R-72): a helper inlined into two callers of the patch is not proven (k5)") {
-    // The old image records kh's `y` in f and in k at one address; the patch records it in both as well, and WP-60's proof needs
-    // the one procedure of the patch that declares the static (an accepted limitation, docs/wp/WP-64.md).
+TEST_CASE("WP-64 (R-72): a helper inlined into two callers is kept when both are unchanged (k5)") {
+    // The old image records kh's `y` in f and in k at one address; the patch records it in both as well, so WP-60's proof (one
+    // patch procedure that declares the static) does not hold, and both callers are listed: both are the old code.
     const Case c("k5_two_callers");
     CHECK(c.record_rva("f") == c.record_rva("k"));
-    check_refused(c, "several procedure records of the patch declare the static");
+    check_by_code(c, kHelperY, {"f", "k"}, true);
+    CHECK(contains(c.plan.inlined_owner_statics.front().risk, "several procedure records of the patch declare the static"));
 }
 
-TEST_CASE("WP-64 (R-72): a helper the patch no longer inlines is not proven (k6)") {
-    // The patch takes kh's address and calls it through a pointer: its static is declared in kh's own procedure, which does not
-    // inline kh.
+TEST_CASE("WP-64 (R-72): a helper the patch no longer inlines: the caller changed, refused (k6)") {
+    // The patch takes kh's address and calls it through a pointer: its static is declared in kh's own procedure.
     const Case c("k6_not_inlined");
-    check_refused(c, "the patch's function no longer inlines it");
+    check_by_code(c, kHelperY, {"f"}, false, "the code of 'f' changed");
+    CHECK(contains(c.plan.inlined_owner_statics.front().risk, "the patch's function no longer inlines it"));
 }
 
-TEST_CASE("WP-64 (R-72): the fixture's step keep_9 binds `ky`, ksame_10 is refused (planner_pairing_o2, clang 18)") {
+TEST_CASE("WP-64 (R-72, review of 2779baf, finding 1): a caller with an own guarded static next to the helper's binds both (k8)") {
+    // f's own `static Obj z` (its record and, under cl, its `$TSS0` sit in f) next to kh's `y` from the unchanged keep.h: one
+    // address of `y` in f, and the patch's f records `y` at one address, so the patch proof binds it; z pairs as f's own.
+    const Case c("k8_own_static");
+    check_bound_by_patch(c, kHelperY, "f");
+    CHECK(c.decision("?z@?1??f@@YAXPEAHH@Z@4UObj@@A").decision == DecisionKind::BindOldData);
+}
+
+TEST_CASE("WP-64 (R-72, review of 2779baf, finding 4): a static function template's static is found although its inlinee is named `kt`") {
+    // clang 18 names the inlinee of `kt<1>` `kt` (LF_FUNC_ID without template arguments), the static's display `kt<1>::y`: they
+    // are compared without template arguments, and the unique-candidate and scope checks stand.
+    const Case c("k9_template");
+    check_bound_by_patch(c, "?y@?1???$kt@$00@@YAAEAUObj@@XZ@4U1@A", "f");
+}
+
+TEST_CASE("WP-64 (R-72): the fixture's steps keep_9 and ksame_10 keep their statics, ksame_11 is refused (planner_pairing_o2, clang 18)") {
     // tests/fixtures/planner_pairing_o2's keep.cpp and keepsame.cpp, compiled as the fixture's clang-cl cells compile them, the
     // edits applied as the scenario applies them; both files are compilands of one old image, as in the fixture.
-    SUBCASE("keep_9: keep_name() from the unchanged keep.h: `ky` and its guard are bound, nothing is refused") {
+    const char* const ks = "?ks@?1??ksame_name@@YAAEAUO2Name@@XZ@4U2@A";
+    SUBCASE("keep_9: keep_name() from the unchanged keep.h: `ky` and its guard are bound by the patch proof") {
         const Case c("fx_keep_9", "fx");
-        const std::string all = c.errors();
-        CAPTURE(all);
-        REQUIRE(c.planned);
-        const SymbolDecision& ky = c.decision("?ky@?1??keep_name@@YAAEAUO2Name@@XZ@4U2@A");
-        CHECK(ky.decision == DecisionKind::BindOldData);
-        CHECK(ky.source == BindSource::CompilandHelper);
-        CHECK(ky.old_address.rva == c.record_rva("o2_keep_step", "ky"));
+        check_bound_by_patch(c, "?ky@?1??keep_name@@YAAEAUO2Name@@XZ@4U2@A", "o2_keep_step", "ky");
         CHECK(c.decision("?$TSS0@?1??keep_name@@YAAEAUO2Name@@XZ@4HA").decision == DecisionKind::BindOldData);
-        CHECK(c.owner_proof.empty());
     }
-    SUBCASE("ksame_10: ksame_name() in the edited keepsame.cpp: refused (CML3207), `ks` is never constructed again") {
+    SUBCASE("ksame_10: ksame_name() in the edited keepsame.cpp, o2_ksame_step() unchanged: `ks` kept by the caller's code") {
         const Case c("fx_ksame_10", "fx");
-        const std::string all = c.errors();
-        CAPTURE(all);
-        CHECK_FALSE(c.planned);
-        REQUIRE_FALSE(c.plan_errors.empty());
-        CHECK(c.plan_errors.front().id() == "CML3207");
-        CHECK(contains(c.plan_errors.front().message, "static data 'ksame_name::ks'"));
-        CHECK(contains(c.plan_errors.front().message, "of 'o2_ksame_step' (rva "));
-        CHECK(contains(c.plan_errors.front().message, "its source file changed"));
+        check_by_code(c, ks, {"o2_ksame_step"}, true, {}, "ks");
+        CHECK(c.decision("?$TSS0@?1??ksame_name@@YAAEAUO2Name@@XZ@4HA").decision == DecisionKind::BindOldData);
     }
+    SUBCASE("ksame_11: o2_ksame_step() itself edited: refused (CML3207), `ks` is never constructed again") {
+        const Case c("fx_ksame_11", "fx", "fx_ksame_10");
+        check_by_code(c, ks, {"o2_ksame_step"}, false, "the code of 'o2_ksame_step' changed", "ks");
+    }
+}
+
+// ---- synthetic PDBs: cl's shape (finding 1) and the evidence a static needs (findings 2, 3) ---------------------------------
+
+namespace {
+
+tp::Bytes site(std::uint32_t inlinee) {
+    tp::Bytes b;
+    tp::put32(b, 0);  // parent
+    tp::put32(b, 0);  // end
+    tp::put32(b, inlinee);
+    b.push_back(0x0B);  // annotations
+    b.push_back(0x04);
+    return b;
+}
+
+struct Synth {
+    SynthWorld w = basic_world(false);
+    tp::TypeSet tpi;
+    std::uint32_t args = 0;
+    std::uint32_t fn_void = 0;
+    std::uint32_t fn_int = 0;
+    std::uint32_t kh = 0;  // LF_FUNC_ID of `int kh()`
+
+    Synth() {
+        args = tpi.add(tp::kLfArgList, tp::lf_arglist({}));
+        fn_void = tpi.add(tp::kLfProcedure, tp::lf_procedure(tp::kTVoid, args, 0));
+        fn_int = tpi.add(tp::kLfProcedure, tp::lf_procedure(tp::kTInt, args, 0));
+        kh = w.spec.ipi.record(tp::kLfFuncId, tp::lf_func_id(fn_int, "kh"));
+    }
+    tp::Records& r() { return w.tu().symbols; }
+    // Plans `statics` (name, .bss offset) of the patch, with the flag, as the pipeline does; the errors go to `errors`.
+    BindPlan plan(const std::vector<std::pair<std::string, std::uint32_t>>& statics, std::vector<Diag>* errors) {
+        tpi.add_to(w.spec.tpi);
+        w.open();
+        SynthObj o;
+        const std::int32_t bss = static_cast<std::int32_t>(o.section(".bss", kData, 0x80));
+        for (const auto& [name, offset] : statics) {
+            o.symbol(name, offset, bss, false, false);
+        }
+        Built b = o.build();
+        PlanInput in = w.input(b);
+        in.prove_inlined_owners = true;
+        BindPlan partial;
+        auto res = plan_bind(in, errors, &partial);
+        return res.has_value() ? std::move(*res) : std::move(partial);
+    }
+};
+
+const char* const kSynY = "?y@?1??kh@@YAHXZ@4HA";
+const char* const kSynGuard = "?$TSS0@?1??kh@@YAHXZ@4HA";
+
+std::string all_of(const std::vector<Diag>& errors) {
+    std::string out;
+    for (const Diag& d : errors) {
+        out += d.id() + ": " + d.message + "\n";
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("WP-64 (R-72, review of 2779baf, finding 1): cl's guard of the helper's static is the `$TSS0` of its inline site") {
+    // cl's shape: f has its own thread-safe static `z` and its `$TSS0` (.data 0x20, 0x28), and inlined kh, whose `y` and `$TSS0`
+    // sit inside kh's inline site (0x30, 0x38). Both guards are named `$TSS0`: the helper's is the one in the inline site of `y`.
+    // (The synthetic patch has no debug records, so the patch proof cannot hold: `y` is listed for f's code.)
+    Synth s;
+    s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+    s.r().data(0x110C, "z", SynthWorld::kDataSec, 0x20);
+    s.r().data(0x110C, "$TSS0", SynthWorld::kDataSec, 0x28);
+    s.r().add(0x114D, site(s.kh));
+    s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+    s.r().data(0x110C, "$TSS0", SynthWorld::kDataSec, 0x38);
+    s.r().add(0x114E, tp::Bytes());
+    s.r().end();
+    std::vector<Diag> errors;
+    const BindPlan p = s.plan({{"?z@?1??f@@YAXXZ@4HA", 0x20}, {"?$TSS0@?1??f@@YAXXZ@4HA", 0x28}, {kSynY, 0x30}, {kSynGuard, 0x38}}, &errors);
+    const std::string all = all_of(errors);
+    CAPTURE(all);
+    const SymbolDecision* y = p.find_decision(kSynY);
+    REQUIRE(y != nullptr);
+    CHECK(y->decision == DecisionKind::BindOldData);
+    CHECK(y->old_address.rva == 0x3030);
+    const SymbolDecision* guard = p.find_decision(kSynGuard);
+    REQUIRE(guard != nullptr);
+    CHECK(guard->decision == DecisionKind::BindOldData);
+    CHECK(guard->old_address.rva == 0x3038);
+    CHECK_FALSE(contains(all, kSynY));
+    CHECK_FALSE(contains(all, kSynGuard));
+}
+
+TEST_CASE("WP-64 (R-72, review of 2779baf, finding 1): a helper's static outside every inline site gives cl's guard no record: refused") {
+    Synth s;
+    s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+    s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+    s.r().data(0x110C, "$TSS0", SynthWorld::kDataSec, 0x38);
+    s.r().add(0x114D, site(s.kh));
+    s.r().add(0x114E, tp::Bytes());
+    s.r().end();
+    std::vector<Diag> errors;
+    const BindPlan p = s.plan({{kSynY, 0x30}, {kSynGuard, 0x38}}, &errors);
+    const std::string all = all_of(errors);
+    CAPTURE(all);
+    CHECK(contains(all, "CML3600: the guard variable"));
+    CHECK(contains(all, "is not inside an inline site of the helper"));
+    CHECK(p.find_decision(kSynGuard)->decision == DecisionKind::PatchNewData);
+}
+
+TEST_CASE("WP-64 (R-72, review of 2779baf, finding 2): unreadable inline sites alone do not make a new function's static unsure") {
+    // A brand-new function `kh` (no procedure, no inline site names it) with `static int y`; the old `f` holds an unrelated `y` and
+    // inline sites that cannot be read. The patch does not record `y` in f (it has no debug records at all): new, as before.
+    Synth s;
+    s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+    s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+    s.r().add(0x114D, site(0x1FFF));  // an inlinee id that is not in the IPI
+    s.r().add(0x114E, tp::Bytes());
+    s.r().end();
+    std::vector<Diag> errors;
+    const BindPlan p = s.plan({{kSynY, 0x40}}, &errors);
+    const std::string all = all_of(errors);
+    CAPTURE(all);
+    CHECK_FALSE(contains(all, kSynY));
+    CHECK(p.find_decision(kSynY)->decision == DecisionKind::PatchNewData);
+    CHECK(contains(p.find_decision(kSynY)->reason, "has no record in compiland"));
+}
+
+TEST_CASE("WP-64 (R-72, review of 2779baf, finding 3): a procedure of the function's name whose signature cannot be read is its own") {
+    // `kh` has a procedure whose type cannot be read: it may be kh's out-of-line copy, which records kh's statics; new, as before.
+    Synth s;
+    s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, 0x7777);
+    s.r().end();
+    s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+    s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+    s.r().add(0x114D, site(s.kh));
+    s.r().add(0x114E, tp::Bytes());
+    s.r().end();
+    std::vector<Diag> errors;
+    const BindPlan p = s.plan({{kSynY, 0x30}}, &errors);
+    const std::string all = all_of(errors);
+    CAPTURE(all);
+    CHECK_FALSE(contains(all, kSynY));
+    CHECK(p.find_decision(kSynY)->decision == DecisionKind::PatchNewData);
 }
