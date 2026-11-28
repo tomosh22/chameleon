@@ -21,6 +21,7 @@
 
 #include "cml/coff/coff.h"
 #include "cml/core/bind_diag_ids.h"
+#include "cml/core/bind_names.h"
 #include "cml/core/bind_plan.h"
 #include "cml/core/hook_narrowing.h"
 #include "cml/pdb/index.h"
@@ -156,7 +157,7 @@ void check_refused(const Case& c, const std::string& why, const std::string& sym
     }
     REQUIRE(found != nullptr);
     CHECK(found->id() == "CML3207");
-    CHECK(contains(found->message, "and its function '" + helper + "' has no procedure of its own there"));
+    CHECK(contains(found->message, "and its function '" + helper + "' could not be shown to have a procedure of its own there"));
     CHECK(contains(found->message, "as a new static the patch would construct it again"));
     CHECK(contains(found->message, why));
     CHECK(contains(found->what_to_do, "Leave the helper's source file and its callers unchanged while the program runs"));
@@ -199,7 +200,7 @@ void check_by_code(const Case& c, const std::string& symbol, const std::vector<s
             CHECK(s.step == "WP-64");
             CHECK(s.record_rva == d.old_address.rva);
             CHECK(contains(s.risk, "holds a record '" + record + "' of the static's name, and '"));
-            CHECK(contains(s.risk, "' has no procedure of its own there, and the patch does not prove the record is the static ("));
+            CHECK(contains(s.risk, "' could not be shown to have a procedure of its own there, and the patch does not prove the record is the static ("));
             listed.push_back(s.proc);
         }
     }
@@ -652,6 +653,114 @@ TEST_CASE("WP-64 (R-72, delta review of 5a29f8c, finding 4): cl's guard is not t
     CHECK(contains(all, "its scope also holds"));
     CHECK(p.find_decision(kSynGuard)->decision == DecisionKind::PatchNewData);
     CHECK(p.find_decision(z)->decision == DecisionKind::PatchNewData);
+}
+
+TEST_CASE("WP-64 (R-72, review of e62324d, finding 3): an internal function the patch inlined everywhere has a procedure of its own") {
+    // The old image has `kh` out of line, the only procedure of its name, with a readable signature; the patch defines no function
+    // of that name (it inlined kh everywhere), and f holds an unrelated `y`. kh's new `y` is new, as on main.
+    Synth s;
+    s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, s.fn_int);
+    s.r().end();
+    s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+    s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+    s.r().end();
+    std::vector<Diag> errors;
+    const BindPlan p = s.plan({{kSynY, 0x40}}, &errors);
+    const std::string all = all_of(errors);
+    CAPTURE(all);
+    CHECK_FALSE(contains(all, kSynY));
+    CHECK(p.inlined_owner_statics.empty());
+    CHECK(p.find_decision(kSynY)->decision == DecisionKind::PatchNewData);
+    CHECK(contains(p.find_decision(kSynY)->reason, "has no record in compiland"));
+}
+
+TEST_CASE("WP-64 (R-72, review of e62324d, finding 3): two old procedures of the name, or a patch function of it, prove nothing") {
+    SUBCASE("two old procedures `kh` (overloads)") {
+        const auto build = [](Synth& s) {
+            s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, s.fn_int);
+            s.r().end();
+            s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0xA0, 0x10, 0, s.fn_void);
+            s.r().end();
+            s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+            s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+            s.r().end();
+        };
+        Synth a;
+        Synth b;
+        build(a);
+        build(b);
+        check_fail_closed(a, b, {{kSynY, 0x40}}, kSynY, "'f' (rva 0x1060) holds a record 'y'");
+    }
+    SUBCASE("the patch defines another function of the name (an overload `void kh()`)") {
+        const auto build = [](Synth& s) {
+            s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, s.fn_int);
+            s.r().end();
+            s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+            s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+            s.r().end();
+            s.patch_function = "?kh@@YAXXZ";
+        };
+        Synth a;
+        Synth b;
+        build(a);
+        build(b);
+        check_fail_closed(a, b, {{kSynY, 0x40}}, kSynY, "'f' (rva 0x1060) holds a record 'y'");
+    }
+}
+
+TEST_CASE("WP-64 (R-72, review of e62324d, finding 1): a function named with a closure is its own only by its exact public name") {
+    // kt<lambda_1>'s static; the old image's only procedure of the canonical name `kt<<lambda>>` is kt<lambda_2>'s out-of-line copy
+    // (the canonical names collapse lambda numbers). Neither its signature nor "the only procedure of the name" proves it kt<lambda_1>'s:
+    // the static is never new (listed or refused), so kt<lambda_1>'s running `y` in f is not reset.
+    const std::string y = "?y@?1???$kt@V<lambda_1>@@@@YAHXZ@4HA";
+    const auto build = [](Synth& s) {
+        s.r().proc(0x110F, "kt<<lambda_2>>", SynthWorld::kTextSec, 0x90, 0x10, 0, s.fn_int);
+        s.r().end();
+        s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+        s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+        s.r().end();
+    };
+    Synth a;
+    Synth b;
+    build(a);
+    build(b);
+    check_fail_closed(a, b, {{y, 0x40}}, y, "'f' (rva 0x1060) holds a record 'y'");
+}
+
+TEST_CASE("WP-64 (R-72, review of e62324d, finding 2): cl's C static `?counter@?1??next@@9@9` of an existing C function is new") {
+    // cl decorates a C function-local static with the scope encoding `9` (C linkage); its function is `next`, found by its name as
+    // clang-cl's `next.counter` is. `other` holds a `counter` of its own: the new static stays new, as on main.
+    Synth s;
+    s.r().proc(0x1110, "next", SynthWorld::kTextSec, 0x50, 0x10, 0, 0x7777);  // (its type unread: only its C name identifies it)
+    s.r().end();
+    s.r().proc(0x1110, "other", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+    s.r().data(0x110C, "counter", SynthWorld::kDataSec, 0x30);
+    s.r().end();
+    std::vector<Diag> errors;
+    const std::string counter = "?counter@?1??next@@9@9";
+    const BindPlan p = s.plan({{counter, 0x40}}, &errors);
+    const std::string all = all_of(errors);
+    CAPTURE(all);
+    CHECK_FALSE(contains(all, counter));
+    CHECK(p.find_decision(counter)->decision == DecisionKind::PatchNewData);
+}
+
+TEST_CASE("WP-64 (R-72, review of e62324d, nit 4): a record already paired with another static is not listed for a second one") {
+    // f's own `y` pairs with its record; a new function `kh`'s `y` (no procedure) would be listed for the same record: refused
+    // early, naming the pairing that stands, which stays bound.
+    Synth s;
+    s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+    s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+    s.r().end();
+    std::vector<Diag> errors;
+    const std::string own = "?y@?1??f@@YAXXZ@4HA";
+    const BindPlan p = s.plan({{own, 0x30}, {kSynY, 0x40}}, &errors);
+    const std::string all = all_of(errors);
+    CAPTURE(all);
+    CHECK(contains(all, std::string("CML3207: static data 'kh::y' (") + kSynY));
+    CHECK(contains(all, "the record is already paired with"));
+    CHECK(p.find_decision(kSynY)->decision == DecisionKind::PatchNewData);
+    CHECK(p.find_decision(own)->decision == DecisionKind::BindOldData);
 }
 
 // ---- R-76 (known defects, not WP-64's: filed for the next wave) ------------------------------------------------------------

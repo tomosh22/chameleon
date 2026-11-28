@@ -894,6 +894,9 @@ private:
     std::map<std::uint32_t, std::vector<std::uint32_t>> wp64_holders_;  // a paired helper static -> the old procedures holding its record
     std::unordered_map<std::string, std::vector<std::uint32_t>> procs_by_canonical_;  // comp_norm(proc).canonical -> procedures (WP-64)
     bool procs_by_canonical_indexed_ = false;
+    std::unordered_map<std::string, std::uint32_t> patch_functions_by_identity_;  // the patch's functions by written-out decorated name
+    std::unordered_map<std::string, std::vector<std::uint32_t>> patch_functions_by_canonical_;  // ... and by canonical display name
+    bool patch_functions_indexed_ = false;
     std::size_t wp64_looked_ = 0;   // statics whose function's inline sites in a caller hold a record of their name
     std::size_t wp64_bound_ = 0;    // ... paired with that record, proven by the patch
     std::size_t wp64_listed_ = 0;   // ... paired and listed for the proof by the callers' code
@@ -2168,9 +2171,11 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
     const std::string wanted = canonical_lambda_names(normalized_pdb_name(function));
     const std::string wanted_last = last_component(without_template_args(wanted));
     // The static's own function, exactly: its decorated name as the static's scope spells it, with every name back-reference
-    // written out (local_scope_key's `rest` without the storage class: `?y@?1??h@@YAHH@Z@4HA` -> `?h@@YAHH@Z`). A C static
-    // (`h.y`) names its function by name alone, which in C is its identity.
-    const bool c_static = !sy.name.empty() && sy.name[0] != '?';
+    // written out (local_scope_key's `rest` without the storage class: `?y@?1??h@@YAHH@Z@4HA` -> `?h@@YAHH@Z`). A C static names
+    // its function by name alone, which in C is its identity: clang-cl spells it `h.y`, cl `?y@?1??h@@9@9` (review of e62324d,
+    // finding 2: C linkage, scope encoding `9`).
+    const bool cl_c_static = sy.name.size() > 5 && sy.name[0] == '?' && sy.name.compare(sy.name.size() - 5, 5, "@@9@9") == 0;
+    const bool c_static = (!sy.name.empty() && sy.name[0] != '?') || cl_c_static;
     std::string identity;
     if (!c_static) {
         const std::optional<LocalScopeKey> key = local_scope_key(sy.name, false);
@@ -2178,6 +2183,9 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
             identity = key->rest.substr(0, key->rest.size() - 2);
         }
     }
+    // (Review of e62324d, finding 1) The canonical names collapse lambda numbers (`kt<<lambda_1>>` and `kt<<lambda_2>>` are both
+    // `kt<<lambda>>`), so where the function's name holds a closure only its exact public name proves a procedure its own.
+    const bool lambda_named = function.find("<lambda") != std::string::npos;
     if (!procs_by_canonical_indexed_) {
         procs_by_canonical_indexed_ = true;
         for (std::uint32_t i = 0; i < comp_syms_.size(); ++i) {
@@ -2186,17 +2194,38 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
             }
         }
     }
-    // An old procedure of exactly that identity (looked for among the procedures of the function's name): one whose public name is
-    // the identity, or whose readable signature is the signature of the patch's own procedure of that identity. Name alone, or a
-    // signature of some overload, proves nothing. With one, the static's function had a procedure that static_candidates looked in
-    // (and found no record of the name): WP-64 does not act.
+    if (!patch_functions_indexed_) {
+        // (Nit 5) The patch's defined functions, once: by their decorated names written out, and by their canonical display names.
+        patch_functions_indexed_ = true;
+        for (std::uint32_t k = 0; k < syms_.size(); ++k) {
+            const Sym& f = syms_[k];
+            if (f.defined && f.dec.type == SymbolType::Function && f.dec.section != 0) {
+                if (const std::optional<std::string> resolved = resolved_decorated_name(f.name)) {
+                    patch_functions_by_identity_.emplace(*resolved, k);
+                }
+                patch_functions_by_canonical_[canonical_lambda_names(normalized_pdb_name(f.dec.display))].push_back(k);
+            }
+        }
+    }
+    // An old procedure of exactly that identity (looked for among the procedures of the function's name):
+    //  - its public name is the identity;
+    //  - or its readable signature is the signature of the patch's own procedure of that identity (not for a closure's name);
+    //  - or (finding 3: an internal function the patch inlined everywhere) the patch has no procedure of the identity, and it is
+    //    the only old procedure of that name, its signature is readable, the patch defines no function of that name, and the
+    //    name holds no closure.
+    // Name alone, or a signature of some overload, proves nothing. With one, the static's function had a procedure that
+    // static_candidates looked in (and found no record of the name): WP-64 does not act.
     std::vector<std::uint32_t> named_procs;
     if (const auto it = procs_by_canonical_.find(wanted); it != procs_by_canonical_.end()) {
         named_procs = it->second;
     }
-    std::string own;
-    bool patch_signature_read = false;
+    const auto patch_own = identity.empty() ? patch_functions_by_identity_.end() : patch_functions_by_identity_.find(identity);
     const pdb::FunctionSignature* patch_signature = nullptr;
+    if (patch_own != patch_functions_by_identity_.end()) {
+        const pdb::FunctionSignature& sig = new_signature(syms_[patch_own->second]);
+        patch_signature = sig.known ? &sig : nullptr;
+    }
+    std::string own;
     for (const std::uint32_t i : named_procs) {
         if (!own.empty()) {
             break;
@@ -2216,25 +2245,15 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
                 own = "'" + std::string(p.name) + "' (rva " + hex(p.rva) + "), by its public name";
             }
         }
-        if (!own.empty()) {
-            break;
-        }
-        if (!patch_signature_read) {
-            patch_signature_read = true;
-            for (const Sym& f : syms_) {
-                if (f.defined && f.dec.type == SymbolType::Function && f.dec.section != 0) {
-                    const std::optional<std::string> resolved = resolved_decorated_name(f.name);
-                    if (resolved && *resolved == identity) {
-                        const pdb::FunctionSignature& sig = new_signature(f);
-                        patch_signature = sig.known ? &sig : nullptr;
-                        break;
-                    }
-                }
-            }
+        if (!own.empty() || lambda_named) {
+            continue;
         }
         const pdb::FunctionSignature& old_sig = old_signature(p);
         if (patch_signature != nullptr && old_sig.known && old_sig.text == patch_signature->text) {
             own = "'" + std::string(p.name) + "' (rva " + hex(p.rva) + "), by its name and its signature";
+        } else if (patch_own == patch_functions_by_identity_.end() && named_procs.size() == 1 && old_sig.known &&
+                   patch_functions_by_canonical_.count(wanted) == 0) {
+            own = "'" + std::string(p.name) + "' (rva " + hex(p.rva) + "), the only procedure of that name, and the patch defines no function of it";
         }
     }
     if (!own.empty()) {
@@ -2342,6 +2361,16 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
             patch_why = "the patch's records of the procedure that declares it cannot be read";
         }
     }
+    // (Review of e62324d, nit 4) A record already paired with another static of the patch is that static's: this one is refused
+    // early, naming it, so that the pairing that stands is not refused with it.
+    if (why.empty()) {
+        for (const auto& [other, m] : matched) {
+            if (other != pos && m.view != nullptr && m.view->rva == record->rva) {
+                why = "the record is already paired with " + describe(syms_[other]);
+                break;
+            }
+        }
+    }
     const bool structural = why.empty();
     // WP-60's patch proof for every such procedure (the patch's procedure that records the static still inlines the same helper,
     // the only one of its name and signature on both sides, from source files with the old checksums, and defines no other static
@@ -2380,8 +2409,8 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
             s.record = std::string(record->name);
             s.proc = std::string(p.name);
             s.proc_rva = p.rva;
-            s.risk = h.where + " holds a record '" + base + "' of the static's name, and '" + function + "' has no procedure of its own there, and the patch does not prove the record is the static (" +
-                     patch_why + ")";
+            s.risk = h.where + " holds a record '" + base + "' of the static's name, and '" + function +
+                     "' could not be shown to have a procedure of its own there, and the patch does not prove the record is the static (" + patch_why + ")";
             s.step = "WP-64";
             s.helper = h.helper != nullptr ? h.helper->name : function;
             s.inlinee_static = true;
@@ -2401,7 +2430,8 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
     CML_LOG(Info, "WP64-HELPER static='%s' refused: held by %s; %s", sy.dec.display.c_str(), names.c_str(), why.c_str());
     error(diag::kAmbiguousStatic,
           "static data '" + sy.dec.display + "' (" + sy.name + ") in " + in_.object_name + " has no record in compiland " + std::to_string(ci_) + ", and its function '" + function +
-              "' has no procedure of its own there (its calls may all have been inlined), while " + names + " hold" + (holders.size() == 1 ? "s" : "") + " a record '" + base +
+              "' could not be shown to have a procedure of its own there (its calls may all have been inlined), while " + names + " hold" + (holders.size() == 1 ? "s" : "") +
+              " a record '" + base +
               "' that may be its running object; " + why + ", so it cannot be bound to the running object, and as a new static the patch would construct it again",
           "Leave the helper's source file and its callers unchanged while the program runs (define '" + function +
               "' in a header the edit does not touch, or make it an `inline` function with external linkage), rename the static, or hot-restart.");
