@@ -197,6 +197,15 @@ struct ProcStatic {
     // False when the record is inside a scope that is not a block (an inline site: the static of an inlined function)
     // or nested deeper than the reader follows; its place in the procedure is then not known.
     bool plain_scopes = true;
+    // WP-66 (R-65): the inline sites around the record (PdbIndex::proc_statics only; read_object_procs leaves site_known false).
+    // `site_known`: every S_INLINESITE / S_INLINESITE2 of the procedure was long enough to name its inlinee, and each was closed
+    // by an S_INLINESITE_END at exactly the offset it records as its end (and no other scope was closed by one), so the record's
+    // place among the sites is the one the compiler wrote; and the procedure has at least one site (one without any, as cl writes
+    // without /Zo, says nothing about the code it inlined). `site_depth`: the sites open between the procedure and the record
+    // (0: directly in the procedure, outside every site). `site_inlinee`: the inlinee (IPI index) of the innermost of them.
+    bool site_known = false;
+    std::uint32_t site_depth = 0;
+    std::uint32_t site_inlinee = 0;
 };
 
 // A procedure record (S_GPROC32 / S_LPROC32 and their _ID forms) of an object's `.debug$S` section. In an object the

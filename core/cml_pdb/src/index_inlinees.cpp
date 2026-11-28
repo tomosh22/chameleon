@@ -70,6 +70,7 @@ void PdbIndex::resolve_inlinee(const TypeSource& types, PdbIndex::Inlinee& e) {
         }
         e.class_name.assign(name);
         e.class_unique = without_tu_discriminator(unique);
+        e.class_unique_raw.assign(unique);
     } else if (const std::uint32_t scope = rd32(r.body); scope != 0) {
         // WP-60 (R-57): the parent scope, an LF_STRING_ID (its first field the substring list, then the name). A string with a
         // substring list is the tail of a longer one (review: not rebuilt here), so its scope is not known.
