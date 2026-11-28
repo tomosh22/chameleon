@@ -569,6 +569,7 @@ Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, b
     };
     std::vector<Opened> opened;
     bool sites_ok = true;
+    std::size_t sites_read = 0;  // inline sites of the procedure that name their inlinee
     for (std::uint64_t off = 4; off < c.symbol_bytes && state != State::Done;) {
         if (c.symbol_bytes - off < 4) {
             break;
@@ -601,6 +602,7 @@ Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, b
                 if (n >= 12) {
                     o.end = rd32(b + 4);
                     o.inlinee = rd32(b + 8);
+                    ++sites_read;
                 } else {
                     sites_ok = false;
                 }
@@ -654,8 +656,10 @@ Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, b
         }
         out.push_back(std::move(s));
     }
-    // (A procedure that ends before its scopes are closed, or a site never closed, leaves `opened` non-empty.)
-    if (sites_ok && state == State::Done && opened.empty()) {
+    // (A procedure that ends before its scopes are closed, or a site never closed, leaves `opened` non-empty.) A procedure
+    // without any inline site says nothing about inlined code: cl without /Zo writes none for the code it inlined, so "outside
+    // every site" is read only where the procedure records at least one (review of 3dcdbd3).
+    if (sites_ok && sites_read != 0 && state == State::Done && opened.empty()) {
         for (ProcStatic& s : out) {
             s.site_known = true;
         }

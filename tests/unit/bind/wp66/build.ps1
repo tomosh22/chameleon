@@ -19,7 +19,11 @@ if ($LASTEXITCODE -ne 0) { throw 'crt_stubs.c' }
 $sets = @(
   @{ name = 'wp53'; src = @("$bind\wp53\src", "$here\src\wp53"); std = 'c++20'; def = @('/DSPIKE_NOCRT');
      cases = @('c1_wp40_once', 'c2_wp40_twice', 'c3_r61', 'c7_r61_const', 'c8_wp40_three', 'c9_own_and_lambda', 'c10_r61_block', 'c11_wp40_other',
-               'd1_both_edit', 'd2_own_next_edit', 'd5_nested_edit'); noref = @('c9_own_and_lambda') },
+               'd1_both_edit', 'd2_own_next_edit', 'd5_nested_edit',
+               # review of 3dcdbd3 (round 3): a lambda inlined into another procedure (k1), a call operator that inlined a helper
+               # with a static of the name (k3), inner lambdas tied by resolved names (k4), own statics initialised by inlined code (z1, z2)
+               'k1_elsewhere', 'k3_op_helper', 'k4_resolved', 'z1_init_lambda', 'z2_init_helper');
+     noref = @('c9_own_and_lambda', 'k1_elsewhere', 'k3_op_helper', 'k4_resolved', 'z1_init_lambda', 'z2_init_helper') },
   @{ name = 'wp57'; src = @("$bind\wp57\src"); std = 'c++17'; def = @(); cases = @('s12_r54_layout'); noref = @() },
   @{ name = 'wp60'; src = @("$bind\wp60\src", "$here\src\wp60"); std = 'c++17'; def = @();
      cases = @('h1_r57', 'h4_helper_edit', 'h13_external_global', 'e1_helper_static_edit'); noref = @() }

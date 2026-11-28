@@ -1,0 +1,72 @@
+name: spike-wp66
+
+# WP-66 round 3 (review of 3dcdbd3) and round 1 (R-65): where cl /O2 /Ob2 records the statics and $TSS guards of inlined lambdas and helpers against the
+# caller's own (S_INLINESITE ranges), with /OPT:REF and without, and what this commit's planner decides. Temporary: removed
+# from the branch once the data is read (docs/wp/WP-66.md names the run).
+on:
+  push:
+    branches: ['wp/66-cl-inline-position']
+    paths: ['spike/wp66/**', '.github/workflows/spike-wp66.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spike-wp66-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: probe / ${{ matrix.os }} / cl
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Tools
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
+          $dirs = @()
+          if ($env:llvmX64) { $dirs += $env:llvmX64 }
+          $dirs += "$env:VCINSTALLDIR\Tools\Llvm\x64\bin"
+          $dirs += 'C:\Program Files\LLVM\bin'
+          $pdbutil = $dirs | ForEach-Object { Join-Path $_ 'llvm-pdbutil.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $pdbutil) { $pdbutil = (Get-ChildItem -Recurse -Filter llvm-pdbutil.exe 'C:\Program Files\LLVM', 'C:\Program Files\Microsoft Visual Studio' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName }
+          if (-not $pdbutil) { throw 'no llvm-pdbutil' }
+          "PDBUTIL=$pdbutil" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Write-Host "pdbutil: $pdbutil"
+          cl 2>&1 | Select-Object -First 1
+          link 2>&1 | Select-Object -First 1
+      - name: Build the planner driver
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --target cml_core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $inc = @('broker/cml_core/include', 'core/cml_coff/include', 'core/cml_pdb/include', 'core/cml_util/include', 'core/cml_pe/include',
+                   'core/cml_ipc/include', 'core/cml_proc/include', 'core/cml_toolchain/include', 'core/cml_watch/include',
+                   'build/broker/cml_core/generated') | ForEach-Object { "/I$_" }
+          $libs = Get-ChildItem build/lib/*.lib | ForEach-Object { $_.FullName }
+          Write-Host "libs: $libs"
+          cl /nologo /MT /O2 /std:c++20 /EHsc @inc spike/wp66/plan.cpp /Febuild/plan.exe /link @libs kernel32.lib user32.lib advapi32.lib ole32.lib shell32.lib psapi.lib dbghelp.lib ntdll.lib bcrypt.lib ws2_32.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: cl /O2 /Ob2 probe
+        run: ./spike/wp66/probe.ps1 -Work "$env:RUNNER_TEMP\wp66" -Plan build/plan.exe -PdbUtil $env:PDBUTIL
+      - name: Upload the inputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spike-wp66-round3-inputs-${{ matrix.os }}
+          path: |
+            tests/unit/bind/wp66/k*_*
+            tests/unit/bind/wp66/z*_*
+          retention-days: 14

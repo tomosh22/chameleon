@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -67,12 +68,14 @@ struct Case {
     std::vector<Diag> lambda_proof;  // WP-53
     std::vector<Diag> owner_proof;   // WP-57 / WP-60
 
-    explicit Case(const std::string& n, const std::string& stem = std::string(), const std::string& pdb_path = std::string()) : name(n) {
+    explicit Case(const std::string& n, const std::string& stem = std::string(), const std::string& pdb_path = std::string(),
+                  const std::string& obj_path = std::string())
+        : name(n) {
         const std::string image_stem = stem.empty() ? n : stem;
         auto p = pdb::PdbIndex::open_pdb(pdb_path.empty() ? path_of(image_stem + ".pdb") : pdb_path);
         REQUIRE_MESSAGE(p.has_value(), p.error().message);
         pdb = *p;
-        object_bytes = read_file(path_of(n + ".patch.obj"));
+        object_bytes = read_file(obj_path.empty() ? path_of(n + ".patch.obj") : obj_path);
         auto o = coff::Object::parse(coff::ByteSpan(object_bytes.data(), object_bytes.size()));
         REQUIRE_MESSAGE(o.has_value(), o.error().message);
         object = std::make_unique<coff::Object>(std::move(*o));
@@ -409,4 +412,160 @@ TEST_CASE("WP-66: clang-cl's records are never read by position (WP-53's c1, cla
         CHECK(d.source != BindSource::CompilandInlineSite);
     }
     CHECK(r->inlined_lambda_statics.size() == 1);  // listed for WP-53's proof, as before
+}
+
+// ---- review of 3dcdbd3: the fixes, each on a rewritten copy of a real cl input that the planner refuses ------------------
+
+namespace {
+
+// A copy of an input with `mutate` applied, written to the work directory; returns its path.
+std::string rewritten(const std::string& input, const std::string& out_name, const std::function<void(std::vector<std::byte>&)>& mutate) {
+    std::vector<std::byte> bytes = read_file(path_of(input));
+    mutate(bytes);
+    const std::string path = std::string(CML_BIND_WP66_WORK) + "/" + out_name;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.good());
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return path;
+}
+
+// The offsets where `pattern` occurs (-1: any byte).
+std::vector<std::size_t> find_all(const std::vector<std::byte>& bytes, const std::vector<int>& pattern) {
+    std::vector<std::size_t> out;
+    for (std::size_t k = 0; k + pattern.size() <= bytes.size(); ++k) {
+        bool hit = true;
+        for (std::size_t j = 0; hit && j < pattern.size(); ++j) {
+            hit = pattern[j] < 0 || static_cast<int>(bytes[k + j]) == pattern[j];
+        }
+        if (hit) {
+            out.push_back(k);
+        }
+    }
+    return out;
+}
+
+// S_COMPILE3 of cl 19.44 for x64: the kind, the flags (any), machine 0xD0, front end 19.44.
+const std::vector<int> kCompile3_19_44 = {0x3C, 0x11, -1, -1, -1, -1, 0xD0, 0x00, 0x13, 0x00, 0x2C, 0x00};
+
+void set_front_end_minor(std::vector<std::byte>& b, int minor) {
+    const std::vector<std::size_t> at = find_all(b, kCompile3_19_44);
+    REQUIRE(!at.empty());
+    for (const std::size_t k : at) {
+        b[k + 10] = static_cast<std::byte>(minor);
+    }
+}
+
+void set_ltcg(std::vector<std::byte>& b) {
+    const std::vector<std::size_t> at = find_all(b, kCompile3_19_44);
+    REQUIRE(!at.empty());
+    for (const std::size_t k : at) {
+        b[k + 3] = static_cast<std::byte>(static_cast<int>(b[k + 3]) | 0x04);  // flags bit 10: fLTCG
+    }
+}
+
+// The S_INLINESITE of f whose parent and end offsets are given, and its S_INLINESITE_END `end - site` bytes further (both in one
+// MSF block in these small PDBs), turned into S_SKIP (0x0007) records: the procedure then records no inline site at all, as cl
+// writes it without /Zo.
+void remove_site(std::vector<std::byte>& b, std::uint32_t site, std::uint32_t parent, std::uint32_t end) {
+    const std::vector<std::size_t> at = find_all(b, {0x4D, 0x11, static_cast<int>(parent & 0xFF), static_cast<int>(parent >> 8), 0, 0, static_cast<int>(end & 0xFF),
+                                                     static_cast<int>(end >> 8), 0, 0});
+    REQUIRE(at.size() == 1);
+    const std::size_t k = at[0];
+    const std::size_t closer = k + (end - site);
+    REQUIRE(closer + 2 <= b.size());
+    REQUIRE(static_cast<int>(b[closer - 2]) == 0x02);
+    REQUIRE(static_cast<int>(b[closer]) == 0x4E);
+    REQUIRE(static_cast<int>(b[closer + 1]) == 0x11);
+    for (const std::size_t r : {k, closer}) {
+        b[r] = static_cast<std::byte>(0x07);
+        b[r + 1] = static_cast<std::byte>(0x00);
+    }
+}
+
+void replace_text(std::vector<std::byte>& b, const std::string& from, const std::string& to) {
+    REQUIRE(from.size() == to.size());
+    const std::vector<int> pattern(from.begin(), from.end());
+    const std::vector<std::size_t> at = find_all(b, pattern);
+    REQUIRE(!at.empty());
+    for (const std::size_t k : at) {
+        for (std::size_t j = 0; j < to.size(); ++j) {
+            b[k + j] = static_cast<std::byte>(to[j]);
+        }
+    }
+}
+
+}  // namespace
+
+TEST_CASE("WP-66 review (5): positions are read only for a cl front end of 19.44 or later and without /GL") {
+    // c1 binds by site as it is (above); each rewrite takes the gate away and c1 is refused as on main.
+    SUBCASE("the old compiland's front end 19.43") {
+        const std::string pdb = rewritten("c1_wp40_once.pdb", "c1_fe43.pdb", [](std::vector<std::byte>& b) { set_front_end_minor(b, 43); });
+        const Case c("c1_wp40_once", std::string(), pdb);
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+        CHECK(contains(c.errors(), "does not say which lambda each belongs to"));
+    }
+    SUBCASE("the patch's front end 19.43") {
+        const std::string obj = rewritten("c1_wp40_once.patch.obj", "c1_fe43.patch.obj", [](std::vector<std::byte>& b) { set_front_end_minor(b, 43); });
+        const Case c("c1_wp40_once", std::string(), std::string(), obj);
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+    }
+    SUBCASE("the old compiland compiled with /GL (S_COMPILE3's LTCG flag)") {
+        const std::string pdb = rewritten("c1_wp40_once.pdb", "c1_ltcg.pdb", [](std::vector<std::byte>& b) { set_ltcg(b); });
+        const Case c("c1_wp40_once", std::string(), pdb);
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+    }
+    SUBCASE("the patch compiled with /GL") {
+        const std::string obj = rewritten("c1_wp40_once.patch.obj", "c1_ltcg.patch.obj", [](std::vector<std::byte>& b) { set_ltcg(b); });
+        const Case c("c1_wp40_once", std::string(), std::string(), obj);
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+    }
+}
+
+TEST_CASE("WP-66 review (2): a procedure without any inline site proves nothing by position (cl without /Zo)") {
+    SUBCASE("c1: f's site removed: the lambda's x is no longer paired by site") {
+        const std::string pdb = rewritten("c1_wp40_once.pdb", "c1_nosite.pdb", [](std::vector<std::byte>& b) { remove_site(b, 220, 176, 300); });
+        {
+            const auto index = pdb::PdbIndex::open_pdb(pdb);
+            REQUIRE(index.has_value());
+            const std::vector<pdb::ProcStatic> st = statics_of(**index, "c1_wp40_once.old.obj", "f");
+            REQUIRE(st.size() == 2);
+            for (const pdb::ProcStatic& s : st) {
+                CHECK(s.site_depth == 0);
+                CHECK_FALSE(s.site_known);
+            }
+        }
+        const Case c("c1_wp40_once", std::string(), pdb);
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+    }
+    SUBCASE("d1: f's site removed: both records of x lie directly in f, and neither is proven f's own (the lambda's code is not seen)") {
+        // Read as before the review, both records would be "outside every site" and WP-40's own-static risk cleared: f's own x
+        // would be left to the place and layout steps with the lambda's record among its candidates. Now the risk stands.
+        const std::string pdb = rewritten("d1_both_edit.pdb", "d1_nosite.pdb", [](std::vector<std::byte>& b) { remove_site(b, 220, 176, 332); });
+        const Case c("d1_both_edit", std::string(), pdb);
+        CAPTURE(c.errors());
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+        CHECK(c.decision(kOwnX).decision != DecisionKind::BindOldData);
+        CHECK(contains(c.errors(), "static data 'f::x' (?x@?1??f@@YAXXZ@4UObj@@A)"));
+        CHECK(contains(c.errors(), "a lambda of 'f' in the patch has a static named 'x'"));
+    }
+}
+
+TEST_CASE("WP-66 review (6): a record in an inlinee's site is dropped from the own static's candidates only with the patch's evidence") {
+    // d2's patch with the guard of the lambda renamed to a closure that does not exist: the patch no longer shows that the
+    // lambda's call operator defines a `$TSS0`, so f's two `$TSS0` records both stay candidates of f's own guard, which is then
+    // ambiguous (CML3207), as on main.
+    const std::string obj = rewritten("d2_own_next_edit.patch.obj", "d2_guard9.patch.obj", [](std::vector<std::byte>& b) {
+        replace_text(b, "?$TSS0@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAUObj@@XZ@4HA", "?$TSS0@?1???R<lambda_9>@?1??f@@YAXXZ@QEBAAEAUObj@@XZ@4HA");
+    });
+    const Case c("d2_own_next_edit", std::string(), std::string(), obj);
+    CAPTURE(c.errors());
+    CHECK_FALSE(c.accepted());
+    CHECK(c.decision(kOwnGuard).decision != DecisionKind::BindOldData);
+    CHECK(contains(c.errors(), "'f::$TSS0'"));
 }
