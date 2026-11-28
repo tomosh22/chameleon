@@ -153,16 +153,17 @@ void FaultInjector::note_agent_armed(fault::Stage stage, std::uint32_t pid, bool
     }
 }
 
-bool FaultInjector::take_agent_armed(fault::Stage stage, std::uint32_t pid, bool* persisted) {
+bool FaultInjector::take_agent_armed(fault::Stage stage, std::uint32_t pid) {
     std::lock_guard<std::mutex> lock(mutex_);
-    const bool was_persisted = agent_persist_[static_cast<std::size_t>(stage)].erase(pid) != 0;
-    if (was_persisted) {
+    if (agent_persist_[static_cast<std::size_t>(stage)].erase(pid) != 0) {
         (void)save_locked();
     }
-    if (persisted != nullptr) {
-        *persisted = was_persisted;
-    }
     return agent_armed_[static_cast<std::size_t>(stage)].erase(pid) != 0;
+}
+
+bool FaultInjector::agent_armed(fault::Stage stage, std::uint32_t pid) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return agent_armed_[static_cast<std::size_t>(stage)].count(pid) != 0;
 }
 
 void FaultInjector::forget_process(std::uint32_t pid) {
@@ -558,50 +559,71 @@ std::vector<std::string> finish_injection(ReloadService& service, const char* gr
     return {};
 #else
     std::vector<std::string> unused = service.faults().disarm_group(group, pid);
+    std::vector<std::string> kept;
     for (const fault::StageInfo& s : fault::kStages) {
-        bool persisted = false;
-        if (!s.agent_side || std::string(s.group) != group || !service.faults().take_agent_armed(s.stage, pid, &persisted)) {
+        if (!s.agent_side || std::string(s.group) != group || !service.faults().agent_armed(s.stage, pid)) {
             continue;
         }
         // The stages of a group with a cleanup are armed with count 1: one that fired is used up in the agent, and a disarm that arrives
         // late cannot arm it again.
         const bool fired = outcome.find("CML" + std::to_string(s.diag_id)) != std::string::npos;
+        // WP-67 (R-74): the record, and its persisted entry, stay until the agent has disarmed the stage (or the stage fired, or the
+        // process is gone). An agent that did not answer this disarm (a stalled agent, say, that has not applied a queued arming yet), or
+        // refused it, may still apply the arming later; with its record, the end of the next operation of the group disarms it there.
+        // The record is only taken once that is decided, never taken and put back: a {"stage":"none"} or a detach that clears it during
+        // the wait wins, and a broker that stops during the wait keeps the persisted entry.
+        bool keep = false;
         if (agent_alive) {
             const std::shared_ptr<AgentLink> link = service.link_for_pid(pid);
-            bool answered = false;
-            if (link != nullptr) {
-                (void)arm_agent(service, *link, s.name, 0, &answered);  // count 0: disarm this stage (a no-op when it fired)
-            }
-            if (!answered && !fired) {
-                // WP-67 (R-74): an agent that did not answer this disarm (a stalled agent, say, that has not applied a queued arming yet)
-                // may still apply the arming later. Its record is put back, so the end of the next operation of the group disarms the
-                // stage there; without it the agent could end up armed with no record. Put back first and then checked: a detach that
-                // forgets the process's records either runs its check after the put-back (and forgets it), or has closed the link before.
-                service.faults().note_agent_armed(s.stage, pid, persisted);
-                if (record_stays(service, link.get(), pid)) {
-                    CML_LOG(Warn, "failure injection: the agent of process %u did not answer the disarming of '%s' at the end of its %s; its record stays, so "
-                                  "the end of its next %s disarms it",
-                            pid, s.name, group, group);
-                } else {
-                    (void)service.faults().take_agent_armed(s.stage, pid);
-                    CML_LOG(Trace, "failure injection: the agent of process %u did not answer the disarming of '%s', and the process has exited; no record "
-                                   "is kept",
-                            pid, s.name);
+            bool disarmed = false;
+            std::string failure;
+            if (link == nullptr) {
+                failure = "no agent is connected to disarm it";
+            } else {
+                bool answered = false;
+                const Result<void> r = arm_agent(service, *link, s.name, 0, &answered);  // count 0: disarm this stage (a no-op when it fired)
+                disarmed = r.has_value();
+                if (!disarmed) {
+                    failure = answered ? "the agent refused its disarming (" + r.error().message + ")" : "the agent did not answer its disarming";
                 }
             }
+            if (!disarmed && !fired) {
+                keep = record_stays(service, link.get(), pid);
+                if (keep) {
+                    CML_LOG(Warn, "failure injection: at the end of the %s of process %u, '%s' may still be armed: %s; its record stays, so the end of its "
+                                  "next %s disarms it",
+                            group, pid, s.name, failure.c_str(), group);
+                } else {
+                    CML_LOG(Trace, "failure injection: at the end of the %s of process %u, '%s': %s, and the process has exited; no record is kept", group,
+                            pid, s.name, failure.c_str());
+                }
+            }
+        }
+        if (keep) {
+            kept.emplace_back(s.name);
+        } else {
+            (void)service.faults().take_agent_armed(s.stage, pid);
         }
         if (!fired) {
             unused.emplace_back(s.name);
         }
     }
-    if (!unused.empty()) {
-        std::string names;
-        for (const std::string& n : unused) {
-            names += (names.empty() ? "" : ", ") + n;
-        }
+    std::string disarmed_names;
+    std::string kept_names;
+    for (const std::string& n : unused) {
+        std::string& names = std::find(kept.begin(), kept.end(), n) != kept.end() ? kept_names : disarmed_names;
+        names += (names.empty() ? "" : ", ") + n;
+    }
+    if (!disarmed_names.empty()) {
         CML_LOG(Warn, "failure injection: the %s of process %u did not reach the armed stage(s) %s; disarmed (an arming applies to one %s)", group, pid,
-                names.c_str(), group);
-    } else {
+                disarmed_names.c_str(), group);
+    }
+    if (!kept_names.empty()) {
+        CML_LOG(Warn, "failure injection: the %s of process %u did not reach the armed stage(s) %s; not disarmed in its agent, so the record stays for its "
+                      "next %s",
+                group, pid, kept_names.c_str(), group);
+    }
+    if (unused.empty()) {
         CML_LOG(Trace, "failure injection: the %s of process %u leaves nothing armed for it", group, pid);
     }
     return unused;
@@ -841,14 +863,13 @@ Result<Value> inject_failure(ReloadService& service, const Value& args) {
                     if (undone) {
                         continue;
                     }
+                    // A refused disarm leaves the agent as armed as an unanswered one: both keep the record (record_stays).
                     const std::uint32_t done_pid = done->snapshot().pid;
-                    if (disarm_answered) {
-                        CML_LOG(Warn, "failure injection: the agent of process %u %s the arming of '%s' and refused its disarming (%s); it may still fire there",
-                                done_pid, arming_answered ? "answered" : "did not answer", stage_name.c_str(), undone.error().message.c_str());
-                        continue;
-                    }
-                    const std::string what = arming_answered ? "answered the arming of '" + stage_name + "' but not its disarming"
-                                                             : "answered neither the arming nor the disarming of '" + stage_name + "'";
+                    const std::string what =
+                        disarm_answered ? std::string(arming_answered ? "answered" : "did not answer") + " the arming of '" + stage_name +
+                                              "' and refused its disarming (" + undone.error().message + ")"
+                        : arming_answered ? "answered the arming of '" + stage_name + "' but not its disarming"
+                                          : "answered neither the arming nor the disarming of '" + stage_name + "'";
                     if (!cleanup) {
                         CML_LOG(Warn, "failure injection: the agent of process %u %s; the group %s keeps no record of it, so the stage may still fire in its "
                                       "next %s (send {\"stage\":\"none\"} once the agent answers again)",

@@ -43,12 +43,15 @@
 //     (finish_injection) then waits up to T for each agent stage it disarms.
 //   * WP-62: an agent that did not answer an arming's ArmFault may still apply it late. The command's undo sends it ArmFault(0)
 //     too; when that is not answered either, the agent's record stays, so the end of the next operation disarms the stage.
-//   * WP-67 (R-74): the same holds at the end of an operation. finish_injection takes the record and sends ArmFault(0); when that is
-//     not answered (a stalled agent that has not applied the queued arming yet, or a link that has gone), it puts the record back
-//     (with its persisted entry), so the next operation of the group disarms the stage again, unless the stage fired (count 1:
-//     used up). No record is kept, here or in the undo, for a closed or missing link whose process the host confirms has exited.
-//     The undo's warnings say what each agent answered ("answered the arming ... but not its disarming", or "answered neither"),
-//     also for the groups without a cleanup (reload, exception), which keep no record and say so.
+//   * WP-67 (R-74): the same holds at the end of an operation, and for a disarm the agent refuses. finish_injection sends ArmFault(0)
+//     first and takes the record (with its persisted entry) only once the stage is disarmed in the agent, has fired (count 1: used
+//     up), or its process is gone. When the disarm is not answered (a stalled agent that has not applied the queued arming yet),
+//     is refused, or cannot be sent (no agent is connected), the record stays, so the next operation of the group disarms the stage
+//     again. Nothing is taken and put back, so a {"stage":"none"} or a detach that clears the record during the wait wins, and a
+//     broker that stops during the wait keeps the persisted entry. No record is kept, here or in the undo, for a closed or missing
+//     link whose process the host confirms has exited. The undo's warnings say what each agent answered ("answered the arming ...
+//     but not its disarming", "answered neither", "... refused its disarming"), also for the groups without a cleanup (reload,
+//     exception), which keep no record and say so.
 
 #include <array>
 #include <atomic>
@@ -98,8 +101,9 @@ public:
     std::vector<std::string> disarm_group(const char* group, std::uint32_t pid);
     // WP-43: which agent stages inject-failure armed in which process, so that the end of an operation can disarm them there.
     void note_agent_armed(ipc::fault::Stage stage, std::uint32_t pid, bool persist = false);
-    // WP-67: `persisted` (optional) tells whether the record taken was persisted, so that it can be put back as it was.
-    bool take_agent_armed(ipc::fault::Stage stage, std::uint32_t pid, bool* persisted = nullptr);
+    bool take_agent_armed(ipc::fault::Stage stage, std::uint32_t pid);
+    // WP-67: whether there is a record of `stage` armed in `pid`'s agent (it is not taken).
+    bool agent_armed(ipc::fault::Stage stage, std::uint32_t pid) const;
     // R-51: process `pid` has exited (ReloadService::detach asks the process host): its records, persisted ones included, are dropped,
     // so a new process that reuses the pid never reports them.
     void forget_process(std::uint32_t pid);
@@ -172,8 +176,8 @@ Result<ipc::json::Value> inject_failure(ReloadService& service, const ipc::json:
 // text of the operation's diagnostics (an agent stage whose id appears in it fired). Returns the names of the stages disarmed unused; the
 // operation's answer lists them as `injection_disarmed`.
 // `agent_alive` false: the process is gone (a restart terminated it): its agent armings are only forgotten.
-// WP-67 (R-74): an agent stage whose ArmFault(0) is not answered, and that did not fire, keeps its record (see the top of the file); it is
-// still listed as unused for this operation.
+// WP-67 (R-74): an agent stage that did not fire and whose ArmFault(0) is not answered, is refused or cannot be sent keeps its record (see
+// the top of the file); it is still listed as unused for this operation.
 std::vector<std::string> finish_injection(ReloadService& service, const char* group, std::uint32_t pid, const std::string& outcome, bool agent_alive = true);
 
 // WP-44: `injection_disarmed` for an answer: the names as a JSON array (nothing is set when there are none).
