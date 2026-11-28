@@ -15,6 +15,19 @@ using namespace cml::ipc::json;
 
 namespace {
 
+// WP-62: a ThreadSanitizer build (GCC defines __SANITIZE_THREAD__, clang has the feature test).
+#if defined(__SANITIZE_THREAD__)
+constexpr bool kUnderThreadSanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+constexpr bool kUnderThreadSanitizer = true;
+#else
+constexpr bool kUnderThreadSanitizer = false;
+#endif
+#else
+constexpr bool kUnderThreadSanitizer = false;
+#endif
+
 Value parse_ok(const std::string& text) {
     Result<Value> r = parse(text);
     REQUIRE_MESSAGE(r.has_value(), (r.has_value() ? "" : r.error().format()));
@@ -276,8 +289,15 @@ TEST_CASE("json: objects are capped at 4096 members and duplicate detection is l
     const long long t_big = fastest_us(big);
     INFO("fastest parse (us): " << kMaxMembers / 4 << " members " << t_quarter << ", " << kMaxMembers << " members "
                                 << t_capped << ", 65000 members " << t_big);
-    CHECK(t_capped < 8 * t_quarter + 2000);  // linear: ~4x; quadratic: ~16x
-    CHECK(t_big < 3 * t_capped + 5000);      // stops at the cap
+    if constexpr (kUnderThreadSanitizer) {
+        // WP-62: the Linux TSan job runs the suites in parallel on a shared runner, and TSan's instrumentation (every memory access
+        // goes through its runtime) makes these timings jitter well past the ratios: 3 of 10 parallel copies failed the first one.
+        // The cap and the rejection below are still checked; the Windows cells check the timing.
+        MESSAGE("timing ratios not checked under ThreadSanitizer (fastest parse, us: " << t_quarter << " / " << t_capped << " / " << t_big << ")");
+    } else {
+        CHECK(t_capped < 8 * t_quarter + 2000);  // linear: ~4x; quadratic: ~16x
+        CHECK(t_big < 3 * t_capped + 5000);      // stops at the cap
+    }
     const Result<Value> big_result = parse(big);
     CHECK_FALSE(big_result.has_value());
     check_rejected(big);

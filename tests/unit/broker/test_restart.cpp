@@ -247,7 +247,8 @@ struct Rig {
     // WP-44 (R-51)
     std::map<std::uint32_t, int> exited_after_checks;     // pid -> has_exited answers false this many times, then true (a late handle)
     std::atomic<int> exit_checks{0};                      // has_exited calls
-    std::function<void(const ipc::ArmFault&)> on_arm;     // runs when the old agent receives ArmFault, before it answers
+    std::function<void(const ipc::ArmFault&)> on_arm;     // runs when the old agent receives ArmFault, before it answers (WP-62: on its own thread)
+    std::vector<std::thread> agent_threads;               // WP-62: the threads that run on_arm and answer (added under `mutex`, joined by ~Rig)
     std::vector<ipc::ArmFault> arms;                      // ArmFault messages the old agent received
     // WP-45
     std::string new_process_lacks;          // a module the relaunched process has not loaded (it loads it lazily, later)
@@ -280,8 +281,26 @@ struct Rig {
         old_agent->register_process(100, "", {kExe, kDll, kOther}, {kExe, kDll});
     }
     ~Rig() {
+        join_agent_threads();  // WP-62: on_arm's threads first
         for (std::thread& t : threads) {
             t.join();
+        }
+    }
+
+    // WP-62: waits for on_arm's threads (a hook may start more of them).
+    void join_agent_threads() {
+        for (;;) {
+            std::vector<std::thread> hooks;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                hooks.swap(agent_threads);
+            }
+            if (hooks.empty()) {
+                return;
+            }
+            for (std::thread& t : hooks) {
+                t.join();
+            }
         }
     }
 
@@ -300,12 +319,20 @@ struct Rig {
                 std::lock_guard<std::mutex> lock(mutex);
                 arms.push_back(*arm);
             }
-            if (on_arm) {
-                on_arm(*arm);
-            }
             ipc::Reply reply;
             reply.request_id = arm->request_id;
             reply.message = arm->count == 0 ? "disarmed" : "armed";
+            if (on_arm) {
+                // WP-62 (R-70): the hook and the answer run on a thread of their own once the send has returned, as a real agent
+                // answers from its own process: a hook may call inject_failure, which takes the failure-injection gate, and that must
+                // never be taken under the link's send lock.
+                std::lock_guard<std::mutex> lock(mutex);
+                agent_threads.emplace_back([hook = on_arm, request = *arm, reply, agent = old_agent] {
+                    hook(request);
+                    agent->to_broker(reply);
+                });
+                return;
+            }
             old_agent->to_broker(reply);
             return;
         }
@@ -2239,6 +2266,22 @@ Value stage_args(const char* stage, std::uint32_t pid = 0) {
     return args;
 }
 
+// WP-62: joins on_arm's threads when the scope ends; declared after the locals a hook captures (~Rig joins only after they are gone).
+struct HookThreadsJoined {
+    Rig& rig;
+    ~HookThreadsJoined() { rig.join_agent_threads(); }
+};
+
+// WP-62: joins a thread a test started, also when a REQUIRE leaves the test early.
+struct JoinOnExit {
+    std::thread& thread;
+    ~JoinOnExit() {
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+};
+
 }  // namespace
 
 TEST_CASE("restart injection (R-51 1): while a restart disarms what is left for it, inject-failure is refused busy, so no new arming is swallowed") {
@@ -2253,6 +2296,7 @@ TEST_CASE("restart injection (R-51 1): while a restart disarms what is left for 
             during_cleanup.emplace(inject_failure(rig.service, stage_args("pre-restart-hooks", 100)));
         }
     };
+    const HookThreadsJoined hooks_joined{rig};  // WP-62
     Result<Value> result = rig.service.restart(args_for(100, 10000));
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error().code == restart::diag::kOpenFailed);
@@ -2271,10 +2315,11 @@ TEST_CASE("restart injection (R-51 2): a restart that starts while inject-failur
     QuietLogs quiet;
     Rig rig;
     rig.fail_open = true;
-    std::thread restarter;
-    std::atomic<bool> restart_done{false};
     std::optional<Result<Value>> restarted;
+    std::atomic<bool> restart_done{false};
     std::atomic<bool> restart_started_early{false};
+    std::thread restarter;
+    const JoinOnExit join_restarter{restarter};  // WP-62
     rig.on_arm = [&](const ipc::ArmFault& arm) {
         if (arm.count != 1 || restarter.joinable()) {
             return;
@@ -2285,13 +2330,17 @@ TEST_CASE("restart injection (R-51 2): a restart that starts while inject-failur
             restart_done = true;
         });
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        // It has not started: it waits for the arming (before R-51 it ran through here, before the record existed).
+        // It has not started: it waits for the arming (before R-51 it ran through here, before the record existed). WP-62: it waits
+        // for the arming mark (lock_gate()), not for the gate itself, which the arming does not hold while it sends.
         restart_started_early = rig.service.restart_active() || restart_done.load();
     };
+    const HookThreadsJoined hooks_joined{rig};  // WP-62
     Result<Value> armed = inject_failure(rig.service, stage_args("pre-restart-hooks", 100));
     REQUIRE_MESSAGE(armed.has_value(), armed.error().format());
+    rig.join_agent_threads();
     REQUIRE(restarter.joinable());
     restarter.join();
+    rig.join_agent_threads();
     CHECK_FALSE(restart_started_early.load());
     REQUIRE(restarted.has_value());
     REQUIRE_FALSE(restarted->has_value());
