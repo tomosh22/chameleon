@@ -1,7 +1,8 @@
 // WP-64 (R-72): the checked-in scenario planner_pairing_o2 must show what the work package promises, in every cell: keep_9 (a kept,
 // inlined `static` helper from an unchanged header: the patch proof) and ksame_10 (the helper in the edited file, WP-60's
 // h9_keep_helper, its caller unchanged: the caller's code) apply and their statics keep counting; ksame_11 (the caller edited) is
-// refused with CML3207, its static still counting; ksame_back_12 undoes it before the next reload.
+// refused with CML3207 under clang-cl and applied under cl (where ksame_name() keeps an out-of-line procedure that owns `ks`, CI
+// 46190338118), its static still counting in both; ksame_back_12 undoes it before the next reload.
 #include <filesystem>
 #include <string>
 
@@ -29,7 +30,7 @@ void check_applied(const Scenario& s, std::size_t i, const std::string& fields) 
 
 }  // namespace
 
-TEST_CASE("scenario planner_pairing_o2 (WP-64): keep_9 and ksame_10 apply in every cell, ksame_11 is refused in every cell") {
+TEST_CASE("scenario planner_pairing_o2 (WP-64): keep_9 and ksame_10 apply in every cell, ksame_11 is refused under clang-cl") {
     cml::Result<Scenario> r = load_scenario(std::filesystem::path(CML_HARNESS_SCENARIOS_DIR) / "planner_pairing_o2.toml");
     REQUIRE_MESSAGE(r.has_value(), r.error().format());
     const Scenario& s = *r;
@@ -72,10 +73,15 @@ TEST_CASE("scenario planner_pairing_o2 (WP-64): keep_9 and ksame_10 apply in eve
         if (last_edit == "edits/ksame_11.edit") {
             caller = true;
             CHECK(step.expect_error == "CML3207");
-            CHECK(step.compiler.empty());  // every cell
-            REQUIRE(i + 1 < s.steps.size());
-            CHECK(s.steps[i + 1].kind == StepKind::ExpectStdout);
-            CHECK(s.steps[i + 1].regex.find("ksame=99\\d{4} ksmade=1 ksmark=10") != std::string::npos);
+            CHECK(step.compiler == "clang-cl");  // under cl the helper owns `ks` by its own procedure: ordinary pairing, applied
+            REQUIRE(i + 2 < s.steps.size());
+            CHECK(s.steps[i + 1].kind == StepKind::ExpectReloadResult);
+            CHECK(s.steps[i + 1].key == "patched");
+            CHECK(s.steps[i + 1].result_value == 1);
+            CHECK(s.steps[i + 1].compiler == "cl");
+            CHECK(s.steps[i + 2].kind == StepKind::ExpectStdout);
+            CHECK(s.steps[i + 2].compiler.empty());  // both cells: ksmade stays 1
+            CHECK(s.steps[i + 2].regex.find("ksame=99\\d{4} ksmade=1 ksmark=10") != std::string::npos);
         }
     }
     CHECK(keep);

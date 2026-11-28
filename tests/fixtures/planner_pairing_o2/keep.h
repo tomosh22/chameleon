@@ -1,8 +1,8 @@
 #pragma once
 
 // WP-64 (R-72, ADR-0048): a `static` helper with a function-local static, from a header that no edit of the scenario touches,
-// inlined (__forceinline, so that both compilers inline it at /O2) into o2_keep_step() (keep.cpp). The helper has no procedure in
-// the image: clang-cl records `ky` as a plain record of o2_keep_step(), cl inside the helper's inline site there.
+// inlined (__forceinline) into o2_keep_step() (keep.cpp). Under clang-cl the helper has no procedure in the image and `ky` is a
+// plain record of o2_keep_step(); cl may keep an out-of-line procedure of it that owns `ky` (then ordinary pairing applies).
 
 #include "o2.h"
 

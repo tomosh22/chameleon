@@ -54,7 +54,7 @@ int o2_keep_value();  // 980000 + n
 int o2_keep_made();   // stays 1
 int o2_keep_mark();
 // WP-64 (R-72): keepsame.cpp, the same with the helper in the edited file (WP-60's h9_keep_helper): kept while its caller is
-// unchanged (ksame_10), refused when the caller is edited (ksame_11).
+// unchanged (ksame_10); when the caller is edited (ksame_11) refused under clang-cl, kept by ordinary pairing under cl.
 void o2_ksame_step();
 int o2_ksame_value();  // 990000 + n
 int o2_ksame_made();   // stays 1

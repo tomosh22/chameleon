@@ -202,10 +202,12 @@ kind = "edit"
 patch = "edits/r57_back_8.edit"
 
 # WP-64 (R-72, ADR-0048): keep_9 recompiles keep.cpp, whose o2_keep_step() inlines keep_name() (keep.h, a `static` helper that no
-# edit touches) with `static O2Name ky`. The helper has no procedure in the image, so until WP-64 the patch's `ky` found no record
-# of its own function and was decided new: the patched caller ran the helper's initialiser again (keep back to 980001, kmade 2).
-# Now the planner looks for the record in the procedures whose inline sites name keep_name() (o2_keep_step: clang-cl records `ky`
-# there as a plain record, cl inside the helper's inline site) and binds it on WP-60's patch proof (the patch's o2_keep_step still
+# edit touches) with `static O2Name ky`. Under clang-cl the helper has no procedure in the image, so until WP-64 the patch's `ky`
+# found no record of its own function and was decided new: the patched caller ran the helper's initialiser again (keep back to
+# 980001, kmade 2). (Under cl the helper may keep an out-of-line procedure that owns `ky`, as ksame_name() does; then ordinary
+# pairing binds it and WP-64 does not act. Either way the reload applies and `ky` keeps counting.)
+# Now the planner looks for the record in the procedures that hold a record of the name (o2_keep_step: clang-cl records `ky` there
+# as a plain record) and binds it on WP-60's patch proof (the patch's o2_keep_step still
 # inlines the same keep_name, from a keep.h with the old checksum, and the patch defines no other `ky` of keep_name): WP64-HELPER
 # ... bound, WP64-HELPER-STATICS ... bound=1. The edit changes o2_keep_mark() only. Applied in every cell (no refusal allowed):
 # keep keeps counting from where it was, kmade stays 1, kmark=9 shows the patched code runs.
@@ -236,11 +238,13 @@ within_s = 20
 
 # WP-64 (R-72; scope of the review of 2779baf): ksame_10 recompiles keepsame.cpp, WP-60's spike case h9_keep_helper as written:
 # ksame_name(), a `static` helper with `static O2Name ks` (__forceinline), in the edited file itself; the edit changes
-# o2_ksame_mark() only. The planner finds the record in o2_ksame_step(); WP-60's patch proof cannot hold (the helper's source file is
-# the edited one), so the static is paired and listed for WP-57's proof (WP64-LISTED): o2_ksame_step() is the old code under the
-# plan and refers to `ks`, so the record is its object (WP64-HELPER-PROOF ... proven=1). Applied in every cell (no refusal
-# allowed): ksame keeps counting from where it was, ksmade stays 1, ksmark=10 shows the patched code runs (until WP-64: applied
-# with ksame back to 990001 and ksmade 2).
+# o2_ksame_mark() only. Under clang-cl the helper has no procedure: the planner finds the record in o2_ksame_step(); WP-60's patch
+# proof cannot hold (the helper's source file is the edited one), so the static is paired and listed for WP-57's proof
+# (WP64-LISTED): o2_ksame_step() is the old code under the plan and refers to `ks`, so the record is its object
+# (WP64-HELPER-PROOF ... proven=1). Under cl ksame_name() keeps an out-of-line procedure that owns `ks` (CI 46190338118), so
+# ordinary pairing binds it and WP-64 does not act. Applied in every cell (no refusal allowed): ksame keeps counting from where it
+# was, ksmade stays 1, ksmark=10 shows the patched code runs (until WP-64, under clang-cl: applied with ksame back to 990001 and
+# ksmade 2).
 [[step]]
 kind = "edit"
 patch = "edits/ksame_10.edit"
@@ -266,9 +270,15 @@ min_samples = 20
 since_reload = 10
 within_s = 20
 
-# WP-64 (R-72): ksame_11 edits o2_ksame_step() itself (n.hits += 2). Its code changed, so nothing proves that the record is the
-# helper's static: refused with CML3207 in every cell (WP64-HELPER-PROOF ... refused=1), and nothing changes (ksame keeps counting,
-# ksmade 1, ksmark 10). ksame_back_12 undoes it, so that the next reload does not compile keepsame.cpp again (as r57_back_8).
+# WP-64 (R-72): ksame_11 edits o2_ksame_step() itself (n.hits += 2).
+# - clang-cl: ksame_name() has no procedure, so `ks` is WP-64's. The caller's code changed, so nothing proves that the record is the
+#   helper's static: refused with CML3207 (WP64-HELPER-PROOF ... refused=1), and nothing changes.
+# - cl: keeps ksame_name() out of line, as its own procedure that owns `ks` and its `$TSS0` (CI 46190338118: the patch object's
+#   `?ksame_name@@YAAEAUO2Name@@XZ` with its $pdata, WP51-INLINEES procs=1 sites=0). Ordinary pairing binds `ks` to its own record,
+#   WP-64 does not act, and the reload applies: ksame keeps counting from the running object, now by 2 per tick.
+# In both cells ksmade stays 1 and ksmark 10 (the static is never constructed again), and ksame keeps counting from where it was
+# (expect_monotonic since the reload). ksame_back_12 undoes the edit before the next reload (as r57_back_8; under cl that reload
+# compiles keepsame.cpp again and pairs `ks` the same way).
 [[step]]
 kind = "edit"
 patch = "edits/ksame_11.edit"
@@ -277,6 +287,13 @@ patch = "edits/ksame_11.edit"
 kind = "reload"
 within_s = 120
 expect_error = "CML3207"
+compiler = "clang-cl"
+
+[[step]]
+kind = "expect_reload_result"
+key = "patched"
+value = 1
+compiler = "cl"
 
 [[step]]
 kind = "expect_stdout"

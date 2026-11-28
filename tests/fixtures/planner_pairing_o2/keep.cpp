@@ -1,10 +1,10 @@
-// WP-64 (R-72, ADR-0048): a kept, inlined helper's static. o2_keep_step() inlines keep_name() (keep.h, unchanged by every edit),
-// whose `static O2Name ky` has no record in a procedure of its own (the helper has none). Until WP-64 any reload of this file
-// decided the patch's `ky` new: the patched caller ran the helper's initialiser again and `keep` restarted from 980001 (kmade 2).
-// Now the planner finds the record in o2_keep_step(), whose inline sites name keep_name(), and binds it on WP-60's patch proof:
-// the patch's o2_keep_step() still inlines the same keep_name(), from a header with the old checksum, and the patch defines no
-// other static `ky` of keep_name(). The edit keep_9 changes o2_keep_mark() only. s_keep_calls is an ordinary static of the file:
-// under clang-cl it (and `ky`) teach the layout the record-less guard of `ky` is placed from.
+// WP-64 (R-72, ADR-0048): a kept, inlined helper's static. o2_keep_step() inlines keep_name() (keep.h, unchanged by every edit).
+// Under clang-cl the helper has no procedure, so `ky` has no record of its own function; until WP-64 any reload of this file
+// decided the patch's `ky` new and `keep` restarted from 980001 (kmade 2). Now the planner finds the record in o2_keep_step() and
+// binds it on WP-60's patch proof: the patch's o2_keep_step() still inlines the same keep_name(), from a header with the old
+// checksum. (Under cl the helper may keep an out-of-line procedure that owns `ky`, as ksame_name() does; ordinary pairing then
+// binds it.) The edit keep_9 changes o2_keep_mark() only. s_keep_calls is an ordinary static of the file: under clang-cl it (and
+// `ky`) teach the layout the record-less guard of `ky` is placed from.
 #include "keep.h"
 
 int g_keep_value = 0;
