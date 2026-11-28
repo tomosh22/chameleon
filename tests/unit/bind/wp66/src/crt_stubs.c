@@ -1,5 +1,6 @@
-/* WP-66 probe (temporary): the CRT functions cl may call from /O2 code, for the images linked without a CRT. memmove is in
-   the WP-57/WP-60 support objects. Compiled with /Oi- (an intrinsic function cannot be defined otherwise). */
+/* WP-66 unit-test inputs (tests/unit/bind/wp66, built by build.ps1 with cl; not built by CMake): the CRT functions cl may call
+   from /O2 code, for the images linked without a CRT. memmove is in the WP-57/WP-60 support objects. Compiled with /Oi- (an
+   intrinsic function cannot be defined otherwise). */
 typedef unsigned long long size_t_;
 void* memcpy(void* d, const void* s, size_t_ n) {
     unsigned char* dd = (unsigned char*)d;
