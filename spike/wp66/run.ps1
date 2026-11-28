@@ -19,6 +19,9 @@ New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 $inputs = Join-Path $Out 'inputs'
 New-Item -ItemType Directory -Force -Path $inputs | Out-Null
+$stubs = Join-Path $Out 'crt_stubs.obj'
+& cl /nologo /O2 /Oi- /GS- /Z7 /TC /c /W0 "$repo\spike\wp66\crt_stubs.c" "/Fo$stubs"
+if ($LASTEXITCODE -ne 0) { throw 'crt_stubs.c' }
 
 function Show-Positions([string[]]$lines, [string]$label) {
   # Scope openers carry "end = <offset>" on the line after their header; S_END, S_INLINESITE_END and S_PROC_ID_END close them.
@@ -59,7 +62,7 @@ function Invoke-Case([string]$set, [string]$dir, [string]$c, [string]$support, [
   foreach ($v in @('ref', 'noref')) {
     $opt = if ($v -eq 'ref') { @('/OPT:REF', '/OPT:ICF') } else { @('/OPT:NOREF', '/OPT:NOICF') }
     $stem = if ($v -eq 'ref') { $c } else { "$c.noref" }
-    $lo = & link /nologo /DEBUG:FULL @opt /NODEFAULTLIB /ENTRY:main /SUBSYSTEM:CONSOLE /INCREMENTAL:NO "/OUT:$dir\$stem.exe" "/PDB:$dir\$stem.pdb" "$dir\$support" "$dir\$c.old.obj" 2>&1
+    $lo = & link /nologo /DEBUG:FULL @opt /NODEFAULTLIB /ENTRY:main /SUBSYSTEM:CONSOLE /INCREMENTAL:NO "/OUT:$dir\$stem.exe" "/PDB:$dir\$stem.pdb" "$dir\$support" "$dir\$c.old.obj" $stubs 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Host "ERROR link $stem"; $lo | ForEach-Object { Write-Host $_ }; continue }
     Copy-Item "$dir\$stem.exe", "$dir\$stem.pdb" $dest
     $dump = (& $PdbUtil dump --symbols "$dir\$stem.pdb" 2>&1 | Out-String) -split "`r?`n"
@@ -98,13 +101,13 @@ foreach ($s in $sets) {
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   foreach ($d in $s.src) { Copy-Item "$d\*" $dir -Recurse -Force }
   $flags = @('/nologo', '/O2', '/Ob2', '/Z7', "/std:$($s.std)", '/GS-', '/c', '/W0')
-  & cl @flags @($s.def) "$dir\support.cpp" "/Fo$dir\support.obj"
+  & cl @flags /Oi- @($s.def) "$dir\support.cpp" "/Fo$dir\support.obj"
   if ($LASTEXITCODE -ne 0) { Write-Host "ERROR support $($s.name)"; continue }
   $cases = Get-ChildItem "$dir\*.old.cpp" | ForEach-Object { $_.Name -replace '\.old\.cpp$', '' } | Sort-Object
   foreach ($c in $cases) { Invoke-Case $s.name $dir $c 'support.obj' $flags 'cpp' }
   if ($s.name -eq 'wp60') {
     # h15: compiled as C, linked with a support object whose f and g have C linkage.
-    & cl @flags /DWP60_C_CASE "$dir\support.cpp" "/Fo$dir\support_c.obj"
+    & cl @flags /Oi- /DWP60_C_CASE "$dir\support.cpp" "/Fo$dir\support_c.obj"
     $cflags = @('/nologo', '/O2', '/Ob2', '/Z7', '/TC', '/GS-', '/c', '/W0')
     Invoke-Case $s.name $dir 'h15_c_helper' 'support_c.obj' $cflags 'c'
   }
