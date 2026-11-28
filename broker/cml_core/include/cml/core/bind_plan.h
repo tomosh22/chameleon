@@ -86,6 +86,8 @@ enum class BindSource : std::uint8_t {
     CompilandClosure,    //     ... a lambda's function-local static, by the identity of the closure class (WP-37)
     CompilandProcedure,  //     ... a function-local static, by its (matched) function and its place among the
                          //         function's statics of that name (WP-37, ADR-0042 amended; CML3570 when there are several)
+    CompilandHelper,     //     ... a static of a helper with no procedure of its own, by the record in the procedure that
+                         //         inlined it, proven by the patch (WP-64, R-72)
     PdbPublic,           // (3) S_PUB32
     PdbGlobal,           // (3) S_GDATA32
     ImportSlotPdb,       // (4) public __imp_X of the module's PDB
