@@ -559,6 +559,17 @@ Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, b
     enum class State { Before, Inside, Done } state = State::Before;
     std::size_t depth_inside = 0;  // scopes open since the wanted procedure's record, itself included
     bool walked = true;
+    // WP-66 (R-65): the scopes opened inside the wanted procedure, innermost last, with what each inline site records of
+    // itself (its inlinee and the offset of its S_INLINESITE_END); `sites_ok` turns false when one is too short to read or
+    // does not close where it says it ends.
+    struct Opened {
+        bool site = false;
+        std::uint32_t inlinee = 0;
+        std::uint64_t end = 0;
+    };
+    std::vector<Opened> opened;
+    bool sites_ok = true;
+    std::size_t sites_read = 0;  // inline sites of the procedure that name their inlinee
     for (std::uint64_t off = 4; off < c.symbol_bytes && state != State::Done;) {
         if (c.symbol_bytes - off < 4) {
             break;
@@ -568,6 +579,7 @@ Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, b
             walked = false;
             break;
         }
+        const std::uint64_t at = off;  // the record's offset in the module stream (what an S_INLINESITE's end field names)
         const std::uint16_t k = rd16(data + off + 2);
         const std::uint8_t* b = data + off + 4;
         const std::uint32_t n = reclen - 2;
@@ -583,10 +595,32 @@ Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, b
         if (cv::is_scope_opener(k)) {
             ++depth_inside;
             scopes.open(cv::is_proc(k) ? ScopeStack::Kind::Proc : (k == cv::S_BLOCK32 ? ScopeStack::Kind::Block : ScopeStack::Kind::Other), kOther);
+            Opened o;
+            if (k == cv::S_INLINESITE || k == cv::S_INLINESITE2) {
+                // pParent (4), pEnd (4), inlinee (4), then the binary annotations.
+                o.site = true;
+                if (n >= 12) {
+                    o.end = rd32(b + 4);
+                    o.inlinee = rd32(b + 8);
+                    ++sites_read;
+                } else {
+                    sites_ok = false;
+                }
+            }
+            opened.push_back(o);
             continue;
         }
         if (cv::is_scope_closer(k)) {
             scopes.close();
+            if (!opened.empty()) {
+                const Opened o = opened.back();
+                opened.pop_back();
+                if (o.site ? (k != cv::S_INLINESITE_END || at != o.end) : k == cv::S_INLINESITE_END) {
+                    sites_ok = false;
+                }
+            } else if (k == cv::S_INLINESITE_END) {
+                sites_ok = false;  // the procedure itself closed by a site's end
+            }
             if (--depth_inside == 0) {
                 state = State::Done;
             }
@@ -614,7 +648,21 @@ Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, b
         s.rva = impl.rva_or_none(rd16(b + 8), rd32(b + 4));
         s.block_path = path;
         s.plain_scopes = plain;
+        for (const Opened& o : opened) {
+            if (o.site) {
+                ++s.site_depth;
+                s.site_inlinee = o.inlinee;
+            }
+        }
         out.push_back(std::move(s));
+    }
+    // (A procedure that ends before its scopes are closed, or a site never closed, leaves `opened` non-empty.) A procedure
+    // without any inline site says nothing about inlined code: cl without /Zo writes none for the code it inlined, so "outside
+    // every site" is read only where the procedure records at least one (review of 3dcdbd3).
+    if (sites_ok && sites_read != 0 && state == State::Done && opened.empty()) {
+        for (ProcStatic& s : out) {
+            s.site_known = true;
+        }
     }
     if (!walked) {
         return Diag::make(diag::kBadModuleSymbols, "The symbols of module '" + std::string(c.object_name) + "' in '" + impl.path + "' are corrupt (a record leaves the symbol area).",

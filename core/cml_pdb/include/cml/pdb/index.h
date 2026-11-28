@@ -160,6 +160,9 @@ public:
         std::string name;               // as recorded: "operator()", "__invoke", "RTTI", "b_helper"
         std::string class_name;         // member: the class's name ("o2_step::<lambda_0>")
         std::string class_unique;       // member: its unique name without the unit's discriminator ("" when it has none)
+        // WP-66 (review): the unique name as recorded, discriminator included (its name back-references are resolved on this
+        // spelling, as closure_of does on a procedure's class, before the discriminator is dropped).
+        std::string class_unique_raw;
         // WP-60 (R-57): a function's parent scope (LF_FUNC_ID: the LF_STRING_ID it names, "JPH", "`anonymous namespace'"; ""
         // for none). false: the record names a scope that cannot be read (the inlinee stays readable; only its scope is unknown).
         bool scope_known = true;
