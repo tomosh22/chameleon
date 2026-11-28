@@ -439,9 +439,9 @@ struct Rig {
                 answer.status = arm_result;
                 answer.message = arm_result != 0 ? "not an injection stage of the agent" : "armed";
                 std::lock_guard<std::mutex> lock(mutex);
-                agent_threads.emplace_back([hook = on_arm, request = *arm, answer = std::move(answer), target = &l] {
+                agent_threads.emplace_back([hook = on_arm, request = *arm, reply_message = std::move(answer), target = &l] {
                     hook(request);
-                    target->deliver(answer);
+                    target->deliver(reply_message);
                 });
                 return Result<void>();
             }
@@ -2706,9 +2706,9 @@ TEST_CASE("revert injection (WP-62): an agent that does not answer {\"stage\":\"
     std::atomic<bool> answered{false};
     std::optional<Result<Value>> disarm;
     std::thread disarmer;
-    rig.on_arm = [none_sent = &none_sent, answer_now](const ipc::ArmFault& arm) {
+    rig.on_arm = [sent = &none_sent, answer_now](const ipc::ArmFault& arm) {
         if (arm.stage == "none") {
-            none_sent->set_value();
+            sent->set_value();
             (void)answer_now.wait_for(std::chrono::seconds(60));  // the agent is unresponsive until the test lets it answer
         }
     };
@@ -2755,9 +2755,9 @@ TEST_CASE("fault injection (WP-62): inject-failure commands reach the agent in t
     std::atomic<bool> arming_done{false};
     std::thread disarmer;
     std::thread armer;
-    rig.on_arm = [&order_mutex, &applied, none_sent = &none_sent, answer_now](const ipc::ArmFault& arm) {
+    rig.on_arm = [&order_mutex, &applied, sent = &none_sent, answer_now](const ipc::ArmFault& arm) {
         if (arm.stage == "none") {
-            none_sent->set_value();
+            sent->set_value();
             (void)answer_now.wait_for(std::chrono::seconds(60));
         }
         std::lock_guard<std::mutex> lock(order_mutex);

@@ -524,7 +524,7 @@ void ReloadService::on_session_changed(std::uint64_t agent_id) {
             EventBus* bus = events_;
             const std::uint32_t pid = snap.pid;
             // WP-26b: archive members that cannot be reloaded (CML5920), once per module.
-            const std::shared_ptr<CallbackGate> gate = index_callbacks_;  // WP-62: the bus is this service's for its lifetime only
+            // WP-62: `gate` (above) also ends these: the bus is this service's for its lifetime only.
             spec.on_skipped_archive_members = [bus, pid, gate](const Diag& d) {
                 if (const CallbackGate::Scope alive(*gate); alive) {
                     bus->publish(make_diag_event(d, "warning", "enable", pid));
