@@ -709,6 +709,57 @@ TEST_CASE("R-69 (review 4, item 5): entry refs inside an instruction, EH state k
     }
 }
 
+TEST_CASE("R-69 (cl acceptance, run 46160563125): cl's EH funclet tail-jumps to _Init_thread_abort with the guard in rcx") {
+    // cl's `.text$x` unwind funclet of a thread-safe static: `lea rcx, [$TSS0]; jmp _Init_thread_abort` (E9 rel32), or the
+    // same through the import (`jmp qword ptr [__imp__Init_thread_abort]`, FF 25), as its last instruction.
+    for (const bool import : {false, true}) {
+        CAPTURE(import);
+        Asm a = cl_thread_safe();
+        a.raw({0xCC, 0xCC});
+        a.starts.push_back(a.here());                       // ?dtor$0@?0??counter@@YAHXZ@4HA
+        a.raw({0x48, 0x8D, 0x0D}).rel(kG);                  //   lea rcx, [rip+G]
+        if (import) {
+            a.raw({0xFF, 0x25}).rel("__imp__Init_thread_abort");  //   jmp qword ptr [rip+__imp__Init_thread_abort]
+        } else {
+            a.raw({0xE9}).rel("_Init_thread_abort");        //   jmp _Init_thread_abort
+        }
+        a.raw({0xCC, 0xCC, 0xCC});                          //   padding
+        const GuardCodeReading r = read(a, kG, GuardCodeKind::ThreadSafe);
+        REQUIRE(r.proved);
+        CHECK(r.statics == std::set<std::string>{kA});
+    }
+    {
+        // A jmp to _Init_thread_abort without the guard's lea right before it: its argument is not known.
+        Asm a = cl_thread_safe();
+        a.starts.push_back(a.here());
+        a.raw({0x48, 0x8B, 0xCB});                          //   mov rcx, rbx
+        a.raw({0xE9}).rel("_Init_thread_abort");            //   jmp _Init_thread_abort
+        const GuardCodeReading r = read(a, kG, GuardCodeKind::ThreadSafe);
+        CHECK_FALSE(r.proved);
+        CHECK(contains(r.why, "does not take a guard's address from `lea rcx, [rip+guard]` right before it"));
+    }
+    {
+        // The guard's lea and a jmp to _Init_thread_abort that is not the funclet's last instruction: not read.
+        Asm a = cl_thread_safe();
+        a.starts.push_back(a.here());
+        a.raw({0x48, 0x8D, 0x0D}).rel(kG);                  //   lea rcx, [rip+G]
+        a.raw({0xE9}).rel("_Init_thread_abort");            //   jmp _Init_thread_abort
+        a.raw({0x33, 0xC0, 0xC3});                          //   xor eax, eax; ret (code behind it)
+        const GuardCodeReading r = read(a, kG, GuardCodeKind::ThreadSafe);
+        CHECK_FALSE(r.proved);
+        CHECK(contains(r.why, "for a call of '_Init_thread_abort'"));
+    }
+    {
+        // Header and footer stay call-only: `lea rcx, [G]; jmp _Init_thread_header` is not read.
+        Asm a = cl_thread_safe();
+        a.starts.push_back(a.here());
+        a.raw({0x48, 0x8D, 0x0D}).rel(kG);                  //   lea rcx, [rip+G]
+        a.raw({0xE9}).rel("_Init_thread_header");           //   jmp _Init_thread_header
+        const GuardCodeReading r = read(a, kG, GuardCodeKind::ThreadSafe);
+        CHECK_FALSE(r.proved);
+    }
+}
+
 TEST_CASE("R-69 (reader): shapes that are not read refuse") {
     struct Bad {
         const char* what;

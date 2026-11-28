@@ -176,6 +176,21 @@ std::string hex_bytes(std::span<const std::byte> data, std::uint32_t offset, std
     return out;
 }
 
+// Function padding: int3, nop, and the multi-byte nops (0F 1F, with 66 prefixes).
+bool is_padding_bytes(const std::uint8_t* p, std::uint32_t len) {
+    std::uint32_t i = 0;
+    while (i < len && p[i] == 0x66) {
+        ++i;
+    }
+    if (i < len && (p[i] == 0xCC || p[i] == 0x90)) {
+        return i + 1 == len;
+    }
+    if (i + 1 < len && p[i] == 0x2E) {
+        ++i;  // cs: in `nopw %cs:(...)`
+    }
+    return i + 1 < len && p[i] == 0x0F && p[i + 1] == 0x1F;
+}
+
 bool single_bit(std::uint64_t v) { return v != 0 && (v & (v - 1)) == 0 && v <= 0xFFFFFFFFull; }
 
 // The register an `or` / `and` / `bts` / `btr` of an immediate writes, when that is all the instruction does (else kNone):
@@ -535,6 +550,7 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
         const std::int64_t tail = static_cast<std::int64_t>(insn.start) + insn.length - (static_cast<std::int64_t>(rel.offset) + 4);
         return static_cast<std::int64_t>(a) + tail - rel.rel_tail;
     };
+    const auto is_padding = [&](const Insn& insn) { return is_padding_bytes(base + insn.start, insn.length); };
     const auto memory_operand = [&](const Insn& insn, const GuardCodeReloc& rel) {
         const Ops& o = insn.ops;
         return o.ok && o.riprel && (insn.flags & lde::kInsnRipRel) != 0 && rel.offset == insn.start + o.disp_at;
@@ -585,14 +601,24 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
                 const Ops& c = call.ops;
                 const bool direct_call = c.ok && !c.map0f && c.op == 0xE8 && call.relocs.size() == 1;
                 const bool import_call = c.ok && !c.map0f && c.op == 0xFF && c.has_modrm && (c.reg & 7u) == 2u && c.riprel && call.relocs.size() == 1;
-                if (import_call && callee.compare(0, 6, "__imp_") == 0) {
+                // cl's EH funclet tail-jumps to _Init_thread_abort (acceptance run 46160563125): a relocated jmp, the
+                // funclet's last instruction (only padding behind it), is read as an Abort, and only for that function.
+                const bool direct_jmp = c.ok && !c.map0f && c.op == 0xE9 && call.relocs.size() == 1;
+                const bool import_jmp = c.ok && !c.map0f && c.op == 0xFF && c.has_modrm && (c.reg & 7u) == 4u && c.riprel && call.relocs.size() == 1;
+                if ((import_call || import_jmp) && callee.compare(0, 6, "__imp_") == 0) {
                     callee = callee.substr(6);
+                }
+                bool last = true;
+                for (std::uint32_t k = i + 2; last && k < code.size() && !is_start[k]; ++k) {
+                    last = is_padding(code[k]);
                 }
                 if ((direct_call || import_call) && callee == "_Init_thread_header") {
                     insn.use = Use::Header;
                 } else if ((direct_call || import_call) && callee == "_Init_thread_footer") {
                     insn.use = Use::Footer;
                 } else if ((direct_call || import_call) && callee == "_Init_thread_abort") {
+                    insn.use = Use::Abort;
+                } else if ((direct_jmp || import_jmp) && callee == "_Init_thread_abort" && last) {
                     insn.use = Use::Abort;
                 } else {
                     return fail(out, "the address of the guard is loaded at " + where(i) + " for " +
@@ -676,6 +702,38 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
             return fail(out, "the value stored to the guard at " + where(i) + " is not an or (or and) of a constant by the instruction before it, " + where(i - 1));
         }
         return fail(out, "the guard is used at " + where(i) + " by an instruction that is not read");
+    }
+    // Thread-safe guards: every call of (or jump to) the CRT's guard functions must take its argument from `lea rcx, [rip+g]`
+    // right before it, whatever guard g is (another static's guard is that guard's business); one that does not is not read.
+    if (kind_ == GuardCodeKind::ThreadSafe) {
+        for (std::uint32_t i = 0; i < code.size(); ++i) {
+            const Insn& insn = code[i];
+            const Ops& c = insn.ops;
+            const bool branch = c.ok && !c.map0f && insn.relocs.size() == 1 &&
+                                (c.op == 0xE8 || c.op == 0xE9 || (c.op == 0xFF && c.has_modrm && ((c.reg & 7u) == 2u || (c.reg & 7u) == 4u) && c.riprel));
+            if (!branch) {
+                continue;
+            }
+            std::string callee = relocs[insn.relocs[0]].target;
+            if (callee.compare(0, 6, "__imp_") == 0) {
+                callee = callee.substr(6);
+            }
+            if (callee != "_Init_thread_header" && callee != "_Init_thread_footer" && callee != "_Init_thread_abort") {
+                continue;
+            }
+            bool lea = i > 0 && pred[i].size() == 1 && pred[i][0] == i - 1 && !is_entry[i];
+            if (lea) {
+                const Ops& l = code[i - 1].ops;
+                bool relocated = false;
+                for (const std::uint32_t k : code[i - 1].relocs) {
+                    relocated = relocated || relocs[k].offset == code[i - 1].start + l.disp_at;
+                }
+                lea = l.ok && !l.map0f && l.op == 0x8D && (l.rex & 0x08) != 0 && l.reg == 1 && l.riprel && relocated;
+            }
+            if (!lea) {
+                return fail(out, "the call of '" + callee + "' at " + where(i) + " does not take a guard's address from `lea rcx, [rip+guard]` right before it");
+            }
+        }
     }
     // A claim (or a release) stored from a register sets one bit (clears bits) in the guard's value only if the register
     // holds that value: on every path back from the `or` (`and`), the register is loaded from the guard (`mov r32, [guard]`,
