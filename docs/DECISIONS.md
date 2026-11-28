@@ -1687,3 +1687,81 @@ keeping `static int n = 0;` and gaining a dynamic static) reloads with both stat
 
 WP-60..WP-63 start together. WP-60 and WP-63 share `bind_plan.cpp` (whoever merges second merges main and re-runs CI). WP-61 and
 WP-62 both touch the agent link; WP-62 must not change agent behaviour. Rules as in ADR-0043.
+
+**Rulings (wave 15):**
+- WP-61 (#93): the R-71 failure was in the test: the scripted broker stored its Welcome ABI after its constructor returned, while the agent
+  was already connecting, so an old-ABI Welcome made the agent report the module as `ModuleLoaded`. No agent path sends a request before
+  the module is reported. Accepted on Windows evidence (a deterministic reproduction of R-71's signature and a 50-run repeat step).
+- WP-60 (#94), high review: the first version made any function with a static that inlined a free function (`std::max`, header helpers)
+  refuse on every edit. Ruled too broad: a free-function helper is cleared by proof, either from the patch (the patch's procedure still
+  inlines the same helper, the helper's source file checksum is unchanged, and the patch defines no static of the record's name in the
+  helper's scope) or, for clang compilands only, from external linkage (an S_GPROC32 or public of the same name and signature). Member
+  templates instantiated with internal types count as internal. Clearing by record kind is clang-only.
+- WP-63 (#95), high review: a bitmask claim counts only a candidate the region writes, follows forward branches to the join, and needs the
+  register proved to hold the guard's value (or a memory-destination `or`/`bts`); any undecoded code or unconsumed candidate relocation
+  in a guard-using section fails the reading; aliases of the guard (section-symbol or label relocations, data relocations by section)
+  are refused. A kept static written through a pointer loaded from memory by a new static's initialiser is an accepted residual (it is
+  the program's own semantics, run once).
+- WP-62 (#96), medium review: the condition-variable gate hid the cycle from TSan instead of removing it for callbacks that run under a
+  send lock. The test rig's scripted agents run their answers outside the send lock, and the invariant (never take the gate under an
+  AgentLink send lock) is documented. The release package never takes the gate (CML_FAULT_INJECTION=OFF).
+- R-72 (found by WP-60) is a pre-existing silent reset and leads wave 16.
+- WP-62, second review round: the orchestrator's requirement that operations never wait on an agent round trip contradicted R-51 (an arming
+  never lands mid-operation) and produced three ways to leave an agent armed without a record (3d2c56d). Withdrawn: operations wait for an
+  inject-failure command's round trips, only in fault-injection builds (test tooling); the 8af102f gate stands. Converged at 94c96ca
+  (ADR-0018); the stalled-agent residual and four nits are R-74.
+- WP-60 and WP-63 converged after three and four review rounds (ADR-0018). WP-63's remaining over-refusals are R-73.
+- WP-63 (#95), acceptance failure 1 (ci 46160563125): cl's EH funclet tail-jumps to `_Init_thread_abort`; a relocated jmp right behind
+  the guard's `lea rcx` and ending the funclet is accepted as an Abort (738dde4). Convergence review of the fix: the two important findings
+  (Abort placement; CRT guard calls in branch forms the lea rule skips) cannot re-initialise a bound static under WP-63's acceptance rule and
+  are not compiler output; ruled residuals (R-75), merged on green.
+
+## ADR-0048 Wave 16: the inlined helper's silent reset, guard-reader hygiene, cl position evidence, fault-injection residuals (WP-64..WP-67)
+
+**Date:** 2026-11-28 · **Status:** Accepted (wave 15 closed with #95)
+
+Wave 15 (ADR-0047) closed R-57, R-69, R-70 and R-71. It found R-72, a pre-existing silent reset: a `static` helper with a function-local
+static, inlined into every caller, has no procedure, so its static in the patch is decided new and the patched caller runs its initialiser
+again. A silent reset is the class "refuse what cannot be proven" exists to stop, so R-72 leads. The rest tighten what wave 15 left as
+documented residuals, and take cl's position evidence (R-65) to remove an over-refusal on cl. R-64 (the build tree's `.obj` as identity
+evidence) waits: it is the largest and only removes over-refusals.
+
+| WP | Roadmap | Title | Branch | Review |
+|---|---|---|---|---|
+| WP-64 | R-72 | An inlined helper's static is never reset by a reload of its file | `wp/64-helper-reset` | high (bind planner) |
+| WP-65 | R-75, R-73 | Guard-code reader: proof hygiene and the deferred over-refusals | `wp/65-guard-reader` | high (bind planner) |
+| WP-66 | R-65 | cl: a static inside an inlined closure's or helper's `S_INLINESITE` is the inlinee's | `wp/66-cl-inline-position` | high (bind planner) |
+| WP-67 | R-74 | Fault injection with a stalled agent | `wp/67-stalled-agent` | medium |
+
+### WP-64: an inlined helper's static is never reset (R-72)
+
+**Decision.** A function-local static of the patch whose own function has no procedure in the old image is looked for in the procedures
+whose inline sites name that function (WP-51's inline-site reading, as WP-56 searches enclosing procedures for lambdas). Where its record is
+found and proven the inlinee's (the WP-60 patch proof: same inlinee, unchanged files, a single candidate), it binds; otherwise the reload
+is refused with CML3207 instead of resetting the static. **Acceptance:** spike case `h9_keep_helper` keeps its static across a reload under
+clang-cl /O2 and cl /O2 in a fixture step, in every cell; a case whose proof fails refuses; corpus `fail=0` with the count of statics bound
+or refused this way per cell.
+
+### WP-65: guard-code reader hygiene and over-refusals (R-75, R-73)
+
+**Decision.** R-75's five items (Abort placement limited to funclets or the header's region; every relocation to a CRT guard function in a
+guard section is in an accepted form; `__imp_` for indirect forms; the funclet-tail test not tied to symbols; message and tests) and R-73's
+over-refusals (cl `$LN` labels that only EH/unwind tables reference are not entries; the remaining pure-read forms). **Acceptance:** each
+R-75 shape refuses in a unit case; the cl fixture cells still prove guard_bits; a cl case with `$LN` labels inside a region now proves; corpus
+`fail=0`; Jolt clang-cl plan_ms within budget.
+
+### WP-66: cl's inline-site position proves the owner (R-65)
+
+**Decision.** Under cl, a static and its `$TSS` guard recorded inside an inlinee's `S_INLINESITE` range (between the site and its
+`S_INLINESITE_END`) belong to that inlinee, and the caller's own statics lie outside every site. Use this as a proof for WP-40/WP-51/WP-53/
+WP-60's refusals under cl (bind where the position proves the owner), never under clang-cl. **Acceptance:** WP-53's cl case that is refused
+with `/OPT:REF` binds; every clang-cl refusal is unchanged; unit cases on real cl inputs; corpus `fail=0` with fewer CML3207 in cl cells.
+
+### WP-67: fault injection with a stalled agent (R-74)
+
+**Decision.** finish_injection puts a record back when its ArmFault(0) is unanswered; no record is kept for a closed link of an exited
+process; the warnings name what the agent did answer, for every group; fault_injection.h states the real bound of the wait. Fault-injection
+builds only. **Acceptance:** unit tests for each case under the TSan job; no change in the release package (CML_FAULT_INJECTION=OFF).
+
+WP-64..WP-67 start together; WP-64, WP-65 and WP-66 share `bind_plan.cpp` (whoever merges second merges main and re-runs CI). Rules as in
+ADR-0043.
