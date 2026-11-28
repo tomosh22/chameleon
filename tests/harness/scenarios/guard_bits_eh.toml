@@ -1,0 +1,57 @@
+# Scenario `guard_bits_eh` (WP-65, R-73 / R-75; ADR-0047): the fixture guard_bits (/O2 /Ob2, /EHsc) in every cell.
+#   gb_eh_counter() (bits_eh.cpp, thread-safe statics) keeps a constant-initialised `static int calls = 0;` and edit eh_3
+#   adds `static GbPair pair(600000);`, whose forced-inline constructor builds two GbBoxes with destructors. Between the two
+#   constructions the EH state changes inside the region of the new static's external guard, so the EH tables name places
+#   inside it (clang-cl: ip2state keys; cl: `$LN` labels, which WP-65 reads as lookup keys when only the unwind / EH tables
+#   name them), and the EH funclets destroy pair.first and call _Init_thread_abort with the guard (read only in a funclet).
+#   clang-cl must apply the edit (the guard is new, calls keeps counting; the same shape is the unit case s4_pair_dtor).
+#   Under cl the reload applies or is refused with CML3600 (allow_error): the broker log's `WP63-GUARD-CODE ... verdict=`
+#   line, and the CML3600 message's reason, are the cl evidence R-73 asked for. Either way calls is never reset.
+name = "guard_bits_eh"
+description = "fixture guard_bits (/O2 /Ob2, /EHsc): an inline function that keeps a constant-initialised static gains one whose initialiser changes the EH state inside its guard's region"
+fixture = "guard_bits"
+timeout_s = 240
+
+[[step]]
+kind = "launch"
+
+[[step]]
+kind = "expect_module_enabled"
+module = "fixture_guard_bits.exe"
+within_s = 15
+
+[[step]]
+kind = "expect_stdout"
+regex = "TICK n=\\d+ .* made=0 eh=50\\d{4} ehx=0 emark=1\\b"
+within_s = 20
+
+# eh_3: gb_eh_counter() gains `pair` (its own external guard `?$TSS<n>` in calls' block).
+[[step]]
+kind = "edit"
+patch = "edits/eh_3.edit"
+
+[[step]]
+kind = "reload"
+within_s = 120
+allow_error = "CML3600"
+
+# clang-cl: the reload applied (cl: not checked; it may have been refused).
+[[step]]
+kind = "expect_reload_result"
+key = "patched"
+value = 1
+compiler = "clang-cl"
+
+# Applied or not, calls continues from its value before the reload (a reset would restart eh at 500001).
+[[step]]
+kind = "expect_monotonic"
+key = "eh"
+min_samples = 20
+since_reload = 10
+within_s = 20
+
+# Applied: the pair is constructed once (made 0 -> 2, its two boxes) and ehx = 600001 + hits; refused: made 0, ehx 0.
+[[step]]
+kind = "expect_stdout"
+regex = "TICK n=\\d+ .* made=(2 eh=50\\d{4} ehx=60\\d{4} emark=2|0 eh=50\\d{4} ehx=0 emark=1)\\b"
+within_s = 10
