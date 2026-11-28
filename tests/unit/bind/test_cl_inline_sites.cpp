@@ -569,3 +569,124 @@ TEST_CASE("WP-66 review (6): a record in an inlinee's site is dropped from the o
     CHECK(c.decision(kOwnGuard).decision != DecisionKind::BindOldData);
     CHECK(contains(c.errors(), "'f::$TSS0'"));
 }
+
+// ---- review of 3dcdbd3, items 1, 3 and 4, and the shape of item 6: real cl inputs of the round-3 probe (run 46186189574) -------
+
+namespace {
+
+// The data records of the first procedure whose name begins with `prefix`, as proc_statics reads them.
+std::vector<pdb::ProcStatic> statics_of_prefix(const pdb::PdbIndex& pdb, const std::string& compiland, const std::string& prefix) {
+    std::vector<std::uint32_t> cis = pdb.compilands_by_object_name(compiland);
+    if (cis.empty()) {
+        cis = pdb.compilands_by_object_stem(compiland);
+    }
+    REQUIRE(cis.size() == 1);
+    REQUIRE(pdb.load_compiland(cis[0]).has_value());
+    const auto syms = pdb.compiland_symbols(cis[0]);
+    REQUIRE(syms.has_value());
+    for (const pdb::SymbolView& v : *syms) {
+        if (pdb::is_proc_kind(v.kind) && v.name.substr(0, prefix.size()) == prefix) {
+            const auto st = pdb.proc_statics(v);
+            REQUIRE(st.has_value());
+            return *st;
+        }
+    }
+    FAIL("no procedure " << prefix);
+    return {};
+}
+
+bool bound(const Case& c, const std::string& symbol) {
+    const SymbolDecision* d = c.plan.find_decision(symbol);
+    return d != nullptr && d->decision == DecisionKind::BindOldData;
+}
+
+}  // namespace
+
+TEST_CASE("WP-66 review (1): a lambda of f inlined into another procedure is seen, so a renumbered lambda takes no deleted one's record") {
+    // k1: lambda_1 inlined into f, lambda_2 into the kept `call<lambda_2>`; the edit deletes lambda_1, so the old lambda_2 is the
+    // patch's lambda_1 (same signature). Read only in f's sites, the patch's lambda_1 would take the deleted lambda_1's record.
+    const auto pdb = pdb::PdbIndex::open_pdb(path_of("k1_elsewhere.pdb"));
+    REQUIRE(pdb.has_value());
+    const std::vector<pdb::ProcStatic> elsewhere = statics_of_prefix(**pdb, "k1_elsewhere.old.obj", "call<");
+    REQUIRE(elsewhere.size() == 2);
+    CHECK(elsewhere[0].name == "x");
+    CHECK(elsewhere[0].site_known);
+    CHECK(elsewhere[0].site_depth == 1);
+    for (const char* stem : {"k1_elsewhere", "k1_elsewhere.noref"}) {
+        CAPTURE(stem);
+        const Case c("k1_elsewhere", stem);
+        CAPTURE(c.errors());
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+        CHECK_FALSE(bound(c, kX));
+        CHECK(contains(c.errors(), "CML3207"));
+    }
+}
+
+TEST_CASE("WP-66 review (3): a record of the closure's call operator in a helper's site there is the helper's, not the lambda's") {
+    // k3 (/OPT:NOREF): lambda_2's call operator inlined h, whose static x lies in h's site there; the edit declares x in lambda_2
+    // itself. Not paired by site (and never taught to the layout); WP-40's rules and the code proof refuse it.
+    const char* const x2 = "?x@?1???R<lambda_2>@?1??f@@YAXXZ@QEBA@XZ@4UObj@@A";
+    const auto pdb = pdb::PdbIndex::open_pdb(path_of("k3_op_helper.noref.pdb"));
+    REQUIRE(pdb.has_value());
+    const std::vector<pdb::ProcStatic> op = statics_of_prefix(**pdb, "k3_op_helper.old.obj", "`f'::`2'::<lambda_2>::operator()");
+    REQUIRE(op.size() == 2);
+    CHECK(op[0].site_known);
+    CHECK(op[0].site_depth == 1);
+    for (const char* stem : {"k3_op_helper", "k3_op_helper.noref"}) {
+        CAPTURE(stem);
+        const Case c("k3_op_helper", stem);
+        CAPTURE(c.errors());
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+        CHECK_FALSE(bound(c, x2));
+    }
+}
+
+TEST_CASE("WP-66 review (4): inner lambdas tied to their closures by resolved names only are not paired by site") {
+    // k4 (/OPT:NOREF): two inner lambdas with a static x each, inlined into the kept outer call operator, which has an x of its
+    // own; cl spells the inner statics' scopes with back-references (WP-56). The by-site step gives up; WP-40/56 refuse them.
+    const char* const inner1 = "?x@?1???R<lambda_1>@?1???R1?1??f@@YAXXZ@QEBAHXZ@QEBAAEAUObj@@XZ@4U3@A";
+    const char* const inner2 = "?x@?1???R<lambda_2>@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@QEBAAEAUObj@@XZ@4U4@A";
+    const Case c("k4_resolved", "k4_resolved.noref");
+    CAPTURE(c.errors());
+    CHECK_FALSE(c.accepted());
+    CHECK(c.by_site() == 0);
+    CHECK_FALSE(bound(c, inner1));
+    CHECK_FALSE(bound(c, inner2));
+}
+
+TEST_CASE("WP-66 (round 3): a lambda's static recorded in its site in another procedure is not made new (k4, /OPT:REF)") {
+    // The outer lambda of f is inlined into the kept `call<lambda_1>` with its x, the inner lambdas' x two sites deep: none has a
+    // candidate, and on main all six statics were made new (the live objects reset). Under cl the records lie in the sites of
+    // the statics' own closures: refused (CML3207).
+    const Case c("k4_resolved");
+    CAPTURE(c.errors());
+    CHECK_FALSE(c.accepted());
+    for (const char* name : {"?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@4UObj@@A", "?x@?1???R<lambda_1>@?1???R1?1??f@@YAXXZ@QEBAHXZ@QEBAAEAUObj@@XZ@4U3@A",
+                             "?x@?1???R<lambda_2>@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@QEBAAEAUObj@@XZ@4U4@A"}) {
+        CAPTURE(name);
+        CHECK(contains(c.errors(), std::string("('") + name + "') in k4_resolved.patch.obj would be new in the patch"));
+    }
+    CHECK(contains(c.errors(), "the inline site of 'f::__l2::<lambda_1>::operator()' there"));
+}
+
+TEST_CASE("WP-66 (round 3): an own static whose initialiser is inlined code lies outside that code's site (z1, z2)") {
+    // The shape item 6 asked about: `static Obj y = []{ ... }();` (z1) and `static Obj y = mk(3);` with mk inlined (z2). cl
+    // records y and its guard directly in f, outside the initialiser's site: y is f's own, and the edit of f binds it.
+    for (const char* name : {"z1_init_lambda", "z2_init_helper"}) {
+        CAPTURE(name);
+        const auto pdb = pdb::PdbIndex::open_pdb(path_of(std::string(name) + ".pdb"));
+        REQUIRE(pdb.has_value());
+        const std::vector<pdb::ProcStatic> st = statics_of(**pdb, std::string(name) + ".old.obj", "f");
+        REQUIRE(st.size() == 2);
+        for (const pdb::ProcStatic& s : st) {
+            CHECK(s.site_known);
+            CHECK(s.site_depth == 0);
+        }
+        const Case c(name);
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(c.decision("?y@?1??f@@YAXXZ@4UObj@@A").old_address.rva == 0x3010);
+    }
+}

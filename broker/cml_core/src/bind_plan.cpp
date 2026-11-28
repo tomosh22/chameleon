@@ -2182,6 +2182,13 @@ bool Planner::pair_by_inline_site(const std::string& base, const std::string& en
             }
         }
         for (const std::size_t c : hits[m]) {
+            // (Round-3 probe, k3: a record in the closure's own call operator that lies in the inline site of a helper there is
+            // the helper's static, not the closure's.)
+            const RecordSite& rs = record_site(*free_cands[c]);
+            if (rs.known && rs.depth != 0) {
+                return give_up("the record at rva " + hex(free_cands[c]->rva) + " in the call operator '" + std::string(free_cands[c]->parent_name) +
+                               "' lies in the inline site of '" + (rs.inlinee.readable ? rs.inlinee.name : std::string("(unreadable)")) + "' there");
+            }
             mine[m].push_back(c);  // a record of its own closure's call operator (cl's twin, kept without /OPT:REF)
             if (!old_sig_known && free_cands[c]->parent_proc != pdb::kNoSymbol && free_cands[c]->parent_proc < comp_syms_.size()) {
                 const pdb::FunctionSignature& s = old_signature(comp_syms_[free_cands[c]->parent_proc]);
@@ -5558,15 +5565,23 @@ void Planner::refuse_reset_statics() {
             CML_LOG(Trace, "bind: new static %s: old record '%s' at rva %s in '%s' (function '%s'): %s", s.name.c_str(), std::string(v.name).c_str(), hex(v.rva).c_str(),
                     std::string(proc.name).c_str(), proc_top.c_str(), same ? "of its function: refused" : "another function");
             // WP-66 (R-65): under cl the record of a static of a function that another procedure inlined lies in that function's
-            // inline site there (the probe's h1, e1: a helper `h` with no procedure of its own). Its function is the inlinee's
-            // (inlinee_is_function: the name, template arguments aside, and the class or scope where they can be read; closure
-            // code is WP-40's and WP-53's).
+            // inline site there (the probe's h1, e1: a helper `h` with no procedure of its own; k4: a lambda inlined into a kept
+            // `call<lambda>`). Its function is the inlinee's: a closure by its unique name against the static's scope, a function
+            // by inlinee_is_function (the name, template arguments aside, and the class or scope where they can be read).
             std::string inlinee;
             if (!same && top.has_value() && cl_positions()) {
                 const RecordSite& site = record_site(v);
                 const pdb::PdbIndex::Inlinee& e = site.inlinee;
-                if (site.known && site.depth != 0 && e.readable && !is_closure_class(e.class_unique, e.class_name) && inlinee_is_function(e, *top)) {
-                    inlinee = e.class_name.empty() ? e.name : e.class_name + "::" + e.name;
+                if (site.known && site.depth != 0 && e.readable) {
+                    if (const std::optional<ClosureId> closure = closure_of_inlinee(e)) {
+                        // (Round-3 probe, k4: a lambda of f inlined into a kept `call<lambda>`, the record in its site there; the
+                        // static's own closure, as the closure step compares them.)
+                        if (!call_operator_scope(s.name).empty() && closure_begins(own_closure_scope(s), own_closure_key(s), closure->tail, closure->key)) {
+                            inlinee = e.class_name + "::" + e.name;
+                        }
+                    } else if (inlinee_is_function(e, *top)) {
+                        inlinee = e.class_name.empty() ? e.name : e.class_name + "::" + e.name;
+                    }
                 }
             }
             if (!same && inlinee.empty()) {
