@@ -347,6 +347,13 @@ struct Synth {
     }
     std::string patch_function;  // a static function the patch defines out of line (its decorated name), or ""
     tp::Records& r() { return w.tu().symbols; }
+    // The TU becomes a C compiland (S_COMPILE3 language C); call before adding records.
+    void c_language() {
+        tp::Records fresh;
+        fresh.objname(w.tu().name);
+        fresh.compile3(0, 0, 0xD0, "Test Compiler 19.44");
+        w.tu().symbols = std::move(fresh);
+    }
     // LF_MFUNC_ID of `int cls::name()`, a member of class `cls`.
     std::uint32_t member(const std::string& cls, const std::string& unique, const std::string& name) {
         const std::uint32_t c = tpi.add(tp::kLfClass, tp::lf_udt(cls, unique, true));
@@ -443,7 +450,7 @@ namespace {
 
 // The static of `kh` is listed for the proof by the code of `f` (with the flag), or refused (without it), never decided new.
 void check_fail_closed(Synth& with_flag, Synth& without, const std::vector<std::pair<std::string, std::uint32_t>>& statics, const std::string& symbol,
-                       const std::string& could) {
+                       const std::string& could, const std::string& proc = "f") {
     std::vector<Diag> errors;
     const BindPlan p = with_flag.plan(statics, &errors);
     std::string all = all_of(errors);
@@ -452,7 +459,7 @@ void check_fail_closed(Synth& with_flag, Synth& without, const std::vector<std::
     CHECK(p.find_decision(symbol)->decision == DecisionKind::BindOldData);
     REQUIRE(p.inlined_owner_statics.size() == 1);
     CHECK(p.inlined_owner_statics.front().inlinee_static);
-    CHECK(p.inlined_owner_statics.front().proc == "f");
+    CHECK(p.inlined_owner_statics.front().proc == proc);
     CHECK(contains(p.inlined_owner_statics.front().risk, could));
     std::vector<Diag> refused;
     const BindPlan q = without.plan(statics, &refused, false);
@@ -655,26 +662,30 @@ TEST_CASE("WP-64 (R-72, delta review of 5a29f8c, finding 4): cl's guard is not t
     CHECK(p.find_decision(z)->decision == DecisionKind::PatchNewData);
 }
 
-TEST_CASE("WP-64 (R-72, review of e62324d, finding 3): an internal function the patch inlined everywhere has a procedure of its own") {
-    // The old image has `kh` out of line, the only procedure of its name, with a readable signature; the patch defines no function
-    // of that name (it inlined kh everywhere), and f holds an unrelated `y`. kh's new `y` is new, as on main.
-    Synth s;
-    s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, s.fn_int);
-    s.r().end();
-    s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
-    s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
-    s.r().end();
+TEST_CASE("WP-64 (R-72, check of 5e75711): a function the patch inlined everywhere, without an exact-identity procedure, is refused unless proven") {
+    // The old image has `kh` out of line, the only procedure of its name, with a readable signature; the patch defines no function of
+    // that name. Being the only procedure of the name proves nothing (an overload's copy can be it): listed for f's code, refused
+    // without the flag ("could not be shown to have a procedure of its own"), never new. The accepted over-refusal.
+    const auto build = [](Synth& s) {
+        s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, s.fn_int);
+        s.r().end();
+        s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+        s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+        s.r().end();
+    };
+    Synth a;
+    Synth b;
+    build(a);
+    build(b);
+    check_fail_closed(a, b, {{kSynY, 0x40}}, kSynY, "'f' (rva 0x1060) holds a record 'y'");
     std::vector<Diag> errors;
-    const BindPlan p = s.plan({{kSynY, 0x40}}, &errors);
-    const std::string all = all_of(errors);
-    CAPTURE(all);
-    CHECK_FALSE(contains(all, kSynY));
-    CHECK(p.inlined_owner_statics.empty());
-    CHECK(p.find_decision(kSynY)->decision == DecisionKind::PatchNewData);
-    CHECK(contains(p.find_decision(kSynY)->reason, "has no record in compiland"));
+    Synth c;
+    build(c);
+    (void)c.plan({{kSynY, 0x40}}, &errors, false);
+    CHECK(contains(all_of(errors), "and its function 'kh' could not be shown to have a procedure of its own there"));
 }
 
-TEST_CASE("WP-64 (R-72, review of e62324d, finding 3): two old procedures of the name, or a patch function of it, prove nothing") {
+TEST_CASE("WP-64 (R-72, review of e62324d): two old procedures of the name, or a patch function of it, prove nothing") {
     SUBCASE("two old procedures `kh` (overloads)") {
         const auto build = [](Synth& s) {
             s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, s.fn_int);
@@ -727,40 +738,109 @@ TEST_CASE("WP-64 (R-72, review of e62324d, finding 1): a function named with a c
     check_fail_closed(a, b, {{y, 0x40}}, y, "'f' (rva 0x1060) holds a record 'y'");
 }
 
-TEST_CASE("WP-64 (R-72, review of e62324d, finding 2): cl's C static `?counter@?1??next@@9@9` of an existing C function is new") {
-    // cl decorates a C function-local static with the scope encoding `9` (C linkage); its function is `next`, found by its name as
-    // clang-cl's `next.counter` is. `other` holds a `counter` of its own: the new static stays new, as on main.
-    Synth s;
-    s.r().proc(0x1110, "next", SynthWorld::kTextSec, 0x50, 0x10, 0, 0x7777);  // (its type unread: only its C name identifies it)
-    s.r().end();
-    s.r().proc(0x1110, "other", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
-    s.r().data(0x110C, "counter", SynthWorld::kDataSec, 0x30);
-    s.r().end();
-    std::vector<Diag> errors;
+TEST_CASE("WP-64 (R-72, review of e62324d, finding 2; check of 5e75711): cl's C static `?counter@?1??next@@9@9`") {
+    // cl decorates a C function-local static with the scope encoding `9` (C linkage). Only in a C compiland (S_COMPILE3 language
+    // C: no overloads, a static function's name unique) is its function found by its name, as clang-cl's `next.counter` is.
     const std::string counter = "?counter@?1??next@@9@9";
-    const BindPlan p = s.plan({{counter, 0x40}}, &errors);
-    const std::string all = all_of(errors);
-    CAPTURE(all);
-    CHECK_FALSE(contains(all, counter));
-    CHECK(p.find_decision(counter)->decision == DecisionKind::PatchNewData);
+    const auto build = [](Synth& s) {
+        s.r().proc(0x1110, "next", SynthWorld::kTextSec, 0x50, 0x10, 0, 0x7777);  // (its type unread: only its C name identifies it)
+        s.r().end();
+        s.r().proc(0x1110, "other", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+        s.r().data(0x110C, "counter", SynthWorld::kDataSec, 0x30);
+        s.r().end();
+    };
+    SUBCASE("a C compiland: next's own procedure by its name, the new static is new, as on main") {
+        Synth s;
+        s.c_language();
+        build(s);
+        std::vector<Diag> errors;
+        const BindPlan p = s.plan({{counter, 0x40}}, &errors);
+        const std::string all = all_of(errors);
+        CAPTURE(all);
+        CHECK_FALSE(contains(all, counter));
+        CHECK(p.find_decision(counter)->decision == DecisionKind::PatchNewData);
+    }
+    SUBCASE("a C++ compiland (an `extern \"C\"` next can share its name with a C++ overload): the exact identity, which fails closed") {
+        Synth a;
+        Synth b;
+        build(a);
+        build(b);
+        check_fail_closed(a, b, {{counter, 0x40}}, counter, "'other' (rva 0x1060) holds a record 'counter'", "other");
+    }
 }
 
-TEST_CASE("WP-64 (R-72, review of e62324d, nit 4): a record already paired with another static is not listed for a second one") {
-    // f's own `y` pairs with its record; a new function `kh`'s `y` (no procedure) would be listed for the same record: refused
-    // early, naming the pairing that stands, which stays bound.
-    Synth s;
-    s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
-    s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
-    s.r().end();
-    std::vector<Diag> errors;
-    const std::string own = "?y@?1??f@@YAXXZ@4HA";
-    const BindPlan p = s.plan({{own, 0x30}, {kSynY, 0x40}}, &errors);
-    const std::string all = all_of(errors);
-    CAPTURE(all);
-    CHECK(contains(all, std::string("CML3207: static data 'kh::y' (") + kSynY));
-    CHECK(contains(all, "the record is already paired with"));
-    CHECK(p.find_decision(kSynY)->decision == DecisionKind::PatchNewData);
-    CHECK(p.find_decision(own)->decision == DecisionKind::BindOldData);
+TEST_CASE("WP-64 (R-72, check of 5e75711): the reviewer's scenarios refuse or list, never new") {
+    SUBCASE("`void kh()` out of line next to an inlined `int kh()` whose `y` the caller holds") {
+        const auto build = [](Synth& s) {
+            s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, s.fn_void);
+            s.r().end();
+            s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+            s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+            s.r().add(0x114D, site(s.kh));
+            s.r().add(0x114E, tp::Bytes());
+            s.r().end();
+        };
+        Synth a;
+        Synth b;
+        build(a);
+        build(b);
+        check_fail_closed(a, b, {{kSynY, 0x30}}, kSynY, "'f' (rva 0x1060) holds a record 'y'");
+    }
+    SUBCASE("block-local classes: `f::`2'::S::g`'s static next to `f::`3'::S::g`'s procedure (the canonical names collapse blocks)") {
+        const auto build = [](Synth& s) {
+            s.r().proc(0x110F, "`f'::`3'::S::g", SynthWorld::kTextSec, 0x90, 0x10, 0, s.fn_int);
+            s.r().end();
+            s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+            s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+            s.r().end();
+        };
+        Synth a;
+        Synth b;
+        build(a);
+        build(b);
+        const std::string y = "?y@?1??g@S@?2??f@@YAXXZ@QEAAHXZ@4HA";
+        check_fail_closed(a, b, {{y, 0x40}}, y, "'f' (rva 0x1060) holds a record 'y'");
+    }
+    SUBCASE("`extern \"C\" h` (cl: `?y@?1??h@@9@9`) next to a C++ overload `h(double)` in a C++ compiland") {
+        const auto build = [](Synth& s) {
+            s.r().proc(0x110F, "h", SynthWorld::kTextSec, 0x90, 0x10, 0, s.fn_int);
+            s.r().end();
+            s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+            s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+            s.r().end();
+        };
+        Synth a;
+        Synth b;
+        build(a);
+        build(b);
+        const std::string y = "?y@?1??h@@9@9";
+        check_fail_closed(a, b, {{y, 0x40}}, y, "'f' (rva 0x1060) holds a record 'y'");
+    }
+}
+
+TEST_CASE("WP-64 (R-72, review of e62324d, nit 4; check of 5e75711): a record another static is paired with is never a helper's static's") {
+    // Whatever the order of the groups: f's own `y` pairs with its record; a helper static of the same name (`kh::y` after it,
+    // or a renamed helper `ah::y` before it) is refused, naming the pairing that stands, which stays bound.
+    for (const char* helper : {"?y@?1??kh@@YAHXZ@4HA", "?y@?1??ah@@YAHXZ@4HA"}) {
+        CAPTURE(helper);
+        Synth s;
+        s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+        s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+        s.r().end();
+        std::vector<Diag> errors;
+        const std::string own = "?y@?1??f@@YAXXZ@4HA";
+        const BindPlan p = s.plan({{own, 0x30}, {helper, 0x40}}, &errors);
+        const std::string all = all_of(errors);
+        CAPTURE(all);
+        CHECK(contains(all, std::string("(") + helper + ") in logic.cpp.obj could be bound only to the record 'y' at rva 0x3030"));
+        CHECK(contains(all, "which is already paired with 'f::y'"));
+        CHECK_FALSE(contains(all, std::string("'f::y' (") + own + ") and another static"));
+        CHECK(p.find_decision(helper)->decision == DecisionKind::PatchNewData);
+        CHECK(p.find_decision(own)->decision == DecisionKind::BindOldData);
+        for (const InlinedOwnerStatic& l : p.inlined_owner_statics) {
+            CHECK_FALSE(l.symbol == helper);
+        }
+    }
 }
 
 // ---- R-76 (known defects, not WP-64's: filed for the next wave) ------------------------------------------------------------
