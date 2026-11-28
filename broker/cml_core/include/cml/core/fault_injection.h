@@ -30,12 +30,25 @@
 //     variable). The broker's only SendFn is a pipe write; the unit tests' scripted agents run their hooks on threads of their own,
 //     after the send has returned.
 //   * WP-62, the R-51 trade: an operation that starts while an inject-failure command (an arming or {"stage":"none"}) is sending waits
-//     for that command's agent round trips: up to the ArmFault timeout (10 s) per agent and per command, when an agent does not
-//     answer. That is what keeps an arming from landing in the middle of an operation, and two commands in their order in every
-//     agent (the second waits for the first's mark). It exists only in CML_FAULT_INJECTION builds, which are test tooling: the
-//     release package never takes the gate.
+//     for that command's agent round trips. That is what keeps an arming from landing in the middle of an operation, and two commands
+//     in their order in every agent (the second waits for the first's mark). It exists only in CML_FAULT_INJECTION builds, which are
+//     test tooling: the release package never takes the gate.
+//     WP-67 (R-74), the bound of that wait, with T the ArmFault timeout (agent_timeout_ms(), 10 s) and N the agents a command reaches:
+//       - {"stage":"none"}: one ArmFault per agent, up to N x T.
+//       - an arming: one ArmFault per agent until one refuses or does not answer; then the undo sends ArmFault(0) to every agent armed
+//         before it, and to that agent too when it did not answer, each again up to T. So an agent costs up to T for its arming and up
+//         to T for its undo: at most 2 x N x T (with N = 1, the 20 s of an agent that answers neither), plus, for an agent whose link
+//         has closed meanwhile, the process host's exit check (record_stays; 500 ms by default).
+//     The commands are serialised, so an operation behind several of them waits for each in turn. The operation's own end
+//     (finish_injection) then waits up to T for each agent stage it disarms.
 //   * WP-62: an agent that did not answer an arming's ArmFault may still apply it late. The command's undo sends it ArmFault(0)
 //     too; when that is not answered either, the agent's record stays, so the end of the next operation disarms the stage.
+//   * WP-67 (R-74): the same holds at the end of an operation. finish_injection takes the record and sends ArmFault(0); when that is
+//     not answered (a stalled agent that has not applied the queued arming yet, or a link that has gone), it puts the record back
+//     (with its persisted entry), so the next operation of the group disarms the stage again, unless the stage fired (count 1:
+//     used up). No record is kept, here or in the undo, for a closed or missing link whose process the host confirms has exited.
+//     The undo's warnings say what each agent answered ("answered the arming ... but not its disarming", or "answered neither"),
+//     also for the groups without a cleanup (reload, exception), which keep no record and say so.
 
 #include <array>
 #include <atomic>
@@ -85,7 +98,8 @@ public:
     std::vector<std::string> disarm_group(const char* group, std::uint32_t pid);
     // WP-43: which agent stages inject-failure armed in which process, so that the end of an operation can disarm them there.
     void note_agent_armed(ipc::fault::Stage stage, std::uint32_t pid, bool persist = false);
-    bool take_agent_armed(ipc::fault::Stage stage, std::uint32_t pid);
+    // WP-67: `persisted` (optional) tells whether the record taken was persisted, so that it can be put back as it was.
+    bool take_agent_armed(ipc::fault::Stage stage, std::uint32_t pid, bool* persisted = nullptr);
     // R-51: process `pid` has exited (ReloadService::detach asks the process host): its records, persisted ones included, are dropped,
     // so a new process that reuses the pid never reports them.
     void forget_process(std::uint32_t pid);
@@ -158,6 +172,8 @@ Result<ipc::json::Value> inject_failure(ReloadService& service, const ipc::json:
 // text of the operation's diagnostics (an agent stage whose id appears in it fired). Returns the names of the stages disarmed unused; the
 // operation's answer lists them as `injection_disarmed`.
 // `agent_alive` false: the process is gone (a restart terminated it): its agent armings are only forgotten.
+// WP-67 (R-74): an agent stage whose ArmFault(0) is not answered, and that did not fire, keeps its record (see the top of the file); it is
+// still listed as unused for this operation.
 std::vector<std::string> finish_injection(ReloadService& service, const char* group, std::uint32_t pid, const std::string& outcome, bool agent_alive = true);
 
 // WP-44: `injection_disarmed` for an answer: the names as a JSON array (nothing is set when there are none).

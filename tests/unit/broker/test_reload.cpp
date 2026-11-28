@@ -5,6 +5,7 @@
 // narrowing, the registry, the hook table and the control commands. Faked: cl/link (the "compiler" writes a
 // prepared object, the "linker" places the locators at made-up RVAs), and the agent (answers every request).
 // The same pipeline runs against the real compiler, linker and agent in the cmltest scenarios.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -2932,6 +2933,253 @@ TEST_CASE("revert injection (R-51 3): an agent whose process exited takes its ar
     }
     rig.service->detach(1);
     CHECK(finish_injection(*rig.service, "revert", kPid, std::string()).empty());  // before R-51: {"revert-repoint"}, a phantom
+}
+
+// ---- WP-67 (R-74): fault injection with a stalled agent ---------------------------------------------------------------------
+
+namespace {
+
+// WP-67: collects the warnings logged while it lives (instead of QuietLogs). What the sink writes to is never destroyed: after
+// set_log_sink returns, a log call that began earlier may still reach the previous sink (cml/util/log.h).
+class WarnLog {
+public:
+    WarnLog() : previous_(log_level()) {
+        {
+            std::lock_guard<std::mutex> lock(lines().mutex);
+            lines().text.clear();
+        }
+        set_log_level(LogLevel::Warn);
+        set_log_sink(&WarnLog::sink, &lines());
+    }
+    ~WarnLog() {
+        set_log_sink(nullptr, nullptr);
+        set_log_level(previous_);
+    }
+    WarnLog(const WarnLog&) = delete;
+    WarnLog& operator=(const WarnLog&) = delete;
+    bool has(const std::string& text) const {
+        std::lock_guard<std::mutex> lock(lines().mutex);
+        return std::any_of(lines().text.begin(), lines().text.end(), [&](const std::string& l) { return l.find(text) != std::string::npos; });
+    }
+    std::string all() const {
+        std::lock_guard<std::mutex> lock(lines().mutex);
+        std::string joined;
+        for (const std::string& l : lines().text) {
+            joined += l + "\n";
+        }
+        return joined;
+    }
+
+private:
+    struct Lines {
+        std::mutex mutex;
+        std::vector<std::string> text;
+    };
+    static Lines& lines() {
+        static Lines* const kLines = new Lines();  // never destroyed (see above)
+        return *kLines;
+    }
+    static void sink(void* user, LogLevel level, const char*, int, const char* message) {
+        if (level < LogLevel::Warn) {
+            return;
+        }
+        auto* l = static_cast<Lines*>(user);
+        std::lock_guard<std::mutex> lock(l->mutex);
+        l->text.emplace_back(message);
+    }
+    LogLevel previous_;
+};
+
+std::vector<std::uint32_t> arm_counts(Rig& rig) {
+    std::vector<std::uint32_t> counts;
+    for (const ipc::ArmFault& a : rig.seen<ipc::ArmFault>()) {
+        counts.push_back(a.count);
+    }
+    return counts;
+}
+
+void mark_exited(ExitHost& host, std::uint32_t pid) {
+    std::lock_guard<std::mutex> lock(host.mutex);
+    host.exited.insert(pid);
+}
+
+}  // namespace
+
+TEST_CASE("fault injection (WP-67): a revert whose ArmFault(0) a stalled agent does not answer puts the record back; the next revert disarms the stage") {
+    // R-74: the agent missed the arming and its undo, so its record stayed (WP-62). Before WP-67 the next revert took the record and sent an
+    // ArmFault(0) whose answer it ignored: a still-stalled agent could then apply the queued arming with no broker record.
+    WarnLog log;
+    testpdb::TempDir logs;
+    const std::string state = logs.file("b.log.fault-injection.json");
+    Rig rig;
+    rig.service->faults().set_state_file(state);
+    rig.enable();
+    apply_two_patches(rig);
+    rig.service->faults().set_agent_timeout_for_testing(200);
+    bool persist = false;
+    SUBCASE("not persisted") {}
+    SUBCASE("persisted") {
+        persist = true;
+    }
+    CAPTURE(persist);
+    rig.arm_silent = [](const ipc::ArmFault&) { return true; };  // the agent stalls: it answers no ArmFault
+    Value args = inject_args("revert-restore");
+    args.set("persist", Value::boolean(persist));
+    REQUIRE_FALSE(inject_failure(*rig.service, args).has_value());
+    REQUIRE(rig.service->faults().has_process_records(kPid));
+    CHECK(std::filesystem::exists(state) == persist);
+
+    Result<Value> first = revert_with(rig, "last");  // the agent still stalls
+    REQUIRE_MESSAGE(first.has_value(), first.error().format());
+    const Value* disarmed = first->find("injection_disarmed");
+    REQUIRE(disarmed != nullptr);
+    REQUIRE(disarmed->items().size() == 1);
+    CHECK(disarmed->items()[0].as_string() == "revert-restore");  // it applied to this revert and did not fire
+    CHECK((arm_counts(rig) == std::vector<std::uint32_t>{1, 0, 0}));
+    CHECK(rig.service->faults().has_process_records(kPid));  // before WP-67: gone
+    CHECK_MESSAGE(log.has("the agent of process 4711 did not answer the disarming of 'revert-restore' at the end of its revert; its record stays"), log.all());
+    if (persist) {
+        // The persisted entry is put back too: a broker that restarts now still disarms the stage at the end of the next revert.
+        FaultInjector restarted;
+        restarted.set_state_file(state);
+        CHECK(restarted.load_state().empty());
+        CHECK(restarted.take_agent_armed(ipc::fault::Stage::RevertRestore, kPid));
+    }
+
+    rig.arm_silent = nullptr;  // the agent answers again
+    Result<Value> second = revert_with(rig, "last");
+    REQUIRE_MESSAGE(second.has_value(), second.error().format());
+    CHECK((arm_counts(rig) == std::vector<std::uint32_t>{1, 0, 0, 0}));  // the next revert disarms it in the agent
+    CHECK_FALSE(rig.service->faults().has_process_records(kPid));
+    CHECK_FALSE(std::filesystem::exists(state));
+}
+
+TEST_CASE("fault injection (WP-67): an unanswered ArmFault(0) at the end of an operation keeps no record for a stage that fired") {
+    // The stages of a group with a cleanup are armed with count 1: once fired, nothing is left armed in the agent.
+    QuietLogs quiet;
+    Rig rig;
+    rig.enable();
+    rig.service->faults().set_agent_timeout_for_testing(200);
+    REQUIRE(inject_failure(*rig.service, inject_args("revert-restore")).has_value());
+    rig.arm_silent = [](const ipc::ArmFault&) { return true; };
+    SUBCASE("it fired: no record") {
+        const std::string outcome = FaultInjector::make_diag(ipc::fault::Stage::RevertRestore).format();
+        CHECK(finish_injection(*rig.service, "revert", kPid, outcome).empty());
+        CHECK_FALSE(rig.service->faults().has_process_records(kPid));
+    }
+    SUBCASE("it did not fire: the record stays") {
+        CHECK((finish_injection(*rig.service, "revert", kPid, std::string()) == std::vector<std::string>{"revert-restore"}));
+        CHECK(rig.service->faults().has_process_records(kPid));
+    }
+    CHECK((arm_counts(rig) == std::vector<std::uint32_t>{1, 0}));  // the disarm was sent either way
+}
+
+TEST_CASE("fault injection (WP-67): no record is kept for a closed link of an exited process; a disconnected process that runs keeps it") {
+    WarnLog log;
+    Rig rig;
+    rig.enable();
+    const std::shared_ptr<ExitHost> host = install_exit_host(rig);
+    rig.service->faults().set_agent_timeout_for_testing(200);
+    std::thread closer;  // closes the link while a disarm waits for its answer (AgentLink::close waits for the send to return)
+    const JoinOnExit join_closer{closer};
+    const auto close_on = [&](std::uint32_t count) {
+        rig.arm_silent = [&closer, &rig, count](const ipc::ArmFault& arm) {
+            if (arm.count == count && !closer.joinable()) {
+                closer = std::thread([&rig] { rig.link->close(); });
+            }
+            return arm.count == count;
+        };
+    };
+    SUBCASE("the end of a revert: the link is gone and the process has exited") {
+        REQUIRE(inject_failure(*rig.service, inject_args("revert-restore")).has_value());
+        mark_exited(*host, kPid);
+        rig.link->close();  // not detached yet: ReloadService::detach has not forgotten the records
+        CHECK((finish_injection(*rig.service, "revert", kPid, std::string()) == std::vector<std::string>{"revert-restore"}));
+        CHECK_FALSE(rig.service->faults().has_process_records(kPid));
+        CHECK((arm_counts(rig) == std::vector<std::uint32_t>{1}));  // no link: nothing was sent
+    }
+    SUBCASE("the end of a revert: the link closes while the disarm waits, and the process has exited") {
+        REQUIRE(inject_failure(*rig.service, inject_args("revert-restore")).has_value());
+        mark_exited(*host, kPid);
+        close_on(0);
+        CHECK((finish_injection(*rig.service, "revert", kPid, std::string()) == std::vector<std::string>{"revert-restore"}));
+        CHECK_FALSE(rig.service->faults().has_process_records(kPid));  // before WP-67 the put-back would have left one
+        CHECK((arm_counts(rig) == std::vector<std::uint32_t>{1, 0}));
+    }
+    SUBCASE("the end of a revert: the link is gone, the process runs on") {
+        REQUIRE(inject_failure(*rig.service, inject_args("revert-restore")).has_value());
+        rig.link->close();  // only disconnected: its agent stays armed (as in ReloadService::detach)
+        CHECK((finish_injection(*rig.service, "revert", kPid, std::string()) == std::vector<std::string>{"revert-restore"}));
+        CHECK(rig.service->faults().has_process_records(kPid));
+        CHECK(log.has("the agent of process 4711 did not answer the disarming of 'revert-restore' at the end of its revert; its record stays"));
+    }
+    SUBCASE("the undo of an arming: the link closes while the arming waits, and the process has exited") {
+        mark_exited(*host, kPid);
+        close_on(1);
+        Result<Value> armed = inject_failure(*rig.service, inject_args("revert-restore"));
+        REQUIRE_FALSE(armed.has_value());
+        CHECK(armed.error().id() == "CML5962");
+        CHECK_FALSE(rig.service->faults().has_process_records(kPid));  // before WP-67: the record stayed
+        CHECK_MESSAGE(log.has("the agent of process 4711 answered neither the arming nor the disarming of 'revert-restore'; its process has exited, so no "
+                              "record is kept"),
+                      log.all());
+    }
+    SUBCASE("the undo of an arming: the link closes while the arming waits, the process runs on") {
+        close_on(1);
+        REQUIRE_FALSE(inject_failure(*rig.service, inject_args("revert-restore")).has_value());
+        CHECK(rig.service->faults().has_process_records(kPid));  // the agent may be armed: the end of its next revert disarms it
+        CHECK_MESSAGE(log.has("the agent of process 4711 answered neither the arming nor the disarming of 'revert-restore'; its record stays"), log.all());
+    }
+}
+
+TEST_CASE("fault injection (WP-67): the undo's warnings name what each agent answered, also for a group without a cleanup") {
+    WarnLog log;
+    Rig rig;
+    rig.enable();
+    rig.service->faults().set_agent_timeout_for_testing(200);
+    SUBCASE("revert (a cleanup group): one agent answered the arming, the other refused it") {
+        rig.enable2();
+        rig.arm_status2 = 4999;                                                                    // the second agent refuses the arming
+        rig.arm_silent = [](const ipc::ArmFault& arm) { return arm.count == 0; };                // and the first does not answer the undo
+        Result<Value> armed = inject_failure(*rig.service, inject_args("revert-restore"));
+        REQUIRE_FALSE(armed.has_value());
+        CHECK(armed.error().message.find("process " + std::to_string(kPid + 1) + " refused") != std::string::npos);
+        CHECK_MESSAGE(log.has("the agent of process 4711 answered the arming of 'revert-restore' but not its disarming; its record stays, so the end of its "
+                              "next revert disarms it"),
+                      log.all());
+        CHECK_FALSE(log.has("answered neither"));  // before WP-67 this was the only text
+        CHECK(rig.service->faults().has_process_records(kPid));
+        CHECK_FALSE(rig.service->faults().has_process_records(kPid + 1));
+    }
+    SUBCASE("revert: the agent answered neither") {
+        rig.arm_silent = [](const ipc::ArmFault&) { return true; };
+        REQUIRE_FALSE(inject_failure(*rig.service, inject_args("revert-restore")).has_value());
+        CHECK_MESSAGE(log.has("the agent of process 4711 answered neither the arming nor the disarming of 'revert-restore'; its record stays"), log.all());
+    }
+    SUBCASE("reload (no cleanup): the agent answered neither") {
+        rig.arm_silent = [](const ipc::ArmFault&) { return true; };
+        REQUIRE_FALSE(inject_failure(*rig.service, inject_args("patch-load")).has_value());
+        CHECK((arm_counts(rig) == std::vector<std::uint32_t>{1, 0}));
+        CHECK_MESSAGE(log.has("the agent of process 4711 answered neither the arming nor the disarming of 'patch-load'; the group reload keeps no record of "
+                              "it, so the stage may still fire in its next reload"),
+                      log.all());  // before WP-67: no warning at all
+        CHECK_FALSE(rig.service->faults().has_process_records(kPid));
+    }
+    SUBCASE("reload (no cleanup): one agent answered the arming, the other refused it") {
+        rig.enable2();
+        rig.arm_status2 = 4999;
+        rig.arm_silent = [](const ipc::ArmFault& arm) { return arm.count == 0; };
+        REQUIRE_FALSE(inject_failure(*rig.service, inject_args("patch-load")).has_value());
+        CHECK_MESSAGE(log.has("the agent of process 4711 answered the arming of 'patch-load' but not its disarming; the group reload keeps no record of it"),
+                      log.all());
+    }
+    SUBCASE("exception (no cleanup): the agent answered neither") {
+        rig.arm_silent = [](const ipc::ArmFault&) { return true; };
+        REQUIRE_FALSE(inject_failure(*rig.service, inject_args("exception-hold")).has_value());
+        CHECK_MESSAGE(log.has("the agent of process 4711 answered neither the arming nor the disarming of 'exception-hold'; the group exception keeps no "
+                              "record of it"),
+                      log.all());
+    }
 }
 
 TEST_CASE("fault injection (WP-44 fix round): a persisted agent arming survives a graceful broker stop, and a pipe that breaks") {
