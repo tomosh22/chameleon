@@ -31,6 +31,7 @@ cml_add_unit_test(bind
         test_inlined_helpers.cpp  # WP-60: an own static never takes an inlined, deleted helper's static (R-57; wp60/)
         test_guard_code.cpp  # WP-63: which statics an inline function's external guard guards, read from the code (R-69; wp63/)
         test_kept_helpers.cpp  # WP-64: a kept, inlined helper's static keeps the running object, or is refused (R-72; wp64/)
+        test_cl_inline_sites.cpp  # WP-66: under cl a record's place among the inline sites proves whose static it is (R-65; wp66/)
     LIBS cml_core)
 target_compile_definitions(cml_test_bind PRIVATE "CML_BIND_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/golden\""
                                                "CML_BIND_WP53_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/wp53\""
@@ -39,7 +40,9 @@ target_compile_definitions(cml_test_bind PRIVATE "CML_BIND_GOLDEN_DIR=\"${CMAKE_
                                                "CML_BIND_WP59_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/wp59\""
                                                "CML_BIND_WP60_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/wp60\""
                                                "CML_BIND_WP63_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/wp63\""
-                                               "CML_BIND_WP64_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/wp64\"")
+                                               "CML_BIND_WP64_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/wp64\""
+                                               "CML_BIND_WP66_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/wp66\""
+                                               "CML_BIND_WP66_WORK=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 if(NOT MSVC)
     target_link_libraries(cml_test_bind PRIVATE Threads::Threads)
 endif()
