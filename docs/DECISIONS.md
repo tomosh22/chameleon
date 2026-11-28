@@ -1706,3 +1706,8 @@ WP-62 both touch the agent link; WP-62 must not change agent behaviour. Rules as
   send lock. The test rig's scripted agents run their answers outside the send lock, and the invariant (never take the gate under an
   AgentLink send lock) is documented. The release package never takes the gate (CML_FAULT_INJECTION=OFF).
 - R-72 (found by WP-60) is a pre-existing silent reset and leads wave 16.
+- WP-62, second review round: the orchestrator's requirement that operations never wait on an agent round trip contradicted R-51 (an arming
+  never lands mid-operation) and produced three ways to leave an agent armed without a record (3d2c56d). Withdrawn: operations wait for an
+  inject-failure command's round trips, only in fault-injection builds (test tooling); the 8af102f gate stands. Converged at 94c96ca
+  (ADR-0018); the stalled-agent residual and four nits are R-74.
+- WP-60 and WP-63 converged after three and four review rounds (ADR-0018). WP-63's remaining over-refusals are R-73.
