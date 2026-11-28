@@ -919,8 +919,8 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
             if (lea) {
                 const Ops& l = code[i - 1].ops;
                 bool relocated = false;
-                for (const std::uint32_t k : code[i - 1].relocs) {
-                    relocated = relocated || relocs[k].offset == code[i - 1].start + l.disp_at;
+                for (const std::uint32_t lk : code[i - 1].relocs) {
+                    relocated = relocated || relocs[lk].offset == code[i - 1].start + l.disp_at;
                 }
                 lea = l.ok && !l.map0f && l.op == 0x8D && (l.rex & 0x08) != 0 && l.reg == 1 && l.riprel && relocated;
             }
