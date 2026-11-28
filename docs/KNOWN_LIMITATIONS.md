@@ -147,8 +147,12 @@ Follow-on work for these limitations (and the product gaps that are not diagnost
 - **Inline functions' statics (WP-59, R-67).** The external guards of an inline function's statics (clang's `??_B…@5n` bitmask
   under `-fno-threadsafe-statics`, and `$TSS<n>` under the default thread-safe statics) are tied to their statics. A bound guard is
   kept by its name only when its block has a single guarded static; otherwise only when the function's code is unchanged
-  (CML3600 if not). A constant-initialised static next to a new dynamic one is refused (CML3600), because the two cannot be told
-  apart (R-69); an inline function inlined everywhere has no hook, so an edit that needs the code proof is refused.
+  (CML3600 if not). An inline function inlined everywhere has no hook, so an edit that needs the code proof is refused.
+  Since WP-63 (R-69) an inline function may keep constant-initialised statics and gain dynamic ones: it reloads when the patch's
+  code shows that the guard initialises only the new statics (cl and clang-cl, bitmask and thread-safe guards). It is still
+  refused (CML3600) when a bound static is initialised under the guard next to a new one, when the code takes the address of a
+  kept static, or when a use of the guard is in a form the reader does not know (the reason is in the message; R-73 lists known
+  over-refusals). The proof does not cover an initialiser that writes a kept static through a pointer loaded from memory.
 - Hook narrowing (WP-49, R-46) verifies cl's in-function jump tables, but a function with a clang-cl jump table (in `.rdata`,
   REL32 entries in an associative COMDAT) or a two-level switch (a byte index table, then the jump table) stays hooked on every
   reload of its TU. That is harmless but wasteful. A `/Gy-` function (already CML1105) with an inner label is kept hooked
