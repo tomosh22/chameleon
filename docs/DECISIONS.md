@@ -1765,3 +1765,20 @@ builds only. **Acceptance:** unit tests for each case under the TSan job; no cha
 
 WP-64..WP-67 start together; WP-64, WP-65 and WP-66 share `bind_plan.cpp` (whoever merges second merges main and re-runs CI). Rules as in
 ADR-0043.
+
+### Wave-16 acceptance rulings (WP-66 accepted; WP-64 acceptance failure 1)
+
+- **WP-66 accepted** on ci 46190500638, corpus 46190515917 and fuzz 46190518416, all at bb8ed02, which is the converged f62878b with main
+  merged in. cl prints `WP66-CL ... positions=read` and `WP66-POSITIONS object=sorted.obj by_site=0 own=1 filtered=0 reset=0`; clang-cl prints
+  `positions=not-read why=the old compiland is not cl's`. ADR-0048's "fewer CML3207 in cl cells" cannot be measured on the corpus: its cl
+  cells hit no CML3207 before or after (jolt msvc: 0 lines, `pass=18 expected_fail=0 fail=0`). The reduction is accepted on the probe images
+  (18 of 104 verdicts go from refused to bound, none the other way) and on the unit cases built from real cl inputs. WP-66's probe d6 (a cl
+  `/OPT:REF` silent reset that predates WP-66) is filed as R-80 (pairing correctness), not only documented. Merged as c94c1ec.
+- **WP-64 acceptance failure 1** (ci 46190338118 at a0a7cd2): `planner_pairing_o2` step 44 fails in all four msvc cells (passed=43 failed=1
+  not_run=9): ksame_11 applied where the scenario expected CML3207. Root cause: the scenario's expectation, not the planner. cl emits
+  `ksame_name()` out of line (`?ksame_name@@YAAEAUO2Name@@XZ` with its own `.pdata`), so `ks` has a procedure of its own and binds by
+  ordinary pairing; WP-64 rightly does not act. The fixture's output shows the static kept: `ksame=990074 ksmade=1` before the reload,
+  `ksame=990076 ksmade=1` after (the edit's `+= 2` on the running object). No WP-64 ci run had reached completion before this one; each was
+  cancelled by the next push. Ruling: split the step by compiler (clang-cl keeps the refusal, cl expects the apply with `ksame` monotonic
+  and `ksmade=1`) and correct the comments that said "in every cell". WP-66 has since merged and conflicts, so WP-64 merges main and its
+  next head runs ci, corpus and fuzz again; nothing carries over.
