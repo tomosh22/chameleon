@@ -25,7 +25,7 @@ W=$(cd "$W" && pwd)
 cd "$W"
 CL=("$CLANG_CL" --target=x86_64-pc-windows-msvc /O2 /Ob2 /Z7 /std:c++17 /c /GS- '-fdebug-compilation-dir=C:\wp64' "/clang:-fdebug-prefix-map=$W=C:\\wp64" /clang:-gno-codeview-command-line)
 "${CL[@]}" support.cpp /Fosupport.obj
-for c in k1_keep_header k2_keep_samefile k3_header_changed k4_own_and_helper k5_two_callers k6_not_inlined k7_caller_edited k8_own_static k9_template; do
+for c in k1_keep_header k2_keep_samefile k3_header_changed k4_own_and_helper k5_two_callers k6_not_inlined k7_caller_edited k8_own_static k9_template k10_template_switch; do
   "${CL[@]}" "$c.old.cpp" "/Fo$c.old.obj"
   "${CL[@]}" "$c.new.cpp" "/Fo$c.new.obj"
   "$LLD_LINK" /DEBUG /NODEFAULTLIB /ENTRY:main /SUBSYSTEM:console '/pdbsourcepath:C:\wp64' "/OUT:$c.exe" "/PDB:$c.pdb" "/PDBALTPATH:$c.pdb" support.obj "$c.old.obj"
