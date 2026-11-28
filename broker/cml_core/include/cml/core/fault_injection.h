@@ -16,27 +16,30 @@
 //     or by {"stage":"none"} leaves it ({"stage":"none"} removes the file). An agent stage is armed in the agent process, which
 //     outlives a broker restart by itself; what is persisted for it is the broker's record that the end of its operation must
 //     disarm it there.
-//   * R-51: the operations with an end-of-operation cleanup (restart, revert, exception-action, a compile-on-save batch) start
-//     under the gate (lock_gate()), and inject_failure makes its busy check and its records under it, so an arming never falls
-//     between an operation's start and its end unrecorded. Each operation runs its cleanup (finish_injection) before it lets go of
-//     its run lock.
-//   * WP-62 (R-70): the gate is held for that bookkeeping only, never while a message goes to an agent, and never for an agent's
-//     round trip: an operation waits only for the records, never for an agent that is slow to answer an inject-failure.
-//     The inject-failure commands themselves (arm and {"stage":"none"}) are serialised by the command lock (lock_command()),
-//     which a command holds across its ArmFault round trips; so a later command's ArmFault never overtakes an earlier one's in
-//     an agent. Operations never take it.
-//     An agent record whose ArmFault is still on its way is pending. An operation that ends meanwhile does not send its own
-//     ArmFault(0), which could overtake the ArmFault(1) in flight: it hands the record back (take_agent_record: Pending), and the
-//     command, once the agent has answered, disarms the stage itself (settle_agent_armed). So no agent is left armed without a
-//     record.
-//     Lock order: the command lock, then the gate, then FaultInjector's own mutex; a link's send lock only under the command lock,
-//     never under the gate.
-//     INVARIANT: never call lock_command(), lock_gate(), inject_failure, or an operation that takes the gate (restart, revert, an
-//     exception action, a compile-on-save batch) from code that runs under an AgentLink send lock, that is from inside a link's
-//     SendFn. A command holding the command lock may be waiting for that send lock. The broker's only SendFn is a pipe write; the
-//     unit tests' scripted agents run their gate-taking hooks on threads of their own, after the send has returned.
+//   * R-51: the operations with an end-of-operation cleanup (restart, revert, exception-action) take the gate (lock_gate()) while
+//     they start, and inject_failure keeps them out from its busy check to its last ArmFault (WP-62: by begin_arming, below), so an
+//     arming can never fall between an operation's start and its end. Each operation runs its cleanup (finish_injection) before it
+//     lets go of its run lock.
+//   * WP-62 (R-70): the gate is never held while a message goes to an agent. inject_failure makes its busy check and its records
+//     (and {"stage":"none"} its clearing) under the gate, marks itself as arming (begin_arming) and lets go of the gate before its
+//     first ArmFault; until it ends (end_arming), lock_gate() waits, so an operation or another inject-failure still cannot start
+//     between the records and the last ArmFault. Nothing that holds the gate takes a link's send lock (AgentLink::send).
+//     INVARIANT: never call lock_gate(), inject_failure, or an operation that takes the gate (restart, revert, an exception action,
+//     a compile-on-save batch) from code that runs under an AgentLink send lock, that is from inside a link's SendFn. It would
+//     wait for an arming whose ArmFault needs that send lock: a hang that no sanitizer reports (the wait is on a condition
+//     variable). The broker's only SendFn is a pipe write; the unit tests' scripted agents run their hooks on threads of their own,
+//     after the send has returned.
+//   * WP-62, the R-51 trade: an operation that starts while an inject-failure command (an arming or {"stage":"none"}) is sending waits
+//     for that command's agent round trips: up to the ArmFault timeout (10 s) per agent and per command, when an agent does not
+//     answer. That is what keeps an arming from landing in the middle of an operation, and two commands in their order in every
+//     agent (the second waits for the first's mark). It exists only in CML_FAULT_INJECTION builds, which are test tooling: the
+//     release package never takes the gate.
+//   * WP-62: an agent that did not answer an arming's ArmFault may still apply it late. The command's undo sends it ArmFault(0)
+//     too; when that is not answered either, the agent's record stays, so the end of the next operation disarms the stage.
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -81,18 +84,8 @@ public:
     // or not; returns the names of those that had not fired.
     std::vector<std::string> disarm_group(const char* group, std::uint32_t pid);
     // WP-43: which agent stages inject-failure armed in which process, so that the end of an operation can disarm them there.
-    // WP-62: a new record is pending until settle_agent_armed (the agent has answered the command's ArmFault).
     void note_agent_armed(ipc::fault::Stage stage, std::uint32_t pid, bool persist = false);
-    // Drops the record, pending or not, and says whether there was one (a command's undo; tests).
     bool take_agent_armed(ipc::fault::Stage stage, std::uint32_t pid);
-    // WP-62: the end of an operation takes its record. Armed: the operation disarms the stage in the agent. Pending: the command
-    // that arms it has not had the agent's answer; the record is handed back to that command (settle_agent_armed returns false)
-    // and the operation sends nothing.
-    enum class AgentRecord { None, Armed, Pending };
-    AgentRecord take_agent_record(ipc::fault::Stage stage, std::uint32_t pid);
-    // WP-62: the command that noted the record has the agent's answer. True: the record stands. False: an operation's end took it
-    // meanwhile (or the process went away), and the command must disarm the stage in the agent itself.
-    bool settle_agent_armed(ipc::fault::Stage stage, std::uint32_t pid);
     // R-51: process `pid` has exited (ReloadService::detach asks the process host): its records, persisted ones included, are dropped,
     // so a new process that reuses the pid never reports them.
     void forget_process(std::uint32_t pid);
@@ -103,17 +96,23 @@ public:
     // WP-44: a broker stage armed for `pid`, or a record of it.
     bool armed_for_process(std::uint32_t pid) const;
 
-    // R-51: see the top of the file. Taken by inject_failure for its busy check and records, and by the operations while they
-    // start; held for that bookkeeping only (WP-62: never across a message to an agent). Never call it under an AgentLink send lock.
+    // R-51: see the top of the file. Taken by inject_failure (for a stage with an end-of-operation cleanup) and by the operations
+    // while they start; never held while an operation runs. WP-62 (R-70): lock_gate() takes it once no inject-failure is arming
+    // agents (it waits for end_arming), and nobody holds it while a message goes to an agent. Never call it under an AgentLink send
+    // lock (see the top of the file).
     std::unique_lock<std::mutex> lock_gate();
-    // WP-62: serialises the inject-failure commands, held across their ArmFault round trips; taken before the gate, never by an
-    // operation, never under a send lock (see the top of the file).
-    std::unique_lock<std::mutex> lock_command();
-    // WP-62 (tests): whether the gate, and the command lock, are free right now (try_lock).
+    // WP-62: inject_failure, holding the gate (from lock_gate()), is about to send ArmFault to agents: marks the arming and lets go
+    // of the gate. Every lock_gate() waits until end_arming(), which takes the gate itself.
+    void begin_arming(std::unique_lock<std::mutex>& gate);
+    void end_arming();
+    // WP-62 (tests): whether the gate is free right now (try_lock), and whether an inject-failure is arming agents.
     bool gate_free_for_testing();
-    bool command_free_for_testing();
+    bool arming_for_testing();
     // WP-44: operations of a group that the broker counts itself (the group "exception-action"); callers hold the gate (lock_gate()) for begin.
     void begin_operation(const char* group);
+    // WP-62: how long inject-failure and the end of an operation wait for an agent's answer to ArmFault (10 s; tests set less).
+    std::uint32_t agent_timeout_ms() const noexcept { return agent_timeout_ms_.load(); }
+    void set_agent_timeout_for_testing(std::uint32_t ms) noexcept { agent_timeout_ms_.store(ms); }
     void end_operation(const char* group);
     bool operation_running(const char* group) const;
 
@@ -137,13 +136,13 @@ private:
     bool any_persisted_locked() const;
 
     mutable std::mutex mutex_;
-    std::mutex command_;  // WP-62: the inject-failure commands, one at a time (lock_command)
     std::mutex gate_;  // R-51
+    std::atomic<std::uint32_t> agent_timeout_ms_{10000};  // WP-62
+    std::condition_variable gate_cv_;  // WP-62: lock_gate() waits on it while arming_
+    bool arming_ = false;  // WP-62: under gate_; an inject-failure sends ArmFault without the gate
     std::array<Arming, ipc::fault::kStageCount> armed_{};
     std::array<std::set<std::uint32_t>, ipc::fault::kStageCount> agent_armed_{};  // WP-43
     std::array<std::set<std::uint32_t>, ipc::fault::kStageCount> agent_persist_{};  // WP-44: the records of agent_armed_ that persist
-    std::array<std::set<std::uint32_t>, ipc::fault::kStageCount> agent_pending_{};  // WP-62: records whose ArmFault is on its way
-    std::array<std::set<std::uint32_t>, ipc::fault::kStageCount> agent_handed_back_{};  // WP-62: pending records an operation's end took
     std::vector<std::pair<std::string, int>> operations_;  // WP-44: running operations per group
     std::string state_file_;  // WP-44
     bool state_written_ = false;  // the file exists (written or loaded by this broker)

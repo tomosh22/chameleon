@@ -142,6 +142,7 @@ struct Rig {
     std::uint32_t arm_status2 = 0;              // WP-28: the same for the second process
     std::function<void(const ipc::ArmFault&)> on_arm;  // WP-44: runs when an agent receives ArmFault, before it answers (WP-62: on its own thread)
     std::vector<std::thread> agent_threads;            // WP-62: the threads that run on_arm and answer (joined by ~Rig, under `mutex` while added)
+    std::function<bool(const ipc::ArmFault&)> arm_silent;  // WP-62: the agent does not answer the ArmFaults this accepts
     // WP-47: failures of one compiland of several. The n-th InstallHooks of the first process (from 1, revert requests included)
     // answers with that status, or not at all; `on_hooks(n)` runs before it answers; a link of an object whose path holds
     // `fail_link_of` fails (CML3350).
@@ -429,6 +430,9 @@ struct Rig {
                 l.deliver(r);
             }
         } else if (const auto* arm = std::get_if<ipc::ArmFault>(&m)) {
+            if (arm_silent && arm_silent(*arm)) {
+                return Result<void>();  // WP-62: received, never answered (the broker's request times out)
+            }
             const std::uint32_t arm_result = (link2 && &l == link2.get()) ? arm_status2 : arm_status;
             if (on_arm) {
                 // WP-62 (R-70): the hook and the answer run on a thread of their own once the send has returned, as a real agent answers
@@ -2597,21 +2601,21 @@ TEST_CASE("revert injection (R-51 1): while a revert disarms what is left for it
 
 // ---- WP-62 (R-70): inject-failure sends ArmFault without holding the gate ------------------------------------------------------
 
-TEST_CASE("revert injection (WP-62): inject-failure lets go of the gate before it sends ArmFault, and holds the command lock until it is done") {
+TEST_CASE("revert injection (WP-62): inject-failure lets go of the gate before it sends ArmFault; it is marked as arming until it is done") {
     QuietLogs quiet;
     Rig rig;
     rig.enable();
     apply_two_patches(rig);
     int asked = 0;
     bool gate_free = false;
-    bool command_held = false;
+    bool arming = false;
     rig.on_arm = [&](const ipc::ArmFault& arm) {
         if (arm.count != 0) {
             // Before WP-62 the gate was held while ArmFault was sent: the order gate -> send lock that TSan reported against
             // send lock -> gate (the old scripted agent ran this hook inside the send, and the R-51 1 hooks call inject_failure).
             ++asked;
             gate_free = rig.service->faults().gate_free_for_testing();
-            command_held = !rig.service->faults().command_free_for_testing();
+            arming = rig.service->faults().arming_for_testing();
         }
     };
     const HookThreadsJoined hooks_joined{rig};
@@ -2619,68 +2623,65 @@ TEST_CASE("revert injection (WP-62): inject-failure lets go of the gate before i
     rig.join_agent_threads();
     CHECK(asked == 1);
     CHECK(gate_free);
-    CHECK(command_held);
-    CHECK(rig.service->faults().command_free_for_testing());
+    CHECK(arming);
+    CHECK_FALSE(rig.service->faults().arming_for_testing());
     CHECK(rig.service->faults().gate_free_for_testing());
-    SUBCASE("an arming the agent refuses lets go of the command lock too, and leaves no record") {
+    SUBCASE("an arming the agent refuses ends the arming too, and leaves no record") {
         gate_free = false;
-        command_held = false;
+        arming = false;
         rig.arm_status = ipc::fault::ids::kBadRequest;
         Result<Value> refused = inject_failure(*rig.service, inject_args("revert-uncommit"));
         rig.join_agent_threads();
         REQUIRE_FALSE(refused.has_value());
         CHECK(asked == 2);
         CHECK(gate_free);
-        CHECK(command_held);
-        CHECK(rig.service->faults().command_free_for_testing());
+        CHECK(arming);
+        CHECK_FALSE(rig.service->faults().arming_for_testing());
         CHECK_FALSE(rig.service->faults().take_agent_armed(ipc::fault::Stage::RevertUncommit, kPid));
         rig.arm_status = 0;
     }
-    // A revert starts and disarms what was armed for it.
+    // A revert still starts (lock_gate does not wait for an arming that ended) and disarms what was armed for it.
     rig.on_arm = nullptr;
     Result<Value> last = revert_with(rig, "last");
     REQUIRE_MESSAGE(last.has_value(), last.error().format());
     CHECK_FALSE(rig.service->faults().take_agent_armed(ipc::fault::Stage::RevertRestore, kPid));
 }
 
-TEST_CASE("revert injection (WP-62): a revert does not wait for the agent's answer to an arming; the stage is disarmed after it, and no record is left") {
-    // Requirement (a): an operation waits for the records only, never for an agent's round trip. (c): the revert ends while the
-    // ArmFault(1) is unanswered; it sends no ArmFault(0) of its own (it could overtake the arming), and the inject-failure disarms the
-    // stage once the agent has answered.
+TEST_CASE("revert injection (WP-62): a revert that starts while inject-failure sends ArmFault without the gate waits for it and finds the record") {
+    // The R-51 trade (fault_injection.h): an operation waits for an inject-failure command's agent round trips, so an arming never
+    // lands in the middle of it.
     QuietLogs quiet;
     Rig rig;
     rig.enable();
     apply_two_patches(rig);
     std::optional<Result<Value>> reverted;
     std::atomic<bool> revert_done{false};
-    std::atomic<bool> revert_ended_during_arming{false};
+    std::atomic<bool> revert_started_early{false};
     std::thread reverter;
     const JoinOnExit join_reverter{reverter};
     rig.on_arm = [&](const ipc::ArmFault& arm) {
         if (arm.count != 1 || reverter.joinable()) {
             return;
         }
-        // The agent does not answer the arming until the revert, asked for now, has ended (bounded, so a revert that waits fails).
+        // The record is made and the gate is free (WP-62); a revert asked for now must still wait for the arming to end.
         reverter = std::thread([&] {
             reverted.emplace(revert_with(rig, "last"));
             revert_done = true;
         });
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (!revert_done && std::chrono::steady_clock::now() < until) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-        revert_ended_during_arming = revert_done.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        revert_started_early = rig.service->reload_running() || revert_done.load();
     };
     const HookThreadsJoined hooks_joined{rig};
     Result<Value> armed = inject_failure(*rig.service, inject_args("revert-restore"));
     REQUIRE_MESSAGE(armed.has_value(), armed.error().format());
+    rig.join_agent_threads();
     REQUIRE(reverter.joinable());
     reverter.join();
     rig.join_agent_threads();
-    CHECK(revert_ended_during_arming.load());  // before this round it waited for the arming (and here for 20 s)
+    CHECK_FALSE(revert_started_early.load());
     REQUIRE(reverted.has_value());
     REQUIRE_MESSAGE(reverted->has_value(), reverted->error().format());
-    // The revert's end found the record (pending) and lists the stage as unused; the stage is disarmed in the agent after the arming.
+    // The revert's end found the record: the stage was disarmed in the agent, and it is listed as unused.
     const Value* disarmed = (*reverted)->find("injection_disarmed");
     REQUIRE(disarmed != nullptr);
     REQUIRE(disarmed->items().size() == 1);
@@ -2689,57 +2690,52 @@ TEST_CASE("revert injection (WP-62): a revert does not wait for the agent's answ
     const auto arms = rig.seen<ipc::ArmFault>();
     REQUIRE(arms.size() == 2);
     CHECK(arms[0].count == 1);
-    CHECK(arms[1].count == 0);  // sent by the inject-failure, after its arming was answered
+    CHECK(arms[1].count == 0);
 }
 
-TEST_CASE("revert injection (WP-62): an agent that does not answer {\"stage\":\"none\"} holds up no revert") {
-    // Requirement (a) for a disarm: the revert waits for the records only. Before this round `none` held the arming mark across its
-    // ArmFault round trips, and the revert waited in lock_gate() (up to 10 s per agent; here until the watchdog).
+TEST_CASE("fault injection (WP-62): an arming the agent does not answer is disarmed in that agent too; without an answer to that either, its record stays") {
+    // The agent may still apply an ArmFault it did not answer. The undo sends it ArmFault(0); when that is not answered either, the
+    // record stays, and the end of the next operation of the group disarms the stage.
     QuietLogs quiet;
     Rig rig;
     rig.enable();
     apply_two_patches(rig);
-    std::promise<void> none_sent;
-    std::future<void> none_in_flight = none_sent.get_future();
-    std::promise<void> answer;
-    std::shared_future<void> answer_now = answer.get_future().share();
-    std::atomic<bool> answered{false};
-    std::optional<Result<Value>> disarm;
-    std::thread disarmer;
-    rig.on_arm = [sent = &none_sent, answer_now](const ipc::ArmFault& arm) {
-        if (arm.stage == "none") {
-            sent->set_value();
-            (void)answer_now.wait_for(std::chrono::seconds(60));  // the agent is unresponsive until the test lets it answer
-        }
-    };
-    const auto let_it_answer = [&] {
-        if (!answered.exchange(true)) {
-            answer.set_value();
-        }
-    };
-    // Destroyed in reverse: the agent answers, the command thread ends, then the hook threads are joined.
-    const HookThreadsJoined hooks_joined{rig};
-    const JoinOnExit join_disarmer{disarmer};
-    const ScopeExit answer_on_exit{let_it_answer};
-    disarmer = std::thread([&] { disarm.emplace(inject_failure(*rig.service, inject_args("none"))); });
-    REQUIRE(none_in_flight.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
-    CHECK_FALSE(rig.service->faults().command_free_for_testing());  // `none` is waiting for the agent
-    std::optional<Result<Value>> last;
-    {
-        const HangWatchdog watchdog(std::chrono::seconds(60), "a revert while the agent does not answer {\"stage\":\"none\"}");
-        last.emplace(revert_with(rig, "last"));
+    rig.service->faults().set_agent_timeout_for_testing(200);
+    SUBCASE("the disarm is answered: no record is left") {
+        rig.arm_silent = [](const ipc::ArmFault& arm) { return arm.count == 1; };
+        Result<Value> armed = inject_failure(*rig.service, inject_args("revert-restore"));
+        REQUIRE_FALSE(armed.has_value());
+        CHECK(armed.error().message.find("did not answer") != std::string::npos);
+        const auto arms = rig.seen<ipc::ArmFault>();
+        REQUIRE(arms.size() == 2);
+        CHECK(arms[0].count == 1);
+        CHECK(arms[1].count == 0);  // the undo reaches the agent that did not answer
+        CHECK_FALSE(rig.service->faults().take_agent_armed(ipc::fault::Stage::RevertRestore, kPid));
     }
-    REQUIRE(last.has_value());
-    REQUIRE_MESSAGE(last->has_value(), last->error().format());
-    let_it_answer();
-    disarmer.join();
-    REQUIRE(disarm.has_value());
-    REQUIRE_MESSAGE(disarm->has_value(), disarm->error().format());
+    SUBCASE("the disarm is not answered either: the record stays, and the next revert disarms the stage") {
+        rig.arm_silent = [](const ipc::ArmFault&) { return true; };
+        Result<Value> armed = inject_failure(*rig.service, inject_args("revert-restore"));
+        REQUIRE_FALSE(armed.has_value());
+        CHECK(rig.seen<ipc::ArmFault>().size() == 2);
+        CHECK(rig.service->faults().has_process_records(kPid));
+        rig.arm_silent = nullptr;  // the agent answers again
+        Result<Value> last = revert_with(rig, "last");
+        REQUIRE_MESSAGE(last.has_value(), last.error().format());
+        const Value* disarmed = last->find("injection_disarmed");
+        REQUIRE(disarmed != nullptr);
+        REQUIRE(disarmed->items().size() == 1);
+        CHECK(disarmed->items()[0].as_string() == "revert-restore");
+        const auto arms = rig.seen<ipc::ArmFault>();
+        REQUIRE(arms.size() == 3);
+        CHECK(arms[2].count == 0);  // the revert's end disarms it in the agent
+        CHECK_FALSE(rig.service->faults().has_process_records(kPid));
+    }
 }
 
 TEST_CASE("fault injection (WP-62): inject-failure commands reach the agent in their order: an arming waits for an earlier {\"stage\":\"none\"}") {
-    // Requirement (b): a later command's ArmFault(1) must not overtake an earlier disarm's ArmFault in the agent (it would end
-    // disarmed, with a record that says armed). The agent here applies an ArmFault when it answers.
+    // A later command's ArmFault(1) must not overtake an earlier disarm's ArmFault in the agent (it would end disarmed, with a record
+    // that says armed). The disarm's arming mark keeps the arming out of lock_gate() until it has ended. The agent here applies an
+    // ArmFault when it answers.
     QuietLogs quiet;
     Rig rig;
     rig.enable();
@@ -2806,8 +2802,8 @@ TEST_CASE("fault injection (WP-62): inject-failure commands reach the agent in t
 
 TEST_CASE("revert injection (WP-62): a hook that calls inject-failure while another inject-failure arms the same agent finishes") {
     // Under the scripted agent before WP-62 the hook ran inside the link's send, under its send lock: the other inject-failure, once
-    // it was sending, waited for that lock, and the hook's inject-failure waited for the other one. Nothing reported it; the test
-    // hung. The watchdog makes a hang a failure.
+    // it was arming, waited for that lock to send its ArmFault, and the hook's inject-failure waited in lock_gate() for that arming to
+    // end. Nothing reported it (the wait is on a condition variable); the test hung. The watchdog makes a hang a failure.
     QuietLogs quiet;
     Rig rig;
     rig.enable();
@@ -2829,11 +2825,11 @@ TEST_CASE("revert injection (WP-62): a hook that calls inject-failure while anot
             other_done = true;
         });
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (!other_done && rig.service->faults().command_free_for_testing() && std::chrono::steady_clock::now() < until) {
+        while (!other_done && !rig.service->faults().arming_for_testing() && std::chrono::steady_clock::now() < until) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        other_reached = other_done || !rig.service->faults().command_free_for_testing();
-        // This client arms the next revert's stage while the revert cleans up: refused busy once the other command has ended.
+        other_reached = other_done || rig.service->faults().arming_for_testing();
+        // This client arms the next revert's stage while the revert cleans up: refused busy once the other arming has ended.
         during_cleanup.emplace(inject_failure(*rig.service, inject_args("revert-restore")));
     };
     const HookThreadsJoined hooks_joined{rig};
@@ -2875,7 +2871,6 @@ TEST_CASE("fault injection (WP-62): {\"stage\":\"none\"} waits for an inject-fai
         }
         // The record is made and the ArmFault is on its way: a client disarms everything now. Before WP-62 it cleared the record at once
         // and its ArmFault could reach the agent first, which left the agent armed with no record (the next revert would not disarm it).
-        // Now it waits for the arming command (the command lock).
         disarmer = std::thread([&] {
             disarm.emplace(inject_failure(*rig.service, inject_args("none")));
             disarm_done = true;
