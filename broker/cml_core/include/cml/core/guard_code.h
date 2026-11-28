@@ -17,17 +17,30 @@
 //     an EH funclet's), which claims nothing.
 //   * a thread-safe guard (`?$TSS<n>@<block>@4HA`, both compilers' default): a claim is `lea rcx, [guard]` immediately
 //     followed by a call of `_Init_thread_header`, reached only from that lea. Other uses: loads and `cmp` (reads),
-//     `lea rcx, [guard]` + `call _Init_thread_footer` (the end of a region) or `_Init_thread_abort` (an EH funclet's).
+//     `lea rcx, [guard]` + `call _Init_thread_footer` (the end of a region) or `_Init_thread_abort` (a call, or cl's tail
+//     `jmp`). WP-65 (R-75): every reference to `_Init_thread_header` / `_Init_thread_footer` / `_Init_thread_abort` in a
+//     section that uses a thread-safe guard must be one of these branches, right behind `lea rcx, [rip+<a guard>]`: a call
+//     (E8 rel32 by the function's own name, or FF /2 `call [rip+__imp_<name>]`) or, for the abort only, the same as a tail
+//     jump (E9 / FF /4), naming the symbol at offset 0; anything else (a jcc, a register-indirect call, `mov rax,
+//     [__imp_...]`, E8 to `__imp_...`, FF to the function itself, `_Init_thread_header+0x10`) is not read. An abort of the
+//     guard is read only in an EH funclet (code that only a funclet's start reaches: `funclet_starts`) or inside a region of
+//     its header (the initialiser abandoned): a tail jump ends that path, a call returns and the code behind it is region
+//     code like any other. A tail jump to it must have nothing behind it, up to the next instruction that control reaches,
+//     but padding.
 // A claim's region is every instruction reachable from it (direct branches followed, calls return) that the code cannot
 // reach from any function start without passing the claim, up to the next use of the guard (a bitmask) or the guard's
 // footer (thread-safe: every path must end there or rejoin the rest of the code; none may end at a ret, a tail call or the
 // end of the section, only at int3 or ud2 right behind a call, an inlined throw; no branch out of the section and no fall
 // into another function in either kind). Nothing may enter the region from outside it: a function start, every symbol of
 // the section and every relocation target in it (GuardEntryRef) count as entered from outside, and no fall-through
-// crosses a function start. Its static is the ONE candidate (the statics the guard's name ties:
+// crosses a function start. WP-65 (R-73): the unwind and EH lookup tables are no control targets: a relocation from
+// `.pdata`, or from inside an `$ip2state$` or `$chain$` table of `.xdata`, is a lookup key, and so is a label (`$LN<n>`,
+// cl's; not a function, not external) that only such relocations name. Its static is the ONE candidate (the statics the guard's name ties:
 // its function's or its block's) that the region WRITES: any instruction that references a candidate writes it unless it
-// is on an explicit list of pure reads (mov/movzx/movsx loads, cmp, test, bt, the ALU forms that read memory into a
-// register, the SSE loads; so a store, a read-modify-write, cmpxchg8b/16b, an x87 store or `lea` all write); a candidate
+// is on an explicit list of pure reads (mov/movzx/movsx loads, cmp, test, bt, cmovcc, mul/div, the ALU forms that read
+// memory into a register, the x87 loads and arithmetic, the SSE / SSE2 / SSSE3 / SSE4 loads and register-destination
+// forms of the 0F, 0F 38 and 0F 3A maps; so a store, a read-modify-write, cmpxchg8b/16b, an x87 store, pextr*, movbe to
+// memory or `lea` all write); a candidate
 // the region only reads does not count, and a region that writes none or several is not read. A register stored to the
 // guard after an `or` (a claim) or an `and` (a release) must be loaded from the guard on every path back. Every
 // function of a section that uses the guard must decode completely (the agent's length decoder, from the start of the
@@ -75,13 +88,15 @@ struct GuardCodeReloc {
 // there (any type: a label, a static, a section symbol) or the target of a relocation from any linked section of the
 // object. `offsets`: where it may be (one offset, or for a REL32 whose instruction is not known the offsets that its tail
 // allows: relocation_target_offsets). Every one of them that is an instruction start is an entry: entered from outside.
-// None at an instruction start: refused (control lands inside an instruction). A `state_key` (a relocation inside an
-// `$ip2state$` table of `.xdata`: clang's keys sit one byte behind a call's return address) is a lookup key, never a
-// control target: ignored wherever it lands (review round 4). The reader adds, from the section's own code, the target of
-// every relocation-free rel32 call and RIP-relative operand inside the section.
+// None at an instruction start: refused (control lands inside an instruction). A `lookup_key` is a key of the unwind or EH
+// lookup tables, never a control target, and is ignored wherever it lands: a relocation inside an `$ip2state$` table of
+// `.xdata` (clang's keys sit one byte behind a call's return address; review round 4), and since WP-65 (R-73) one from
+// `.pdata` or from inside a `$chain$` table of `.xdata` (RUNTIME_FUNCTION ranges), and a label symbol (`$LN<n>`) that only
+// such relocations name. The reader adds, from the section's own code, the target of every relocation-free rel32 call
+// and RIP-relative operand inside the section.
 struct GuardEntryRef {
     std::vector<std::uint32_t> offsets;
-    bool state_key = false;
+    bool lookup_key = false;
     std::string from;  // for messages: what refers there
 };
 
@@ -92,6 +107,12 @@ struct GuardCodeSection {
     std::vector<GuardCodeReloc> relocs;  // any order
     std::vector<std::uint32_t> function_starts;  // offsets of the section's function symbols (any order); 0 is added
     std::vector<GuardEntryRef> entry_refs;       // further places entered from outside (see GuardEntryRef)
+    // WP-65 (R-75): where the section's EH funclets start: the symbols named as funclets (`?dtor$<n>@...` and the like) and,
+    // in cl's funclet section (named exactly `.text$x`), every place it is entered from outside; each kept only when the EH
+    // tables (`.xdata`) name it and nothing but them and `.pdata` does (a call or jump from code makes it an ordinary entry;
+    // the reader treats a relocation-free reference from the section's own code the same). An `_Init_thread_abort` is read
+    // only in code that these starts reach and no other entry does (or in a region of the guard's header).
+    std::vector<std::uint32_t> funclet_starts;
     std::string outside_model;  // non-empty: why the section cannot be read at all (a function of it has catch handlers)
 };
 

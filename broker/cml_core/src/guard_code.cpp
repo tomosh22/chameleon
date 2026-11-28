@@ -24,8 +24,14 @@ struct Ops {
     bool other_prefix = false;  // F0, F2, F3, a segment override or 67
     bool simd_prefix = false;   // only F2 / F3 among them (the mandatory prefixes of SSE instructions)
     bool f3 = false;            // an F3 among them
+    bool f2 = false;            // an F2 among them
     std::uint8_t rex = 0;
-    bool map0f = false;
+    bool map0f = false;         // the two-byte map (0F xx)
+    // WP-65 (R-73): a three-byte opcode (0F 38 xx or 0F 3A xx; `op` is its last byte). `ok` stays false for them, so that no
+    // rule written for the one- and two-byte maps reads one; `ok3` says its ModRM was parsed (reads_only and the operand
+    // checks read them).
+    std::uint8_t map3 = 0;
+    bool ok3 = false;
     std::uint8_t op = 0;
     bool has_modrm = false;
     std::uint8_t mod = 0;
@@ -71,6 +77,7 @@ Ops parse_ops(const std::uint8_t* p, std::uint32_t len, const lde::DecodeResult&
         } else if (is_other_prefix(b)) {
             o.simd_prefix = (b == 0xF2 || b == 0xF3) && (!o.other_prefix || o.simd_prefix);
             o.f3 = o.f3 || b == 0xF3;
+            o.f2 = o.f2 || b == 0xF2;
             o.other_prefix = true;
             o.rex = 0;
         } else if ((b & 0xF0) == 0x40) {
@@ -83,16 +90,24 @@ Ops parse_ops(const std::uint8_t* p, std::uint32_t len, const lde::DecodeResult&
         return o;
     }
     if (p[i] == 0x0F) {
-        o.map0f = true;
         ++i;
-        if (i >= len || p[i] == 0x38 || p[i] == 0x3A) {
+        if (i >= len) {
             return o;
+        }
+        if (p[i] == 0x38 || p[i] == 0x3A) {
+            o.map3 = p[i];
+            ++i;
+            if (i >= len) {
+                return o;
+            }
+        } else {
+            o.map0f = true;
         }
     }
     o.op = p[i];
     // Opcodes without ModRM that this reader looks at: or/and/cmp/test al|eax, imm, nop and the direct branches; parse_layout
     // pretends a ModRM for some of them, so their immediate is taken from the end of the instruction instead.
-    const bool no_modrm = !o.map0f && (o.op == 0x0C || o.op == 0x0D || o.op == 0x24 || o.op == 0x25 || o.op == 0x3C || o.op == 0x3D || o.op == 0xA8 ||
+    const bool no_modrm = !o.map0f && o.map3 == 0 && (o.op == 0x0C || o.op == 0x0D || o.op == 0x24 || o.op == 0x25 || o.op == 0x3C || o.op == 0x3D || o.op == 0xA8 ||
                                        o.op == 0xA9 || o.op == 0x90 || (o.op >= 0x70 && o.op <= 0x7F) || o.op == 0xEB || o.op == 0xE8 || o.op == 0xE9 ||
                                        (o.op >= 0xE0 && o.op <= 0xE3));
     const bool jcc32 = o.map0f && o.op >= 0x80 && o.op <= 0x8F;
@@ -140,6 +155,10 @@ Ops parse_ops(const std::uint8_t* p, std::uint32_t len, const lde::DecodeResult&
             o.imm = read_signed(p + lay.immediate_start, o.imm_len);
         }
     }
+    if (o.map3 != 0) {
+        o.ok3 = o.has_modrm;  // every 0F 38 / 0F 3A opcode has a ModRM
+        return o;
+    }
     o.ok = true;
     return o;
 }
@@ -160,6 +179,7 @@ struct Insn {
     std::uint32_t jump_to = kNone;        // a direct branch inside the section: its target
     std::uint32_t claim_reg = kNone;      // a claim stored from a register: that register (byte registers without REX | 0x100)
     std::uint32_t claim_width = 0;        // ... and the width of the store
+    bool abort_jmp = false;               // Abort: by a tail jump (E9, FF /4), not a call that returns
 };
 
 std::string hex_bytes(std::span<const std::byte> data, std::uint32_t offset, std::uint32_t count) {
@@ -232,12 +252,88 @@ std::uint32_t reg_op_with_immediate(const Ops& o, bool want_or, std::uint64_t& o
     return kNone;
 }
 
+// The three-byte maps (WP-65, R-73): the SSSE3 / SSE4 / AES / SHA / GFNI forms whose destination is a register and whose
+// memory operand is only a source. Not read as pure reads: the stores (0F 3A 14..17 pextrb / pextrw / pextrd / extractps,
+// 0F 38 F1 movbe m, r), wrss / wruss (0F 38 F5, and F6 without 66 / F3), the privileged 0F 38 80..82, and any F2 / F3 form
+// but crc32 (F2 0F 38 F0 / F1) and adox (F3 0F 38 F6).
+bool three_byte_reads_only(const Ops& o) {
+    if (!o.ok3 || !o.has_modrm || (o.other_prefix && !o.simd_prefix)) {
+        return false;
+    }
+    const std::uint8_t b = o.op;
+    if (o.map3 == 0x38) {
+        if (b == 0xF0) {
+            return true;  // movbe r, m (a load); with F2 crc32 r, m8
+        }
+        if (b == 0xF1) {
+            return o.f2;  // F2: crc32 r, m (without it movbe m, r: a store)
+        }
+        if (b == 0xF6) {
+            return (o.p66 && !o.simd_prefix) || (o.f3 && !o.f2);  // adcx / adox r, m (with neither: wrss, a store)
+        }
+        if (o.simd_prefix) {
+            return false;
+        }
+        return b <= 0x0B ||                                          // pshufb, phadd*, pmaddubsw, phsub*, psign*, pmulhrsw
+               b == 0x10 || b == 0x14 || b == 0x15 || b == 0x17 ||  // pblendvb, blendvps / blendvpd, ptest
+               (b >= 0x1C && b <= 0x1E) ||                           // pabsb / pabsw / pabsd
+               (b >= 0x20 && b <= 0x25) ||                           // pmovsx*
+               (b >= 0x28 && b <= 0x2B) ||                           // pmuldq, pcmpeqq, movntdqa (a load), packusdw
+               (b >= 0x30 && b <= 0x35) ||                           // pmovzx*
+               (b >= 0x37 && b <= 0x41) ||                           // pcmpgtq, pmin* / pmax*, pmulld, phminposuw
+               (b >= 0xC8 && b <= 0xCD) ||                           // sha1nexte, sha1msg1/2, sha256rnds2, sha256msg1/2
+               b == 0xCF ||                                          // gf2p8mulb
+               (b >= 0xDB && b <= 0xDF);                             // aesimc, aesenc, aesenclast, aesdec, aesdeclast
+    }
+    if (o.simd_prefix) {
+        return false;
+    }
+    return (b >= 0x08 && b <= 0x0F) ||           // roundps/pd/ss/sd, blendps/pd, pblendw, palignr
+           (b >= 0x20 && b <= 0x22) ||           // pinsrb, insertps, pinsrd/q (the memory is the source)
+           (b >= 0x40 && b <= 0x42) ||           // dpps, dppd, mpsadbw
+           b == 0x44 ||                          // pclmulqdq
+           (b >= 0x60 && b <= 0x63) ||           // pcmpestrm/i, pcmpistrm/i
+           b == 0xCC || b == 0xCE || b == 0xCF ||  // sha1rnds4, gf2p8affineqb / gf2p8affineinvqb
+           b == 0xDF;                            // aeskeygenassist
+}
+
+// The two-byte map (0F xx) forms read as pure reads beyond review round 3's list (WP-65, R-73): cmovcc, the SSE / SSE2
+// integer and shuffle forms with a register destination, ldmxcsr. Not read: 0F D6 (66: movq m64, xmm, a store), D7 / F7 /
+// C5 (register-only, or maskmovq / maskmovdqu, which writes [rdi]), E7 (movntq / movntdq, a store), and the stores 11, 13,
+// 17, 29, 2B, 7F, C3.
+bool two_byte_reads_only_r73(const Ops& o) {
+    const std::uint8_t b = o.op;
+    if (b >= 0x40 && b <= 0x4F) {
+        return !o.other_prefix;  // cmovcc r, m
+    }
+    if (b == 0xAE) {
+        return (o.reg & 7u) == 2u && !o.other_prefix && !o.p66;  // ldmxcsr m32
+    }
+    return b == 0x14 || b == 0x15 ||    // unpcklps/pd, unpckhps/pd
+           b == 0x52 || b == 0x53 ||    // rsqrtps/ss, rcpps/ss
+           (b >= 0x60 && b <= 0x6E) ||  // punpck*, pcmpgt*, pack*, movd / movq xmm|mm, m
+           b == 0x70 ||                 // pshufw / pshufd / pshufhw / pshuflw
+           (b >= 0x74 && b <= 0x76) ||  // pcmpeqb / w / d
+           b == 0x7C || b == 0x7D ||    // haddpd/ps, hsubpd/ps
+           b == 0xC4 || b == 0xC6 ||    // pinsrw r, m16; shufps / shufpd
+           (b >= 0xD0 && b <= 0xD5) ||  // addsubpd/ps, psrlw/d/q, paddq, pmullw
+           (b >= 0xD8 && b <= 0xE5) ||  // psubus*, pminub, pand, paddus*, pmaxub, pandn, pavg*, psra*, pmulh*
+           (b >= 0xE8 && b <= 0xF6) ||  // psubs*, pminsw, por, padds*, pmaxsw, pxor, lddqu, psll*, pmuludq, pmaddwd, psadbw
+           (b >= 0xF8 && b <= 0xFE);    // psub*, padd*
+}
+
 // Does the instruction only READ the memory its ModRM operand names? Review round 2: the test is inverted, so that an
 // instruction counts as a write of the candidate it references unless it is on this explicit list of pure reads: mov /
 // movzx / movsx / movsxd loads, cmp, test, bt, the ALU and imul forms that read memory into a register, and the SSE loads
 // (movups/movss/movsd, movaps, movlps/movhps, movq/movdqa/movdqu, F3 movq, comiss/ucomiss). Anything else (a store, a
-// read-modify-write, cmpxchg8b/16b, shld/shrd, stmxcsr, fxsave/xsave, an x87 store, lea, ...) is a write.
+// read-modify-write, cmpxchg8b/16b, shld/shrd, stmxcsr, fxsave/xsave, an x87 store, lea, ...) is a write. WP-65 (R-73)
+// adds the remaining pure reads: the x87 loads fld m80 / fild m16 / fbld m80, fldcw / fldenv / frstor and the x87
+// arithmetic with a memory source, mul / imul / div / idiv m, push m, cmovcc, the SSE / SSE2 integer forms, ldmxcsr and the
+// three-byte maps.
 bool reads_only(const Ops& o) {
+    if (o.map3 != 0) {
+        return three_byte_reads_only(o);
+    }
     if (!o.ok || !o.has_modrm) {
         return false;
     }
@@ -257,11 +353,19 @@ bool reads_only(const Ops& o) {
             case 0x80: case 0x81: case 0x83:
                 return r == 7;  // cmp m, imm
             case 0xF6: case 0xF7:
-                return r == 0;  // test m, imm
-            case 0xD9: case 0xDD: case 0xDB:
-                return r == 0;  // fld m32, fld m64, fild m32
+                return r == 0 || r >= 4;  // test m, imm; mul / imul / div / idiv m (the result goes to rax / rdx)
+            case 0xD8: case 0xDA: case 0xDC: case 0xDE:
+                return true;  // x87 fadd .. fdivr m32fp / m64fp, fiadd .. fidivr m32int / m16int (the result is st(0))
+            case 0xD9:
+                return r == 0 || r == 4 || r == 5;  // fld m32, fldenv, fldcw
+            case 0xDB:
+                return r == 0 || r == 5;  // fild m32, fld m80
+            case 0xDD:
+                return r == 0 || r == 4;  // fld m64, frstor
             case 0xDF:
-                return r == 5;  // fild m64
+                return r == 0 || r == 4 || r == 5;  // fild m16, fbld m80, fild m64
+            case 0xFF:
+                return r == 6;  // push m
             default:
                 return false;
         }
@@ -288,7 +392,7 @@ bool reads_only(const Ops& o) {
         case 0x7E:
             return o.f3;  // F3 0F 7E movq xmm, m64 (without it: movd m, mm/xmm, a store)
         default:
-            return false;
+            return two_byte_reads_only_r73(o);
     }
 }
 
@@ -316,6 +420,33 @@ bool preserves_registers(const Insn& insn) {
     }
     return (o.op >= 0x80 && o.op <= 0x8F) || o.op == 0xA3 || (o.op == 0xBA && (o.reg & 7u) == 4u) || o.op == 0x1F;
 }
+
+// The CRT's thread-safe guard functions (WP-65, R-75), by the name a relocation gives: `_Init_thread_header` and the
+// others by their own name (`import` false) or through the import table, `__imp__Init_thread_header` (`import` true).
+enum class Crt : std::uint8_t { None, Header, Footer, Abort };
+
+Crt crt_function(std::string_view name, bool& import) {
+    import = name.substr(0, 6) == "__imp_";
+    if (import) {
+        name.remove_prefix(6);
+    }
+    if (name == "_Init_thread_header") {
+        return Crt::Header;
+    }
+    if (name == "_Init_thread_footer") {
+        return Crt::Footer;
+    }
+    return name == "_Init_thread_abort" ? Crt::Abort : Crt::None;
+}
+
+const char* crt_name(Crt fn) {
+    return fn == Crt::Header ? "_Init_thread_header" : (fn == Crt::Footer ? "_Init_thread_footer" : "_Init_thread_abort");
+}
+
+// What a refusal says the reader reads of a branch to the CRT's guard functions.
+constexpr const char* kCrtForms =
+    " (read: `lea rcx, [rip+guard]` right before `call <name>` (E8 rel32, the function's own name) or `call [rip+__imp_<name>]` (FF /2), and for "
+    "_Init_thread_abort the same as a tail jump, E9 or FF /4)";
 
 class Reader {
 public:
@@ -380,6 +511,7 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
     std::vector<std::uint32_t> entries;     // the indices of the function starts
     std::vector<std::pair<std::uint32_t, std::uint32_t>> internal_refs;  // (target, from) of relocation-free code addresses
     std::vector<bool> consumed(relocs.size(), false);
+    std::vector<std::uint32_t> reloc_insn(relocs.size(), kNone);  // the instruction each relocation is an operand of
     // The sweep (as WP-36's SiteProver): linear, from every start to the next; every relocation it passes must be exactly
     // the 32-bit displacement of one decoded instruction or lie wholly inside its immediate. Every function of a section
     // that uses the guard must decode completely: a region, a write or an address behind a stop would not be seen.
@@ -417,6 +549,7 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
                 }
                 insn.relocs.push_back(static_cast<std::uint32_t>(ri));
                 consumed[ri] = true;
+                reloc_insn[ri] = static_cast<std::uint32_t>(code.size());
             }
             const Ops& o = insn.ops;
             const bool direct = o.ok && ((!o.map0f && ((o.op >= 0x70 && o.op <= 0x7F) || o.op == 0xEB || o.op == 0xE9 || (o.op >= 0xE0 && o.op <= 0xE3))) ||
@@ -437,14 +570,15 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
                     return fail(out, "the call at +" + hex(off) + " in " + cs.name + " leaves its section without a relocation");
                 }
                 internal_refs.push_back({static_cast<std::uint32_t>(to), static_cast<std::uint32_t>(off)});
-            } else if (o.ok && o.riprel && r.disp_size == 4) {
+            } else if ((r.flags & lde::kInsnRipRel) != 0 && r.disp_size == 4) {
+                // (WP-65: located by the decoder, so that a VEX or three-byte-map instruction's operand counts too.)
                 bool relocated = false;
                 for (const std::uint32_t k : insn.relocs) {
-                    relocated = relocated || relocs[k].offset == off + o.disp_at;
+                    relocated = relocated || relocs[k].offset == off + r.disp_offset;
                 }
                 if (!relocated) {
                     std::int32_t disp = 0;
-                    std::memcpy(&disp, base + off + o.disp_at, 4);
+                    std::memcpy(&disp, base + off + r.disp_offset, 4);
                     const std::int64_t to = static_cast<std::int64_t>(end) + disp;
                     if (to >= 0 && static_cast<std::uint64_t>(to) < size) {
                         internal_refs.push_back({static_cast<std::uint32_t>(to), static_cast<std::uint32_t>(off)});
@@ -469,6 +603,7 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
     // of the object names (GuardEntryRef). A function start is also a boundary: no instruction falls through into one.
     std::vector<bool> is_start(code.size(), false);
     std::vector<bool> is_entry(code.size(), false);
+    std::vector<bool> internal_target(code.size(), false);  // named by the section's own code (never a funclet's start)
     for (const std::uint32_t e : entries) {
         is_start[e] = true;
         is_entry[e] = true;
@@ -482,10 +617,11 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
             return fail(out, "the code at +" + hex(from) + " in " + cs.name + " names +" + hex(to) + " without a relocation, inside an instruction");
         }
         is_entry[k] = true;
+        internal_target[k] = true;
     }
     for (const GuardEntryRef& ref : cs.entry_refs) {
-        if (ref.state_key) {
-            continue;  // an EH state key (ip2state) is a lookup key, never a control target (review round 4)
+        if (ref.lookup_key) {
+            continue;  // a key of the unwind / EH lookup tables, never a control target (review round 4, WP-65)
         }
         bool hit = false;
         for (const std::uint32_t o : ref.offsets) {
@@ -541,6 +677,27 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
             pred[s].push_back(k);
         }
     }
+    // WP-65 (R-75): what the EH funclets' starts reach, and what every other entry reaches (the functions' own code). A
+    // funclet start that the section's own code names (a relocation-free call or address) is an ordinary entry (review 1,
+    // item 2; the planner already leaves out every start that a relocation from code or data names).
+    std::vector<bool> funclet_reach(code.size(), false);
+    std::vector<bool> normal_reach(code.size(), false);
+    {
+        const std::set<std::uint32_t> funclet_at(cs.funclet_starts.begin(), cs.funclet_starts.end());
+        for (const std::uint32_t e : entries) {
+            std::vector<bool>& seen = funclet_at.count(code[e].start) != 0 && !internal_target[e] ? funclet_reach : normal_reach;
+            std::vector<std::uint32_t> todo = {e};
+            while (!todo.empty()) {
+                const std::uint32_t x = todo.back();
+                todo.pop_back();
+                if (seen[x]) {
+                    continue;
+                }
+                seen[x] = true;
+                todo.insert(todo.end(), succ[x].begin(), succ[x].end());
+            }
+        }
+    }
     // Every use of the guard, classified; every candidate whose address the code forms.
     const auto field_offset = [&](const GuardCodeReloc& rel, const Insn& insn) -> std::int64_t {
         // The address the instruction forms is S + A + (bytes behind the field) - k for REL32_k (k = 0 for REL32): the
@@ -553,13 +710,51 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
     const auto is_padding = [&](const Insn& insn) { return is_padding_bytes(base + insn.start, insn.length); };
     const auto memory_operand = [&](const Insn& insn, const GuardCodeReloc& rel) {
         const Ops& o = insn.ops;
-        return o.ok && o.riprel && (insn.flags & lde::kInsnRipRel) != 0 && rel.offset == insn.start + o.disp_at;
+        return (o.ok || o.ok3) && o.riprel && (insn.flags & lde::kInsnRipRel) != 0 && rel.offset == insn.start + o.disp_at;
+    };
+    // An accepted branch to one of the CRT's guard functions (R-75): E8 / E9 rel32 naming the function itself, or FF /2 / FF
+    // /4 through a RIP-relative operand naming its `__imp_` slot; the relocation is the branch's only one and its operand,
+    // and it names the symbol itself (offset 0: not `_Init_thread_header+0x10`, not `[__imp_...+8]`; review 1, item 3).
+    // `jmp`: a tail jump (E9, FF /4). Crt::None for anything else.
+    const auto crt_branch = [&](std::uint32_t k, bool& jmp) -> Crt {
+        const Insn& b = code[k];
+        const Ops& c = b.ops;
+        jmp = false;
+        if (!c.ok || c.map0f || c.p66 || c.other_prefix || b.relocs.size() != 1) {
+            return Crt::None;
+        }
+        const GuardCodeReloc& rel = relocs[b.relocs[0]];
+        bool import = false;
+        const Crt fn = crt_function(rel.target, import);
+        if (fn == Crt::None || rel.rel_tail != 0 || field_offset(rel, b) != 0) {
+            return Crt::None;
+        }
+        if ((c.op == 0xE8 || c.op == 0xE9) && c.rex == 0 && b.length == 5 && rel.offset == b.start + 1) {
+            jmp = c.op == 0xE9;
+            return import ? Crt::None : fn;  // a direct branch to the import slot would run the pointer as code
+        }
+        if (c.op == 0xFF && c.has_modrm && ((c.reg & 7u) == 2u || (c.reg & 7u) == 4u) && memory_operand(b, rel) && rel.offset + 4u == b.start + b.length) {
+            jmp = (c.reg & 7u) == 4u;
+            return import ? fn : Crt::None;  // an indirect branch through the function's own code bytes is not a call of it
+        }
+        return Crt::None;
+    };
+    // Is a thread-safe guard's tail jump to _Init_thread_abort the end of its code? Everything behind it, up to the next
+    // instruction that control reaches from an entry (or the end of the section), is padding (R-75: not tied to symbols).
+    const auto ends_its_code = [&](std::uint32_t jmp_at, std::uint32_t& behind) {
+        for (std::uint32_t k = jmp_at + 1; k < code.size() && !funclet_reach[k] && !normal_reach[k]; ++k) {
+            if (!is_padding(code[k])) {
+                behind = k;
+                return false;
+            }
+        }
+        return true;
     };
     for (std::uint32_t i = 0; i < code.size(); ++i) {
         Insn& insn = code[i];
         const GuardCodeReloc* g = nullptr;
         for (const std::uint32_t k : insn.relocs) {
-            if (candidates_.count(relocs[k].target) != 0 && (!memory_operand(insn, relocs[k]) || (!insn.ops.map0f && insn.ops.op == 0x8D))) {
+            if (candidates_.count(relocs[k].target) != 0 && (!memory_operand(insn, relocs[k]) || (insn.ops.ok && !insn.ops.map0f && insn.ops.op == 0x8D))) {
                 out.address_taken.insert(relocs[k].target);
             }
             if (relocs[k].target == guard_) {
@@ -574,7 +769,7 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
         }
         ++out.references;
         const Ops& o = insn.ops;
-        if (o.other_prefix || !memory_operand(insn, *g) || g->rel_tail < 0) {
+        if (!o.ok || o.other_prefix || !memory_operand(insn, *g) || g->rel_tail < 0) {
             return fail(out, "the guard is used at " + where(i) + " in a form that is not read (not a plain RIP-relative operand)");
         }
         const std::int64_t at = field_offset(*g, insn);
@@ -589,41 +784,34 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
                 continue;
             }
             if (!o.map0f && o.op == 0x8D && rex_w && o.reg == 1) {
-                // lea rcx, [guard], then the call of the CRT's guard functions (their first argument).
+                // lea rcx, [guard], then a branch to one of the CRT's guard functions (their first argument).
                 if (i + 1 >= code.size() || pred[i + 1].size() != 1 || pred[i + 1][0] != i || is_entry[i + 1]) {
                     return fail(out, "the address of the guard is loaded at " + where(i) + " and not passed straight to a call");
                 }
-                const Insn& call = code[i + 1];
-                std::string callee;
-                for (const std::uint32_t k : call.relocs) {
-                    callee = relocs[k].target;
-                }
-                const Ops& c = call.ops;
-                const bool direct_call = c.ok && !c.map0f && c.op == 0xE8 && call.relocs.size() == 1;
-                const bool import_call = c.ok && !c.map0f && c.op == 0xFF && c.has_modrm && (c.reg & 7u) == 2u && c.riprel && call.relocs.size() == 1;
-                // cl's EH funclet tail-jumps to _Init_thread_abort (acceptance run 46160563125): a relocated jmp, the
-                // funclet's last instruction (only padding behind it), is read as an Abort, and only for that function.
-                const bool direct_jmp = c.ok && !c.map0f && c.op == 0xE9 && call.relocs.size() == 1;
-                const bool import_jmp = c.ok && !c.map0f && c.op == 0xFF && c.has_modrm && (c.reg & 7u) == 4u && c.riprel && call.relocs.size() == 1;
-                if ((import_call || import_jmp) && callee.compare(0, 6, "__imp_") == 0) {
-                    callee = callee.substr(6);
-                }
-                bool last = true;
-                for (std::uint32_t k = i + 2; last && k < code.size() && !is_start[k]; ++k) {
-                    last = is_padding(code[k]);
-                }
-                if ((direct_call || import_call) && callee == "_Init_thread_header") {
-                    insn.use = Use::Header;
-                } else if ((direct_call || import_call) && callee == "_Init_thread_footer") {
-                    insn.use = Use::Footer;
-                } else if ((direct_call || import_call) && callee == "_Init_thread_abort") {
-                    insn.use = Use::Abort;
-                } else if ((direct_jmp || import_jmp) && callee == "_Init_thread_abort" && last) {
-                    insn.use = Use::Abort;
-                } else {
+                bool jmp = false;
+                const Crt fn = crt_branch(i + 1, jmp);
+                if (fn == Crt::None) {
+                    std::string callee;
+                    for (const std::uint32_t k : code[i + 1].relocs) {
+                        callee = relocs[k].target;
+                    }
                     return fail(out, "the address of the guard is loaded at " + where(i) + " for " +
-                                         (callee.empty() ? std::string("something that is not a call") : "a call of '" + callee + "'"));
+                                         (callee.empty() ? std::string("an instruction that names no function") : "'" + callee + "'") + " at " + where(i + 1) +
+                                         ", which is not read as a call of _Init_thread_header, _Init_thread_footer or _Init_thread_abort" + kCrtForms);
                 }
+                if (jmp && fn != Crt::Abort) {
+                    return fail(out, "the guard is passed at " + where(i + 1) + " to " + crt_name(fn) +
+                                         " by a tail jump: only _Init_thread_abort is read as one, the header and the footer as calls only");
+                }
+                // cl's EH funclet tail-jumps to _Init_thread_abort (acceptance run 46160563125). R-75: the jump must end the
+                // code it is in, whatever symbols follow.
+                std::uint32_t behind = kNone;
+                if (jmp && !ends_its_code(i + 1, behind)) {
+                    return fail(out, "the guard's tail jump to _Init_thread_abort at " + where(i + 1) + " is followed by code that no entry reaches, " + where(behind) +
+                                         ", not by padding: it is not read as the end of a funclet");
+                }
+                insn.use = fn == Crt::Header ? Use::Header : (fn == Crt::Footer ? Use::Footer : Use::Abort);
+                insn.abort_jmp = fn == Crt::Abort && jmp;
                 continue;
             }
             return fail(out, "the guard is used at " + where(i) + " by an instruction that is not read");
@@ -703,35 +891,42 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
         }
         return fail(out, "the guard is used at " + where(i) + " by an instruction that is not read");
     }
-    // Thread-safe guards: every call of (or jump to) the CRT's guard functions must take its argument from `lea rcx, [rip+g]`
-    // right before it, whatever guard g is (another static's guard is that guard's business); one that does not is not read.
+    // Thread-safe guards: every reference to the CRT's guard functions (any relocation that names one, R-75) must be an
+    // accepted branch to it (crt_branch: a call, or for _Init_thread_abort a tail jump) that takes its argument from `lea
+    // rcx, [rip+g]` right before it, whatever guard g is (another static's guard is that guard's business). Anything else
+    // (a conditional jump, a register-indirect call through a loaded pointer, a direct branch to an `__imp_` slot, an
+    // indirect one through the function itself, an address taken) is not read.
     if (kind_ == GuardCodeKind::ThreadSafe) {
-        for (std::uint32_t i = 0; i < code.size(); ++i) {
-            const Insn& insn = code[i];
-            const Ops& c = insn.ops;
-            const bool branch = c.ok && !c.map0f && insn.relocs.size() == 1 &&
-                                (c.op == 0xE8 || c.op == 0xE9 || (c.op == 0xFF && c.has_modrm && ((c.reg & 7u) == 2u || (c.reg & 7u) == 4u) && c.riprel));
-            if (!branch) {
+        for (std::uint32_t k = 0; k < relocs.size(); ++k) {
+            bool import = false;
+            if (crt_function(relocs[k].target, import) == Crt::None) {
                 continue;
             }
-            std::string callee = relocs[insn.relocs[0]].target;
-            if (callee.compare(0, 6, "__imp_") == 0) {
-                callee = callee.substr(6);
+            const std::string& callee = relocs[k].target;
+            const std::uint32_t i = reloc_insn[k];
+            if (i == kNone) {
+                return fail(out, "the reference to '" + callee + "' at +" + hex(relocs[k].offset) + " in " + cs.name + " is not in a decoded instruction");
             }
-            if (callee != "_Init_thread_header" && callee != "_Init_thread_footer" && callee != "_Init_thread_abort") {
-                continue;
+            bool jmp = false;
+            const Crt fn = crt_branch(i, jmp);
+            if (fn == Crt::None) {
+                return fail(out, "the reference to '" + callee + "' at " + where(i) + " is not read: it is not a call of " + (import ? callee.substr(6) : callee) + kCrtForms);
+            }
+            if (jmp && fn != Crt::Abort) {
+                return fail(out, "the reference to '" + callee + "' at " + where(i) + " is a tail jump: only _Init_thread_abort is read as one, the header and the footer as calls only");
             }
             bool lea = i > 0 && pred[i].size() == 1 && pred[i][0] == i - 1 && !is_entry[i];
             if (lea) {
                 const Ops& l = code[i - 1].ops;
                 bool relocated = false;
-                for (const std::uint32_t k : code[i - 1].relocs) {
-                    relocated = relocated || relocs[k].offset == code[i - 1].start + l.disp_at;
+                for (const std::uint32_t lk : code[i - 1].relocs) {
+                    relocated = relocated || relocs[lk].offset == code[i - 1].start + l.disp_at;
                 }
                 lea = l.ok && !l.map0f && l.op == 0x8D && (l.rex & 0x08) != 0 && l.reg == 1 && l.riprel && relocated;
             }
             if (!lea) {
-                return fail(out, "the call of '" + callee + "' at " + where(i) + " does not take a guard's address from `lea rcx, [rip+guard]` right before it");
+                return fail(out, std::string(jmp ? "the jump to '" : "the call of '") + callee + "' at " + where(i) +
+                                     " does not take a guard's address from `lea rcx, [rip+guard]` right before it");
             }
         }
     }
@@ -788,6 +983,7 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
         }
     }
     std::set<std::uint32_t> footers;
+    std::set<std::uint32_t> region_aborts;  // the guard's aborts that end a path of a region of its header (R-75)
     for (std::uint32_t c = 0; c < code.size(); ++c) {
         const bool thread_safe = kind_ == GuardCodeKind::ThreadSafe;
         if (thread_safe ? code[c].use != Use::Header : code[c].use != Use::Claim) {
@@ -835,7 +1031,15 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
                     footers.insert(x);
                     continue;
                 }
-                if (insn.use != Use::None && insn.use != Use::Read) {
+                if (insn.use == Use::Abort) {
+                    // R-75: the initialiser is abandoned and the guard reset. A tail jump ends the path; a call returns, and
+                    // the code behind it is region code with every check (review 1, item 1: a bound static written after
+                    // the call is counted).
+                    region_aborts.insert(x);
+                    if (insn.abort_jmp) {
+                        continue;
+                    }
+                } else if (insn.use != Use::None && insn.use != Use::Read) {
                     return fail(out, "the region of the guard's _Init_thread_header at " + where(c) + " reaches another use of the guard at " + where(x));
                 }
                 if (succ[x].empty()) {
@@ -874,7 +1078,7 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
                 if (candidates_.count(relocs[k].target) == 0) {
                     continue;
                 }
-                if (!code[x].ops.ok) {
+                if (!code[x].ops.ok && !code[x].ops.ok3) {
                     return fail(out, "the region of the claim at " + where(c) + " refers to " + relocs[k].target + " at " + where(x) + " in an instruction that is not read");
                 }
                 if (!memory_operand(code[x], relocs[k]) || !reads_only(code[x].ops)) {
@@ -901,6 +1105,12 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
     for (std::uint32_t x = 0; x < code.size(); ++x) {
         if (code[x].use == Use::Footer && footers.count(x) == 0) {
             return fail(out, "the guard's _Init_thread_footer at " + where(x) + " ends no region that began with its _Init_thread_header");
+        }
+        // R-75: an abort is read where the compilers put it: in an EH funclet (code that only a funclet's start reaches), or
+        // as the end of a path of a region of the guard's header. Anywhere else (the function's own code) it is not.
+        if (code[x].use == Use::Abort && region_aborts.count(x) == 0 && (!funclet_reach[x] || normal_reach[x])) {
+            return fail(out, "the guard's _Init_thread_abort at " + where(x) + " is not read: it is neither in an EH funclet nor the end of a path of a region of its _Init_thread_header (" +
+                                 (normal_reach[x] ? std::string("code that is not a funclet's reaches it") : std::string("no funclet's start reaches it")) + ")");
         }
     }
     return true;

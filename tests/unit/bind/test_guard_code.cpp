@@ -18,7 +18,9 @@
 //     and without /Zc:threadSafeInit-), and the shapes that must not be read.
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -27,6 +29,7 @@
 #include <vector>
 
 #include "cml/coff/coff.h"
+#include "cml/coff/writer.h"
 #include "cml/core/bind_diag_ids.h"
 #include "cml/core/bind_plan.h"
 #include "cml/core/guard_code.h"
@@ -72,12 +75,16 @@ struct Case {
     std::vector<Diag> plan_errors;
     std::vector<Diag> proof;
 
-    Case(const std::string& dir, const std::string& n) : name(n) {
+    // `rewrite` (WP-65): the patch object changed before it is planned (labels and unwind tables added).
+    Case(const std::string& dir, const std::string& n, const std::function<std::vector<std::byte>(const std::vector<std::byte>&)>& rewrite = {}) : name(n) {
         const std::string base = dir + "/" + n;
         auto p = pdb::PdbIndex::open_pdb(base + ".pdb");
         REQUIRE_MESSAGE(p.has_value(), p.error().message);
         pdb = *p;
         object_bytes = read_file(base + ".patch.obj");
+        if (rewrite) {
+            object_bytes = rewrite(object_bytes);
+        }
         auto o = coff::Object::parse(coff::ByteSpan(object_bytes.data(), object_bytes.size()));
         REQUIRE_MESSAGE(o.has_value(), o.error().message);
         object = std::make_unique<coff::Object>(std::move(*o));
@@ -269,6 +276,7 @@ struct Asm {
     std::vector<GuardCodeReloc> relocs;
     std::vector<std::uint32_t> starts;
     std::vector<GuardEntryRef> entries;
+    std::vector<std::uint32_t> funclets;  // the EH funclets' starts (the planner: symbols named `?dtor$<n>@...`, `.text$x`)
 
     Asm& raw(std::initializer_list<int> b) {
         for (const int v : b) {
@@ -310,6 +318,7 @@ struct Asm {
         s.relocs = relocs;
         s.function_starts = starts;
         s.entry_refs = entries;
+        s.funclet_starts = funclets;
         return s;
     }
 };
@@ -329,7 +338,10 @@ std::map<std::string, std::int32_t, std::less<>> candidates() { return {{kCalls,
 // instruction after the call of make (clang -O0), 't' a branch out of the bracket to a tail call behind the function,
 // 'x' a branch to an inlined throw behind the function (`call _CxxThrowException; int3`), 'i' the same with `int 3`
 // (CD 03) instead of int3, 'r' a conditional tail call out of the bracket (`jne ?elsewhere`, rel32 with a relocation),
-// 's' a branch from the bracket to the start of a sibling function behind it.
+// 's' a branch from the bracket to the start of a sibling function behind it; WP-65: 'p' calls the header and the footer
+// through the import table (`call [rip+__imp_...]`), 'a' branches from the bracket to `lea rcx, [G]; call
+// _Init_thread_abort; jmp done` behind the function (the initialiser abandoned), 'A' the same with `mov dword ptr [calls], 0`
+// behind the call, 'J' to `lea rcx, [G]; jmp _Init_thread_abort` (review 1, item 1).
 Asm cl_thread_safe(const std::string& options = "") {
     Asm s;
     s.raw({0x48, 0x83, 0xEC, 0x28});                   // sub rsp, 28h
@@ -346,7 +358,11 @@ Asm cl_thread_safe(const std::string& options = "") {
     } else {
         s.raw({0x48, 0x8D, 0x0D}).rel(kG);              // lea rcx, [rip+G]
     }
-    s.raw({0xE8}).rel("_Init_thread_header");           // call _Init_thread_header
+    if (options.find('p') != std::string::npos) {
+        s.raw({0xFF, 0x15}).rel("__imp__Init_thread_header");  // call [rip+__imp__Init_thread_header]
+    } else {
+        s.raw({0xE8}).rel("_Init_thread_header");       // call _Init_thread_header
+    }
     s.raw({0x83, 0x3D}).rel(kG, 1).raw({0xFF});         // cmp dword ptr [rip+G], -1
     const std::uint32_t jne = s.here();
     s.raw({0x75, 0x00});                                // jne done
@@ -366,13 +382,18 @@ Asm cl_thread_safe(const std::string& options = "") {
         s.raw({0x0F, 0x85}).rel("?elsewhere@@YAXXZ");   // jne elsewhere (a conditional tail call)
     }
     if (options.find('t') != std::string::npos || options.find('x') != std::string::npos || options.find('i') != std::string::npos ||
-        options.find('s') != std::string::npos) {
+        options.find('s') != std::string::npos || options.find('a') != std::string::npos || options.find('A') != std::string::npos ||
+        options.find('J') != std::string::npos) {
         s.raw({0x85, 0xC0});                            // test eax, eax
         out_jne = s.here();
         s.raw({0x75, 0x00});                            // jne out (behind the function)
     }
     s.raw({0x48, 0x8D, 0x0D}).rel(kG);                  // lea rcx, [rip+G]
-    s.raw({0xE8}).rel("_Init_thread_footer");           // call _Init_thread_footer
+    if (options.find('p') != std::string::npos) {
+        s.raw({0xFF, 0x15}).rel("__imp__Init_thread_footer");  // call [rip+__imp__Init_thread_footer]
+    } else {
+        s.raw({0xE8}).rel("_Init_thread_footer");       // call _Init_thread_footer
+    }
     const std::uint32_t done = s.here();
     s.raw({0xFF, 0x05}).rel(kCalls);                    // inc dword ptr [rip+calls]
     s.raw({0x8B, 0x05}).rel(kCalls);                    // mov eax, [rip+calls]
@@ -385,7 +406,20 @@ Asm cl_thread_safe(const std::string& options = "") {
     }
     if (out_jne != 0xFFFFFFFFu) {
         s.jump8(out_jne, s.here());
-        if (options.find('s') != std::string::npos) {
+        if (options.find('J') != std::string::npos) {
+            s.raw({0x48, 0x8D, 0x0D}).rel(kG);          // out: lea rcx, [rip+G]
+            s.raw({0xE9}).rel("_Init_thread_abort");    //      jmp _Init_thread_abort
+            s.raw({0xCC, 0xCC});
+        } else if (options.find('a') != std::string::npos || options.find('A') != std::string::npos) {
+            s.raw({0x48, 0x8D, 0x0D}).rel(kG);          // out: lea rcx, [rip+G]
+            s.raw({0xE8}).rel("_Init_thread_abort");    //      call _Init_thread_abort
+            if (options.find('A') != std::string::npos) {
+                s.raw({0xC7, 0x05}).rel(kCalls, 4).raw({0, 0, 0, 0});  // mov dword ptr [rip+calls], 0 (behind the call)
+            }
+            const std::uint32_t back = s.here();
+            s.raw({0xEB, 0x00});                        //      jmp done
+            s.jump8(back, done);
+        } else if (options.find('s') != std::string::npos) {
             s.starts.push_back(s.here());               // out: a sibling function
             s.raw({0x33, 0xC0});                        //   xor eax, eax
             s.raw({0xC3});                              //   ret
@@ -682,7 +716,7 @@ TEST_CASE("R-69 (review 4, item 5): entry refs inside an instruction, EH state k
         Asm a = cl_bitmask();
         GuardEntryRef ref;
         ref.offsets = {0x0B};
-        ref.state_key = true;
+        ref.lookup_key = true;
         a.entries.push_back(ref);
         ref.offsets = {0x0A};
         a.entries.push_back(ref);
@@ -717,6 +751,7 @@ TEST_CASE("R-69 (cl acceptance, run 46160563125): cl's EH funclet tail-jumps to 
         Asm a = cl_thread_safe();
         a.raw({0xCC, 0xCC});
         a.starts.push_back(a.here());                       // ?dtor$0@?0??counter@@YAHXZ@4HA
+        a.funclets.push_back(a.here());
         a.raw({0x48, 0x8D, 0x0D}).rel(kG);                  //   lea rcx, [rip+G]
         if (import) {
             a.raw({0xFF, 0x25}).rel("__imp__Init_thread_abort");  //   jmp qword ptr [rip+__imp__Init_thread_abort]
@@ -742,12 +777,13 @@ TEST_CASE("R-69 (cl acceptance, run 46160563125): cl's EH funclet tail-jumps to 
         // The guard's lea and a jmp to _Init_thread_abort that is not the funclet's last instruction: not read.
         Asm a = cl_thread_safe();
         a.starts.push_back(a.here());
+        a.funclets.push_back(a.here());
         a.raw({0x48, 0x8D, 0x0D}).rel(kG);                  //   lea rcx, [rip+G]
         a.raw({0xE9}).rel("_Init_thread_abort");            //   jmp _Init_thread_abort
         a.raw({0x33, 0xC0, 0xC3});                          //   xor eax, eax; ret (code behind it)
         const GuardCodeReading r = read(a, kG, GuardCodeKind::ThreadSafe);
         CHECK_FALSE(r.proved);
-        CHECK(contains(r.why, "for a call of '_Init_thread_abort'"));
+        CHECK(contains(r.why, "is followed by code that no entry reaches"));
     }
     {
         // Header and footer stay call-only: `lea rcx, [G]; jmp _Init_thread_header` is not read.
@@ -969,4 +1005,594 @@ TEST_CASE("R-69 (reader): one bit per static, one static per bit") {
     const GuardCodeReading r = read(a, kM, GuardCodeKind::Bitmask);
     CHECK_FALSE(r.proved);
     CHECK(contains(r.why, "do not pair one to one"));
+}
+
+// ---- WP-65 (R-75, R-73): guard-code reader hygiene and over-refusals ---------------------------
+
+namespace {
+
+// cl_thread_safe() and, behind it, one more function at `here()` holding `body` (`funclet`: an EH funclet's start).
+Asm with_function(Asm a, bool funclet, const std::function<void(Asm&)>& body) {
+    a.raw({0xCC, 0xCC});
+    a.starts.push_back(a.here());
+    if (funclet) {
+        a.funclets.push_back(a.here());
+    }
+    body(a);
+    return a;
+}
+
+const char* const kOther = "?$TSS0@?1??other@@YAHXZ@4HA";  // another static's guard
+
+// The funclet of a thread-safe static (clang's shape: the abort called, then a return).
+void abort_call(Asm& a) {
+    a.raw({0x48, 0x8D, 0x0D}).rel(kG);          // lea rcx, [rip+G]
+    a.raw({0xE8}).rel("_Init_thread_abort");    // call _Init_thread_abort
+    a.raw({0xC3});                              // ret
+}
+
+}  // namespace
+
+TEST_CASE("R-75 (1): an _Init_thread_abort is read only in an EH funclet or at the end of a path of its header's region") {
+    {
+        // In a funclet (clang's call, cl's tail jump: above): read.
+        const GuardCodeReading r = read(with_function(cl_thread_safe(), true, abort_call), kG, GuardCodeKind::ThreadSafe);
+        REQUIRE(r.proved);
+        CHECK(r.statics == std::set<std::string>{kA});
+    }
+    {
+        // The same code in a function that is not a funclet: until WP-65 read wherever it sat; now refused.
+        const GuardCodeReading r = read(with_function(cl_thread_safe(), false, abort_call), kG, GuardCodeKind::ThreadSafe);
+        CHECK_FALSE(r.proved);
+        CHECK(contains(r.why, "is neither in an EH funclet nor the end of a path of a region of its _Init_thread_header"));
+        CHECK(contains(r.why, "code that is not a funclet's reaches it"));
+    }
+    {
+        // A funclet that the function's own code also reaches (a jump from a sibling function into it): refused.
+        Asm a = with_function(cl_thread_safe(), true, abort_call);
+        const std::uint32_t funclet = a.funclets.back();
+        a.starts.push_back(a.here());
+        const std::uint32_t jmp = a.here();
+        a.raw({0xEB, 0x00});                    // a sibling: jmp funclet
+        a.jump8(jmp, funclet);
+        const GuardCodeReading r = read(a, kG, GuardCodeKind::ThreadSafe);
+        CHECK_FALSE(r.proved);
+        CHECK(contains(r.why, "code that is not a funclet's reaches it"));
+    }
+    {
+        // An abort that nothing reaches (dead code behind a ret): no funclet's start reaches it, refused.
+        Asm a = cl_thread_safe();
+        a.raw({0x48, 0x8D, 0x0D}).rel(kG);      // lea rcx, [rip+G]   (behind the function's ret)
+        a.raw({0xE8}).rel("_Init_thread_abort");
+        a.raw({0xC3});
+        const GuardCodeReading r = read(a, kG, GuardCodeKind::ThreadSafe);
+        CHECK_FALSE(r.proved);
+        CHECK(contains(r.why, "no funclet's start reaches it"));
+    }
+    {
+        // A path of the bracket that abandons the initialiser (`lea rcx, [G]; call _Init_thread_abort; jmp done`): it ends
+        // there, as at the footer. Until WP-65: "reaches another use of the guard".
+        const GuardCodeReading r = read(cl_thread_safe("a"), kG, GuardCodeKind::ThreadSafe);
+        REQUIRE(r.proved);
+        CHECK(r.statics == std::set<std::string>{kA});
+    }
+}
+
+TEST_CASE("R-75 (2), (3): every reference to _Init_thread_header / _footer / _abort is a call (or the abort's tail jump) in the forms read") {
+    {
+        // The header and the footer through the import table (`call [rip+__imp_...]`, FF /2): read.
+        const GuardCodeReading r = read(cl_thread_safe("p"), kG, GuardCodeKind::ThreadSafe);
+        REQUIRE(r.proved);
+        CHECK(r.statics == std::set<std::string>{kA});
+    }
+    struct Bad {
+        const char* what;
+        std::function<void(Asm&)> body;  // a funclet behind cl_thread_safe()
+        const char* why;
+    };
+    const std::vector<Bad> bad = {
+        {"a conditional tail jump to the abort (jne rel32, with a relocation)",
+         [](Asm& a) {
+             a.raw({0x48, 0x8D, 0x0D}).rel(kG);
+             a.raw({0x85, 0xC0});
+             a.raw({0x0F, 0x85}).rel("_Init_thread_abort");
+             a.raw({0xC3});
+         },
+         "not read"},
+        {"the same for another static's guard (only the reference to the CRT shows it)",
+         [](Asm& a) {
+             a.raw({0x48, 0x8D, 0x0D}).rel(kOther);
+             a.raw({0x0F, 0x85}).rel("_Init_thread_abort");
+             a.raw({0xC3});
+         },
+         "the reference to '_Init_thread_abort' at"},
+        {"a register-indirect call (`mov rax, [__imp__Init_thread_header]; lea rcx, [G']; call rax`)",
+         [](Asm& a) {
+             a.raw({0x48, 0x8B, 0x05}).rel("__imp__Init_thread_header");
+             a.raw({0x48, 0x8D, 0x0D}).rel(kOther);
+             a.raw({0xFF, 0xD0});
+             a.raw({0xC3});
+         },
+         "the reference to '__imp__Init_thread_header' at"},
+        {"a direct call of the import slot (E8 to __imp__Init_thread_abort)",
+         [](Asm& a) {
+             a.raw({0x48, 0x8D, 0x0D}).rel(kG);
+             a.raw({0xE8}).rel("__imp__Init_thread_abort");
+             a.raw({0xC3});
+         },
+         "which is not read as a call"},
+        {"an indirect call through the function itself (FF 15 naming _Init_thread_abort)",
+         [](Asm& a) {
+             a.raw({0x48, 0x8D, 0x0D}).rel(kG);
+             a.raw({0xFF, 0x15}).rel("_Init_thread_abort");
+             a.raw({0xC3});
+         },
+         "which is not read as a call"},
+        {"the same for another static's guard (E8 to __imp__Init_thread_footer)",
+         [](Asm& a) {
+             a.raw({0x48, 0x8D, 0x0D}).rel(kOther);
+             a.raw({0xE8}).rel("__imp__Init_thread_footer");
+             a.raw({0xC3});
+         },
+         "it is not a call of _Init_thread_footer"},
+        {"a tail jump to the footer through the import table (FF 25)",
+         [](Asm& a) {
+             a.raw({0x48, 0x8D, 0x0D}).rel(kOther);
+             a.raw({0xFF, 0x25}).rel("__imp__Init_thread_footer");
+         },
+         "only _Init_thread_abort is read as one"},
+        {"the header's address taken (lea rax, [_Init_thread_header])",
+         [](Asm& a) {
+             a.raw({0x48, 0x8D, 0x05}).rel("_Init_thread_header");
+             a.raw({0xC3});
+         },
+         "the reference to '_Init_thread_header' at"},
+    };
+    for (const Bad& b : bad) {
+        CAPTURE(b.what);
+        const GuardCodeReading r = read(with_function(cl_thread_safe(), true, b.body), kG, GuardCodeKind::ThreadSafe);
+        CHECK_FALSE(r.proved);
+        CHECK(r.statics.empty());
+        CHECK_MESSAGE(contains(r.why, b.why), r.why);
+    }
+}
+
+TEST_CASE("R-75 (4): the tail jump's end-of-funclet test follows control, not the symbols behind it") {
+    // cl's `.text$x`: two funclets, the second without a function symbol, entered only through the unwind map's relocation
+    // (an entry ref). Until WP-65 the code behind the first one's jmp had to be padding up to the next function symbol:
+    // refused. Now it ends at the next instruction control reaches: read.
+    Asm a = cl_thread_safe();
+    a.raw({0xCC, 0xCC});
+    a.starts.push_back(a.here());
+    a.funclets.push_back(a.here());                 // ?dtor$0
+    a.raw({0x48, 0x8D, 0x0D}).rel(kG);              //   lea rcx, [rip+G]
+    a.raw({0xE9}).rel("_Init_thread_abort");        //   jmp _Init_thread_abort
+    a.raw({0xCC, 0xCC});                            //   padding
+    const std::uint32_t second = a.here();          // ?dtor$1 (no function symbol here)
+    a.funclets.push_back(second);
+    GuardEntryRef ref;
+    ref.offsets = {second};
+    ref.from = "the relocation of $stateUnwindMap$";
+    a.entries.push_back(ref);
+    a.raw({0x48, 0x83, 0xEC, 0x28});                //   sub rsp, 28h
+    a.raw({0x48, 0x83, 0xC4, 0x28});                //   add rsp, 28h
+    a.raw({0xC3});                                  //   ret
+    {
+        const GuardCodeReading r = read(a, kG, GuardCodeKind::ThreadSafe);
+        REQUIRE(r.proved);
+        CHECK(r.statics == std::set<std::string>{kA});
+    }
+    {
+        // Without the entry ref, the code behind the jmp is reached by nothing: not padding, refused.
+        Asm b = a;
+        b.entries.clear();
+        const GuardCodeReading r = read(b, kG, GuardCodeKind::ThreadSafe);
+        CHECK_FALSE(r.proved);
+        CHECK(contains(r.why, "is followed by code that no entry reaches"));
+    }
+}
+
+namespace {
+
+// One instruction on calls (`pre` bytes, then the RIP-relative disp32 of calls, then `imm`) inside cl_bitmask's region,
+// which writes a: a pure read leaves a the region's one static; a write makes it two.
+Asm bitmask_region_with(const std::vector<int>& pre, const std::vector<int>& imm) {
+    Asm a;
+    a.raw({0x8B, 0x05}).rel(kM);                    // mov eax, [rip+M]
+    a.raw({0xA8, 0x01});                            // test al, 1
+    const std::uint32_t jne = a.here();
+    a.raw({0x75, 0x00});                            // jne done
+    a.raw({0x83, 0xC8, 0x01});                      // or eax, 1
+    a.raw({0x89, 0x05}).rel(kM);                    // mov [rip+M], eax
+    for (const int b : pre) {
+        a.raw({b});                                 // the instruction on calls: opcode and ModRM,
+    }
+    a.rel(kCalls, static_cast<int>(imm.size()));    // the disp32 of calls,
+    for (const int b : imm) {
+        a.raw({b});                                 // the immediate
+    }
+    a.raw({0x48, 0x89, 0x05}).rel(kA);              // mov [rip+a], rax
+    const std::uint32_t done = a.here();
+    a.raw({0xC3});                                  // done: ret
+    a.jump8(jne, done);
+    return a;
+}
+
+struct Form {
+    const char* what;
+    std::vector<int> pre;
+    std::vector<int> imm;
+};
+
+}  // namespace
+
+TEST_CASE("R-73 (2): the remaining pure reads of a candidate are reads; the stores among their neighbours stay writes") {
+    const std::vector<Form> reads = {
+        {"fld tbyte ptr (DB /5)", {0xDB, 0x2D}, {}},
+        {"fild word ptr (DF /0)", {0xDF, 0x05}, {}},
+        {"fbld (DF /4)", {0xDF, 0x25}, {}},
+        {"fldcw (D9 /5)", {0xD9, 0x2D}, {}},
+        {"fadd dword ptr (D8 /0)", {0xD8, 0x05}, {}},
+        {"fmul qword ptr (DC /1)", {0xDC, 0x0D}, {}},
+        {"fimul dword ptr (DA /1)", {0xDA, 0x0D}, {}},
+        {"fiadd word ptr (DE /0)", {0xDE, 0x05}, {}},
+        {"mul dword ptr (F7 /4)", {0xF7, 0x25}, {}},
+        {"idiv dword ptr (F7 /7)", {0xF7, 0x3D}, {}},
+        {"push qword ptr (FF /6)", {0xFF, 0x35}, {}},
+        {"cmovne eax, [m] (0F 45)", {0x0F, 0x45, 0x05}, {}},
+        {"ldmxcsr (0F AE /2)", {0x0F, 0xAE, 0x15}, {}},
+        {"unpcklps (0F 14)", {0x0F, 0x14, 0x05}, {}},
+        {"unpckhpd (66 0F 15)", {0x66, 0x0F, 0x15, 0x05}, {}},
+        {"punpcklbw (66 0F 60)", {0x66, 0x0F, 0x60, 0x05}, {}},
+        {"packuswb (66 0F 67)", {0x66, 0x0F, 0x67, 0x05}, {}},
+        {"punpckhqdq (66 0F 6D)", {0x66, 0x0F, 0x6D, 0x05}, {}},
+        {"movd xmm0, [m] (66 0F 6E)", {0x66, 0x0F, 0x6E, 0x05}, {}},
+        {"movq mm0, [m] (REX.W 0F 6E)", {0x48, 0x0F, 0x6E, 0x05}, {}},
+        {"pshufd (66 0F 70 ib)", {0x66, 0x0F, 0x70, 0x05}, {0x1B}},
+        {"pcmpeqd (66 0F 76)", {0x66, 0x0F, 0x76, 0x05}, {}},
+        {"paddq (66 0F D4)", {0x66, 0x0F, 0xD4, 0x05}, {}},
+        {"pand (66 0F DB)", {0x66, 0x0F, 0xDB, 0x05}, {}},
+        {"pxor (66 0F EF)", {0x66, 0x0F, 0xEF, 0x05}, {}},
+        {"lddqu (F2 0F F0)", {0xF2, 0x0F, 0xF0, 0x05}, {}},
+        {"paddd (66 0F FE)", {0x66, 0x0F, 0xFE, 0x0D}, {}},
+        {"pshufb (66 0F 38 00)", {0x66, 0x0F, 0x38, 0x00, 0x05}, {}},
+        {"ptest (66 0F 38 17)", {0x66, 0x0F, 0x38, 0x17, 0x05}, {}},
+        {"pmovzxbd (66 0F 38 31)", {0x66, 0x0F, 0x38, 0x31, 0x05}, {}},
+        {"pmulld (66 0F 38 40)", {0x66, 0x0F, 0x38, 0x40, 0x05}, {}},
+        {"movbe eax, [m] (0F 38 F0)", {0x0F, 0x38, 0xF0, 0x05}, {}},
+        {"crc32 eax, dword ptr [m] (F2 0F 38 F1)", {0xF2, 0x0F, 0x38, 0xF1, 0x05}, {}},
+        {"roundsd (66 0F 3A 0B ib)", {0x66, 0x0F, 0x3A, 0x0B, 0x05}, {0x04}},
+        {"pinsrd (66 0F 3A 22 ib)", {0x66, 0x0F, 0x3A, 0x22, 0x05}, {0x01}},
+        {"pcmpistri (66 0F 3A 63 ib)", {0x66, 0x0F, 0x3A, 0x63, 0x05}, {0x0C}},
+    };
+    for (const Form& f : reads) {
+        CAPTURE(f.what);
+        const GuardCodeReading r = read(bitmask_region_with(f.pre, f.imm), kM, GuardCodeKind::Bitmask);
+        CHECK_MESSAGE(r.proved, r.why);
+        CHECK(r.statics == std::set<std::string>{kA});
+    }
+    const std::vector<Form> writes = {
+        {"fistp dword ptr (DB /3)", {0xDB, 0x1D}, {}},
+        {"fstp tbyte ptr (DB /7)", {0xDB, 0x3D}, {}},
+        {"fnstcw (D9 /7)", {0xD9, 0x3D}, {}},
+        {"fistp word ptr (DF /3)", {0xDF, 0x1D}, {}},
+        {"neg dword ptr (F7 /3)", {0xF7, 0x1D}, {}},
+        {"pop qword ptr (8F /0)", {0x8F, 0x05}, {}},
+        {"sete byte ptr (0F 94)", {0x0F, 0x94, 0x05}, {}},
+        {"stmxcsr (0F AE /3)", {0x0F, 0xAE, 0x1D}, {}},
+        {"movq [m], xmm0 (66 0F D6)", {0x66, 0x0F, 0xD6, 0x05}, {}},
+        {"movntdq (66 0F E7)", {0x66, 0x0F, 0xE7, 0x05}, {}},
+        {"movd [m], xmm0 (66 0F 7E)", {0x66, 0x0F, 0x7E, 0x05}, {}},
+        {"movbe [m], eax (0F 38 F1)", {0x0F, 0x38, 0xF1, 0x05}, {}},
+        {"pextrd [m], xmm0 (66 0F 3A 16 ib)", {0x66, 0x0F, 0x3A, 0x16, 0x05}, {0x01}},
+        {"extractps [m], xmm0 (66 0F 3A 17 ib)", {0x66, 0x0F, 0x3A, 0x17, 0x05}, {0x01}},
+    };
+    for (const Form& f : writes) {
+        CAPTURE(f.what);
+        const GuardCodeReading r = read(bitmask_region_with(f.pre, f.imm), kM, GuardCodeKind::Bitmask);
+        CHECK_FALSE(r.proved);
+        CHECK_MESSAGE(contains(r.why, "writes 2 of them"), r.why);
+    }
+}
+
+namespace {
+
+// WP-65 (R-73): s1's patch object (clang-cl; the header of `$TSS1` at +0x5a of counter's section, its region +0x5f .. the
+// footer's lea at +0x79) with cl's kind of label inside the region: `$LN5`, storage class LABEL, at +0x68 (`mov ecx, 100`,
+// behind `cmp [$TSS1], -1; jne`), named by a RUNTIME_FUNCTION-shaped pair of ADDR32NB relocations (begin, end) from a new
+// section. `how` says which section and whether the label is there at all (`PdataNoLabel`: counter + 0x68, clang's way);
+// `PdataAndData`: `.pdata` as `Pdata`, and the label named by data too, at `$LN5 - 0x68` (counter's start, an entry anyway):
+// only the label symbol itself can then make +0x68 an entry.
+// `Chain`: the pair is the chained RUNTIME_FUNCTION of a `$chain$` UNWIND_INFO (UNW_FLAG_CHAININFO, no unwind codes: at +4);
+// `ChainNotChained`: the same bytes without the flag (review 1, item 5: then they are no RUNTIME_FUNCTION).
+enum class LabelRef : std::uint8_t { Pdata, Chain, PdataNoLabel, Rdata, XdataOutsideTables, PdataAndData, ChainNotChained };
+
+std::vector<std::byte> s1_with_label(const std::vector<std::byte>& bytes, LabelRef how) {
+    auto parsed = coff::Object::parse(coff::ByteSpan(bytes.data(), bytes.size()));
+    REQUIRE_MESSAGE(parsed.has_value(), parsed.error().format());
+    auto made = coff::ObjectModel::from_object(*parsed);
+    REQUIRE_MESSAGE(made.has_value(), made.error().format());
+    coff::ObjectModel& m = *made;
+    std::int32_t text = 0;
+    std::uint32_t counter = 0;
+    std::uint32_t raw = 0;
+    for (const coff::ModelSymbol& sym : m.symbols) {
+        if (sym.name == "?counter@@YAHXZ") {
+            text = sym.section_number;
+            counter = raw;
+        }
+        raw += 1 + static_cast<std::uint32_t>(sym.aux.size() / m.symbol_record_size());
+    }
+    REQUIRE(text > 0);
+    const coff::ByteVector& code = m.sections[static_cast<std::size_t>(text) - 1].data;
+    REQUIRE(code.size() == 0x87u);
+    REQUIRE(std::to_integer<int>(code[0x68]) == 0xB9);  // mov ecx, 100: inside the region
+    std::uint32_t target = counter;
+    std::uint32_t at = 0x68;
+    if (how != LabelRef::PdataNoLabel) {
+        auto label = m.add_symbol("$LN5", 0x68, text, 0, coff::StorageClass::Label);
+        REQUIRE(label.has_value());
+        target = *label;
+        at = 0;
+    }
+    const bool chain = how == LabelRef::Chain || how == LabelRef::ChainNotChained;
+    const std::uint32_t rf = chain ? 4u : 0u;  // where the RUNTIME_FUNCTION-shaped pair starts
+    coff::ByteVector data(rf + 12, std::byte{0});
+    const auto put32 = [&data](std::size_t o, std::uint32_t v) {
+        for (std::size_t k = 0; k < 4; ++k) {
+            data[o + k] = static_cast<std::byte>((v >> (8 * k)) & 0xFFu);
+        }
+    };
+    if (chain) {
+        data[0] = std::byte{how == LabelRef::Chain ? std::uint8_t{0x21} : std::uint8_t{0x01}};  // version 1 (| UNW_FLAG_CHAININFO << 3)
+    }
+    put32(rf, at);                     // begin: the label (or counter + 0x68)
+    put32(rf + 4, at + (0x87 - 0x68));  // end: the section's end
+    const std::uint16_t addr32nb = static_cast<std::uint16_t>(coff::RelocType::Addr32Nb);
+    std::vector<coff::ModelRelocation> relocs = {{rf, target, addr32nb}, {rf + 4, target, addr32nb}};
+    const char* const name = how == LabelRef::Rdata ? ".rdata" : (chain || how == LabelRef::XdataOutsideTables ? ".xdata" : ".pdata");
+    auto sec = m.add_section(name, 0x40300040u, std::move(data), std::move(relocs));
+    REQUIRE(sec.has_value());
+    if (how == LabelRef::PdataAndData) {
+        coff::ByteVector table(4, std::byte{0});
+        const std::uint32_t minus = 0u - 0x68u;  // $LN5 - 0x68
+        for (std::size_t k = 0; k < 4; ++k) {
+            table[k] = static_cast<std::byte>((minus >> (8 * k)) & 0xFFu);
+        }
+        REQUIRE(m.add_section(".rdata", 0x40300040u, std::move(table), {{0, target, addr32nb}}).has_value());
+    }
+    if (chain) {
+        REQUIRE(m.add_symbol("$chain$0$?counter@@YAHXZ", 0, static_cast<std::int32_t>(*sec), 0, coff::StorageClass::Static).has_value());
+    } else if (how == LabelRef::XdataOutsideTables) {
+        REQUIRE(m.add_symbol("$stateUnwindMap$?counter@@YAHXZ", 0, static_cast<std::int32_t>(*sec), 0, coff::StorageClass::Static).has_value());
+    }
+    auto out = coff::write(m);
+    REQUIRE_MESSAGE(out.has_value(), out.error().format());
+    return std::vector<std::byte>(out->begin(), out->end());
+}
+
+}  // namespace
+
+TEST_CASE("R-73 (1): a cl-shaped `$LN` label inside a region that only the unwind / EH lookup tables name is no entry (s1 + $LN5)") {
+    for (const LabelRef how : {LabelRef::Pdata, LabelRef::Chain, LabelRef::PdataNoLabel}) {
+        CAPTURE(static_cast<int>(how));
+        // Until WP-65: CML3600 ("the region of the guard's _Init_thread_header ... is entered from outside").
+        const Case c = Case(CML_BIND_WP63_DIR, "s1_const", [how](const std::vector<std::byte>& b) { return s1_with_label(b, how); });
+        for (const Diag& e : c.plan_errors) {
+            CHECK_MESSAGE(false, e.message);
+        }
+        REQUIRE(c.planned);
+        CHECK(c.decision(kCalls).decision == DecisionKind::BindOldData);
+        CHECK(c.decision(kA).decision == DecisionKind::PatchNewData);
+        CHECK(c.decision(kTss1).decision == DecisionKind::PatchNewData);
+        c.no_guard_warning();
+    }
+    for (const LabelRef how : {LabelRef::Rdata, LabelRef::XdataOutsideTables, LabelRef::PdataAndData, LabelRef::ChainNotChained}) {
+        // Named by data that is no lookup table (a jump table's entry, an unwind map's action): still an entry, refused.
+        CAPTURE(static_cast<int>(how));
+        const Case c = Case(CML_BIND_WP63_DIR, "s1_const", [how](const std::vector<std::byte>& b) { return s1_with_label(b, how); });
+        CHECK_FALSE(c.planned);
+        const Diag* d = c.plan_error("CML3600");
+        REQUIRE(d != nullptr);
+        CAPTURE(d->message);
+        CHECK(contains(d->message, kTss1));
+        CHECK(contains(d->message, "entered from outside"));
+    }
+}
+
+TEST_CASE("R-75 / R-73: an initialiser with an EH state change inside the region and two funclets (s4, clang-cl /EHsc) is read") {
+    // counter() gains `static Pair p(7);`, whose inlined constructor builds two Boxes: between them the EH state changes inside
+    // the region of `$TSS1`'s header (ip2state keys there), `?dtor$7` destroys p.first, and `?dtor$6` calls
+    // _Init_thread_abort with the guard: in a funclet, so read.
+    const Case c = wp63("s4_pair_dtor");
+    for (const Diag& e : c.plan_errors) {
+        CHECK_MESSAGE(false, e.message);
+    }
+    REQUIRE(c.planned);
+    CHECK(c.decision(kCalls).decision == DecisionKind::BindOldData);
+    CHECK(c.decision("?p@?1??counter@@YAHXZ@4UPair@@A").decision == DecisionKind::PatchNewData);
+    CHECK(c.decision(kTss1).decision == DecisionKind::PatchNewData);
+    c.no_guard_warning();
+}
+
+// ---- WP-65 review 1 -----------------------------------------------------------------------------
+
+TEST_CASE("R-75 (review 1, item 1): an abort call returns: the code behind it is region code; a tail jump ends the path") {
+    {
+        // `lea rcx, [G]; call _Init_thread_abort; mov dword ptr [calls], 0; jmp done`: calls (bound) written behind the call.
+        const GuardCodeReading r = read(cl_thread_safe("A"), kG, GuardCodeKind::ThreadSafe);
+        CHECK_FALSE(r.proved);
+        CHECK(contains(r.why, "writes 2 of them"));
+    }
+    {
+        // The same without the write: read.
+        const GuardCodeReading r = read(cl_thread_safe("a"), kG, GuardCodeKind::ThreadSafe);
+        REQUIRE(r.proved);
+        CHECK(r.statics == std::set<std::string>{kA});
+    }
+    {
+        // `lea rcx, [G]; jmp _Init_thread_abort` from the bracket: the path leaves there.
+        const GuardCodeReading r = read(cl_thread_safe("J"), kG, GuardCodeKind::ThreadSafe);
+        REQUIRE(r.proved);
+        CHECK(r.statics == std::set<std::string>{kA});
+    }
+}
+
+TEST_CASE("R-75 (review 1, item 3): a branch to the CRT's guard functions names the symbol itself, at offset 0") {
+    struct Bad {
+        const char* what;
+        std::function<void(Asm&)> body;
+    };
+    const std::vector<Bad> bad = {
+        {"call _Init_thread_abort+0x10",
+         [](Asm& a) {
+             a.raw({0x48, 0x8D, 0x0D}).rel(kG);
+             a.raw({0xE8}).rel("_Init_thread_abort", 0, 0x10);
+             a.raw({0xC3});
+         }},
+        {"call [rip+__imp__Init_thread_abort+8]",
+         [](Asm& a) {
+             a.raw({0x48, 0x8D, 0x0D}).rel(kG);
+             a.raw({0xFF, 0x15}).rel("__imp__Init_thread_abort", 0, 8);
+             a.raw({0xC3});
+         }},
+        {"jmp _Init_thread_abort+4 (another static's guard)",
+         [](Asm& a) {
+             a.raw({0x48, 0x8D, 0x0D}).rel(kOther);
+             a.raw({0xE9}).rel("_Init_thread_abort", 0, 4);
+         }},
+    };
+    for (const Bad& b : bad) {
+        CAPTURE(b.what);
+        const GuardCodeReading r = read(with_function(cl_thread_safe(), true, b.body), kG, GuardCodeKind::ThreadSafe);
+        CHECK_FALSE(r.proved);
+        CHECK_MESSAGE((contains(r.why, "which is not read as a call") || contains(r.why, "is not read: it is not a call of")), r.why);
+    }
+    {
+        // The header called at +0x10 from the bracket: not read either.
+        Asm a = cl_thread_safe();
+        for (GuardCodeReloc& rel : a.relocs) {
+            if (rel.target == "_Init_thread_header") {
+                const std::uint32_t ten = 0x10;
+                std::memcpy(a.bytes.data() + rel.offset, &ten, 4);
+            }
+        }
+        const GuardCodeReading r = read(a, kG, GuardCodeKind::ThreadSafe);
+        CHECK_FALSE(r.proved);
+    }
+}
+
+namespace {
+
+// A real case's patch object, changed through the COFF model (WP-65 review 1).
+std::vector<std::byte> edit_object(const std::vector<std::byte>& bytes, const std::function<void(coff::ObjectModel&)>& edit) {
+    auto parsed = coff::Object::parse(coff::ByteSpan(bytes.data(), bytes.size()));
+    REQUIRE_MESSAGE(parsed.has_value(), parsed.error().format());
+    auto made = coff::ObjectModel::from_object(*parsed);
+    REQUIRE_MESSAGE(made.has_value(), made.error().format());
+    edit(*made);
+    auto out = coff::write(*made);
+    REQUIRE_MESSAGE(out.has_value(), out.error().format());
+    return std::vector<std::byte>(out->begin(), out->end());
+}
+
+// The raw index of the symbol `name` (aux records counted).
+std::uint32_t raw_index(const coff::ObjectModel& m, const std::string& name) {
+    std::uint32_t raw = 0;
+    for (const coff::ModelSymbol& sym : m.symbols) {
+        if (sym.name == name) {
+            return raw;
+        }
+        raw += 1 + static_cast<std::uint32_t>(sym.aux.size() / m.symbol_record_size());
+    }
+    FAIL("no symbol " << name);
+    return 0;
+}
+
+constexpr std::uint32_t kCodeChars = 0x60500020u;  // code, execute, read, align 16
+constexpr std::uint32_t kDataChars = 0x40300040u;  // initialised data, read, align 4
+const std::uint16_t kRel32 = static_cast<std::uint16_t>(coff::RelocType::Rel32);
+const std::uint16_t kAddr32Nb = static_cast<std::uint16_t>(coff::RelocType::Addr32Nb);
+
+// A code section holding one function `name` (external): `bytes`, with a REL32 to `target` at `field`.
+void add_function(coff::ObjectModel& m, const std::string& name, std::initializer_list<int> bytes, std::uint32_t field, std::uint32_t target) {
+    coff::ByteVector data;
+    for (const int b : bytes) {
+        data.push_back(static_cast<std::byte>(b));
+    }
+    auto sec = m.add_section(".text$mn", kCodeChars, std::move(data), {{field, target, kRel32}});
+    REQUIRE(sec.has_value());
+    REQUIRE(m.add_symbol(name, 0, static_cast<std::int32_t>(*sec), 0x20, coff::StorageClass::External).has_value());
+}
+
+// cl's shape, added to s1: a funclet section `section` (`.text$x`) with `lea rcx, [$TSS1]; jmp _Init_thread_abort` at 0 under
+// the symbol `funclet`, named by an unwind map (`$stateUnwindMap$` in `.xdata`, ADDR32NB); `jump_in`: a function of the main
+// code also jumps to it.
+std::vector<std::byte> s1_with_text_x(const std::vector<std::byte>& bytes, const std::string& section, const std::string& funclet, bool jump_in) {
+    return edit_object(bytes, [&](coff::ObjectModel& m) {
+        const std::uint32_t tss = raw_index(m, kTss1);
+        auto abort = m.add_symbol("_Init_thread_abort", 0, 0, 0x20, coff::StorageClass::External);
+        REQUIRE(abort.has_value());
+        coff::ByteVector code;
+        for (const int b : {0x48, 0x8D, 0x0D, 0, 0, 0, 0, 0xE9, 0, 0, 0, 0, 0xCC, 0xCC, 0xCC, 0xCC}) {
+            code.push_back(static_cast<std::byte>(b));
+        }
+        auto x = m.add_section(section, kCodeChars, std::move(code), {{3, tss, kRel32}, {8, *abort, kRel32}});
+        REQUIRE(x.has_value());
+        auto sym = m.add_symbol(funclet, 0, static_cast<std::int32_t>(*x), 0x20, coff::StorageClass::Static);
+        REQUIRE(sym.has_value());
+        auto xdata = m.add_section(".xdata", kDataChars, coff::ByteVector(8, std::byte{0}), {{4, *sym, kAddr32Nb}});
+        REQUIRE(xdata.has_value());
+        REQUIRE(m.add_symbol("$stateUnwindMap$?counter@@YAHXZ", 0, static_cast<std::int32_t>(*xdata), 0, coff::StorageClass::Static).has_value());
+        if (jump_in) {
+            add_function(m, "?jumper@@YAXXZ", {0xE9, 0, 0, 0, 0}, 1, *sym);  // jmp ?dtor$0
+        }
+    });
+}
+
+}  // namespace
+
+TEST_CASE("R-75 (review 1, item 2): a funclet start is one only when the EH tables alone name it") {
+    const char* const kFunclet = "?dtor$0@?0??counter@@YAHXZ@4HA";
+    {
+        // cl's `.text$x` funclet, named by the unwind map only: read (s1 plans as before).
+        const Case c = Case(CML_BIND_WP63_DIR, "s1_const", [&](const std::vector<std::byte>& b) { return s1_with_text_x(b, ".text$x", kFunclet, false); });
+        for (const Diag& e : c.plan_errors) {
+            CHECK_MESSAGE(false, e.message);
+        }
+        REQUIRE(c.planned);
+        CHECK(c.decision(kTss1).decision == DecisionKind::PatchNewData);
+        CHECK(c.decision(kCalls).decision == DecisionKind::BindOldData);
+    }
+    {
+        // The same, and the main code jumps into it: the abort is the function's own code, refused.
+        const Case c = Case(CML_BIND_WP63_DIR, "s1_const", [&](const std::vector<std::byte>& b) { return s1_with_text_x(b, ".text$x", kFunclet, true); });
+        CHECK_FALSE(c.planned);
+        const Diag* d = c.plan_error("CML3600");
+        REQUIRE(d != nullptr);
+        CAPTURE(d->message);
+        CHECK(contains(d->message, "is neither in an EH funclet"));
+    }
+    {
+        // `.text$xyz` is not cl's funclet section (and the symbol is no funclet's name): refused.
+        const Case c = Case(CML_BIND_WP63_DIR, "s1_const", [&](const std::vector<std::byte>& b) { return s1_with_text_x(b, ".text$xyz", "?helper@@YAXXZ", false); });
+        CHECK_FALSE(c.planned);
+        const Diag* d = c.plan_error("CML3600");
+        REQUIRE(d != nullptr);
+        CAPTURE(d->message);
+        CHECK(contains(d->message, "is neither in an EH funclet"));
+    }
+    {
+        // s4 (clang-cl), and a function that calls `?dtor$6` (the funclet that aborts the guard): refused.
+        const Case c = Case(CML_BIND_WP63_DIR, "s4_pair_dtor", [](const std::vector<std::byte>& b) {
+            return edit_object(b, [](coff::ObjectModel& m) {
+                add_function(m, "?caller@@YAXXZ", {0xE8, 0, 0, 0, 0, 0xC3}, 1, raw_index(m, "?dtor$6@?0??counter@@YAHXZ@4HA"));
+            });
+        });
+        CHECK_FALSE(c.planned);
+        const Diag* d = c.plan_error("CML3600");
+        REQUIRE(d != nullptr);
+        CAPTURE(d->message);
+        CHECK(contains(d->message, "is neither in an EH funclet"));
+    }
 }

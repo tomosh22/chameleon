@@ -31,7 +31,7 @@ cp "$HERE"/src/*.cpp "$HERE"/src/*.h "$W"/
 cd "$W"
 CL=("$CLANG_CL" --target=x86_64-pc-windows-msvc /O2 /Ob2 /Z7 /std:c++20 /c /GS- '-fdebug-compilation-dir=C:\wp63' "/clang:-fdebug-prefix-map=$W=C:\\wp63" /clang:-gno-codeview-command-line)
 "${CL[@]}" /EHsc support.cpp /Fosupport.obj
-for c in s1_const s2_both n3_dtor s3_dtor n4_inl n5_kept n6_addr; do
+for c in s1_const s2_both n3_dtor s3_dtor n4_inl n5_kept n6_addr s4_pair_dtor; do
   FLAGS=()
   case "$c" in n*) FLAGS+=(/Zc:threadSafeInit-) ;; esac
   case "$c" in *_dtor) FLAGS+=(/EHsc) ;; esac
