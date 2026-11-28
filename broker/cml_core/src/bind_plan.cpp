@@ -5670,28 +5670,34 @@ std::optional<std::set<std::uint32_t>> Planner::guard_code_statics(const Sym& gu
                 cs.relocs.push_back(std::move(r));
             }
             cs.function_starts = guard_code_starts_[i];
-            // Review round 3: every symbol defined in the section and every relocation of the object into it (from any linked
-            // section; debug information is not linked and transfers no control) may be entered from outside.
-            for (const coff::Symbol* sym : guard_code_symbols_[i]) {
-                GuardEntryRef ref;
-                ref.offsets.push_back(sym->value);
-                ref.from = "the symbol '" + std::string(sym->name) + "'";
-                cs.entry_refs.push_back(std::move(ref));
-                // A function with catch handlers is re-entered at its continuations, which the reader does not model.
-                if (sym->is_function()) {
-                    for (const std::string_view map : guard_code_catch_maps_) {
-                        if (map.size() > sym->name.size() && map.compare(map.size() - sym->name.size(), sym->name.size(), sym->name) == 0 && cs.outside_model.empty()) {
-                            cs.outside_model = "its function '" + std::string(sym->name) + "' has catch handlers ('" + std::string(map) +
-                                               "'), whose continuations re-enter it: not read";
-                        }
-                    }
+            // A section named `base` or `base$<anything>` (`.xdata`, cl's `.xdata$x`), and nothing else (WP-65 review 1).
+            const auto named = [](std::string_view name, std::string_view base) {
+                return name == base || (name.size() > base.size() && starts_with(name, base) && name[base.size()] == '$');
+            };
+            // Review round 4, WP-65 (R-73): a relocation is a key of the unwind / EH lookup tables, never a control target,
+            // when it is in `.pdata` (RUNTIME_FUNCTION ranges), inside the extent of an `$ip2state$...` table symbol (EH state
+            // keys; to the next symbol of its section or the section's end), or inside the chained RUNTIME_FUNCTION (12 bytes)
+            // of a `$chain$...` UNWIND_INFO (UNW_FLAG_CHAININFO; behind its header and unwind codes; review 1, item 5). Any
+            // other one that lands inside an instruction refuses.
+            const auto in_lookup_table = [&](std::uint32_t sec, std::uint32_t at) {
+                if (named(secs_[sec].name, ".pdata")) {
+                    return true;
                 }
-            }
-            // Review round 4: a relocation is an EH state key only inside the extent of an `$ip2state$...` table symbol (up
-            // to the next symbol of its section, or the section's end); any other one that lands inside an instruction refuses.
-            const auto in_ip2state = [&](std::uint32_t sec, std::uint32_t at) {
                 const std::vector<const coff::Symbol*>& syms = guard_code_symbols_[sec];
+                const coff::ByteSpan table = secs_[sec].sec->data;
                 for (const coff::Symbol* t : syms) {
+                    if (t->name.rfind("$chain$", 0) == 0) {
+                        if (static_cast<std::uint64_t>(t->value) + 4 > table.size()) {
+                            continue;
+                        }
+                        const unsigned flags = std::to_integer<unsigned>(table[t->value]) >> 3;
+                        const unsigned codes = std::to_integer<unsigned>(table[t->value + 2]);
+                        const std::uint64_t chained = static_cast<std::uint64_t>(t->value) + 4 + 2 * ((codes + 1u) & ~1u);
+                        if ((flags & 0x4u) != 0 && at >= chained && at < chained + 12) {
+                            return true;
+                        }
+                        continue;
+                    }
                     if (t->name.rfind("$ip2state$", 0) != 0 || at < t->value) {
                         continue;
                     }
@@ -5707,6 +5713,60 @@ std::optional<std::set<std::uint32_t>> Planner::guard_code_statics(const Sym& gu
                 }
                 return false;
             };
+            // WP-65 (R-73): cl's `$LN<n>` labels inside a function are named by its `.pdata` / unwind / EH state tables. A
+            // label (not a function, not external) that only such lookup keys name is no entry either.
+            const auto only_lookup_label = [&](const coff::Symbol* sym) {
+                if (sym->name.rfind("$LN", 0) != 0 || sym->is_function() || sym->is_external() || sym->is_weak_external()) {
+                    return false;
+                }
+                if (const auto by = sections_by_target_.find(sym->name); by != sections_by_target_.end()) {
+                    for (const std::uint32_t j : by->second) {
+                        if (starts_with(secs_[j].name, ".debug$")) {
+                            continue;  // debug information names labels too, and transfers no control (review 1, item 4)
+                        }
+                        for (const coff::ResolvedRelocation& rr : relocs_[j]) {
+                            const coff::RelocType t = rr.reloc.type;
+                            if (t == coff::RelocType::Absolute || t == coff::RelocType::Section || t == coff::RelocType::SecRel || t == coff::RelocType::SecRel7) {
+                                continue;  // no address in the code
+                            }
+                            if (rr.target == sym && !in_lookup_table(j, rr.reloc.virtual_address)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                return true;
+            };
+            // Review round 3: every symbol defined in the section and every relocation of the object into it (from any linked
+            // section; debug information is not linked and transfers no control) may be entered from outside.
+            std::vector<std::uint32_t> funclet_candidates;
+            std::set<std::uint32_t> named_by_eh;     // offsets that a relocation from `.xdata` names (an unwind map's action)
+            std::set<std::uint32_t> named_by_other;  // offsets that a relocation from any other section (code, data) names
+            for (const coff::Symbol* sym : guard_code_symbols_[i]) {
+                GuardEntryRef ref;
+                ref.offsets.push_back(sym->value);
+                ref.from = "the symbol '" + std::string(sym->name) + "'";
+                ref.lookup_key = only_lookup_label(sym);
+                if (ref.lookup_key) {
+                    CML_LOG(Trace, "bind: guard code: the label %s at +0x%x in section %u is named only by unwind / EH lookup tables: no entry", std::string(sym->name).c_str(),
+                            sym->value, i + 1);
+                }
+                cs.entry_refs.push_back(std::move(ref));
+                // WP-65 (R-75): where the section's EH funclets may start (an _Init_thread_abort is read only there); kept
+                // below only when the EH tables alone name them.
+                if (is_funclet(sym->name)) {
+                    funclet_candidates.push_back(sym->value);
+                }
+                // A function with catch handlers is re-entered at its continuations, which the reader does not model.
+                if (sym->is_function()) {
+                    for (const std::string_view map : guard_code_catch_maps_) {
+                        if (map.size() > sym->name.size() && map.compare(map.size() - sym->name.size(), sym->name.size(), sym->name) == 0 && cs.outside_model.empty()) {
+                            cs.outside_model = "its function '" + std::string(sym->name) + "' has catch handlers ('" + std::string(map) +
+                                               "'), whose continuations re-enter it: not read";
+                        }
+                    }
+                }
+            }
             if (const auto by = sections_by_target_section_.find(static_cast<std::int32_t>(i + 1)); by != sections_by_target_section_.end()) {
                 for (const std::uint32_t j : by->second) {
                     const coff::ByteSpan from_data = secs_[j].sec->data;
@@ -5726,10 +5786,37 @@ std::optional<std::set<std::uint32_t>> Planner::guard_code_statics(const Sym& gu
                         if (ref.offsets.empty()) {
                             continue;  // SECTION, SECREL, ...: no offset in the code
                         }
-                        ref.state_key = in_ip2state(j, at);
+                        ref.lookup_key = in_lookup_table(j, at);
+                        if (named(secs_[j].name, ".xdata")) {
+                            named_by_eh.insert(ref.offsets.begin(), ref.offsets.end());
+                        } else if (!named(secs_[j].name, ".pdata")) {
+                            named_by_other.insert(ref.offsets.begin(), ref.offsets.end());
+                        }
                         ref.from = "the relocation at +" + hex(at) + " of " + secs_[j].name + " (section " + std::to_string(j + 1) + ") to '" + std::string(rr.target->name) + "'";
                         cs.entry_refs.push_back(std::move(ref));
                     }
+                }
+            }
+            // WP-65 (R-75): cl's funclet section `.text$x` (exactly that name) holds EH funclets: every place it is entered
+            // from outside (its start, its functions, its symbols, the unwind maps' relocations) may start one. Review 1,
+            // item 2: a candidate is a funclet start only when the EH tables (`.xdata`) name it and nothing else does but
+            // `.pdata`: a relocation from code (a call or jump into it) or from other data makes it an ordinary entry. (The
+            // reader does the same for a relocation-free reference from the section's own code.)
+            if (si.name == ".text$x") {
+                funclet_candidates.push_back(0);
+                funclet_candidates.insert(funclet_candidates.end(), cs.function_starts.begin(), cs.function_starts.end());
+                for (const GuardEntryRef& ref : cs.entry_refs) {
+                    if (!ref.lookup_key) {
+                        funclet_candidates.insert(funclet_candidates.end(), ref.offsets.begin(), ref.offsets.end());
+                    }
+                }
+            }
+            for (const std::uint32_t o : funclet_candidates) {
+                if (named_by_eh.count(o) != 0 && named_by_other.count(o) == 0) {
+                    cs.funclet_starts.push_back(o);
+                } else {
+                    CML_LOG(Trace, "bind: guard code: +0x%x in section %u is not taken for an EH funclet's start (%s)", o, i + 1,
+                            named_by_other.count(o) != 0 ? "code or data refers to it" : "no EH table names it");
                 }
             }
             cached = guard_code_cache_.emplace(static_cast<std::uint32_t>(i), std::move(cs)).first;

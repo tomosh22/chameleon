@@ -135,11 +135,7 @@ Follow-on work for these limitations (and the product gaps that are not diagnost
 - Statics only match old records of exactly the same scope (same enclosing function, or file scope): a static that moved to another function is a new, fresh variable, and a lambda moved to another function is new code that is not hooked.
 - Functions currently executing on a thread's stack keep running old code until they return;
   the next call runs the new code.
-- **Statics of inlined helper functions are not detected (R-57, WP-51).** clang-cl at `-O2` records the function-local statics of
-  an internal-linkage (`static`, anonymous-namespace or local-class) helper it inlined as plain records of the caller. An edit that
-  deletes the helper and declares a static of that name in the caller pairs the new static with the helper's live object, as R-54
-  did for lambdas; the planner refuses that only for a lambda's code (CML3207, WP-51). `WP51-WOULD-REFUSE` lines in the broker log
-  count how often a rule for helpers would fire (none on the corpus).
+- **Statics of inlined helper functions (R-57, WP-60).** clang-cl at `-O2` records the function-local statics of a function it inlined as plain records of the caller. A function-local static whose old record lies in its function's procedure, when that procedure inlined a helper that may have had a static of that name, is kept only while the function's code is the old code; otherwise it is refused (CML3207). Here a helper is any free or member function the procedure inlined (the debug records give neither linkage nor template arguments). A helper does not count when its out-of-line copy in the file holds no static of that name, or when the patch proves it unchanged: the edited function still inlines it (the only inlinee of its name and signature), every source file it comes from has the old checksum, and the patch defines no static of that name in it. Any edit of such a function is therefore refused when the helper is defined in the edited file, comes from a changed header, or is no longer inlined. Edit other functions of the file, or hot-restart. Not detected (accepted): a helper from unchanged files whose static the edit removes through context the edited file defines (a macro, or a type a template tests with `if constexpr`) while the caller gains a static of that name and keeps the call. A helper's static that is inlined everywhere is reset by a reload of its file (R-72).
 - **Nested lambdas' statics (WP-52, R-60, R-66).** A guard is tied to its static with back-references resolved, in the spelling of
   the compiler that wrote the patch object (clang counts `$TSS<n>` from 19.1.0; an unknown compiler ties only where both readings
   agree). A bound static that needs a guard and has no bound one is refused (CML3211, an error). A function-local static that would
@@ -151,8 +147,12 @@ Follow-on work for these limitations (and the product gaps that are not diagnost
 - **Inline functions' statics (WP-59, R-67).** The external guards of an inline function's statics (clang's `??_B…@5n` bitmask
   under `-fno-threadsafe-statics`, and `$TSS<n>` under the default thread-safe statics) are tied to their statics. A bound guard is
   kept by its name only when its block has a single guarded static; otherwise only when the function's code is unchanged
-  (CML3600 if not). A constant-initialised static next to a new dynamic one is refused (CML3600), because the two cannot be told
-  apart (R-69); an inline function inlined everywhere has no hook, so an edit that needs the code proof is refused.
+  (CML3600 if not). An inline function inlined everywhere has no hook, so an edit that needs the code proof is refused.
+  Since WP-63 (R-69) an inline function may keep constant-initialised statics and gain dynamic ones: it reloads when the patch's
+  code shows that the guard initialises only the new statics (cl and clang-cl, bitmask and thread-safe guards). It is still
+  refused (CML3600) when a bound static is initialised under the guard next to a new one, when the code takes the address of a
+  kept static, or when a use of the guard is in a form the reader does not know (the reason is in the message; R-73 lists known
+  over-refusals). The proof does not cover an initialiser that writes a kept static through a pointer loaded from memory.
 - Hook narrowing (WP-49, R-46) verifies cl's in-function jump tables, but a function with a clang-cl jump table (in `.rdata`,
   REL32 entries in an associative COMDAT) or a two-level switch (a byte index table, then the jump table) stays hooked on every
   reload of its TU. That is harmless but wasteful. A `/Gy-` function (already CML1105) with an inner label is kept hooked

@@ -1,0 +1,20 @@
+--- a/bits_eh.cpp
++++ b/bits_eh.cpp
+@@ -17,7 +17,10 @@
+ __declspec(noinline) inline int gb_eh_counter()
+ {
+     static int calls = 0;
++    static GbPair pair(600000);
+     calls += 1;
++    pair.first.n.hits += 1;
++    g_gb_eh_extra = pair.second.n.id + pair.first.n.hits;
+     return 500000 + calls;
+ }
+
+@@ -38,5 +41,5 @@
+
+ int gb_eh_mark()
+ {
+-    return 1;
++    return 2;
+ }

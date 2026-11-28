@@ -20,3 +20,13 @@ int gb_made()
 {
     return s_made;
 }
+
+// WP-65: each GbBox is made by gb_make (so an edit's GbPair counts 2 in gb_made).
+__declspec(noinline) GbBox::GbBox(int id) : n(gb_make(id))
+{
+}
+
+__declspec(noinline) GbBox::~GbBox()
+{
+    n.hits = 0;
+}

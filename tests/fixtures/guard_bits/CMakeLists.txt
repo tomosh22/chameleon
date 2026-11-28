@@ -4,7 +4,10 @@
 #                 dynamic static; both share the function's external bitmask `??_B`
 #   bits_ts.cpp   thread-safe statics: gb_ts_counter() the same (edit ts_2); the new static's external guard `?$TSS<n>` is
 #                 named in calls' block
-#   make.cpp      gb_make(), which counts the constructions of the new statics
+#   bits_eh.cpp   WP-65: thread-safe statics, gb_eh_counter() the same (edit eh_3: a static whose inlined constructor builds
+#                 two members with destructors, so the EH tables name places inside its guard's region; scenario
+#                 guard_bits_eh)
+#   make.cpp      gb_make(), which counts the constructions of the new statics; GbBox
 #   edits/        nts_1 (bits_nts.cpp), ts_2 (bits_ts.cpp): both reload in every cell, the constant-initialised statics keep
 #                 counting and each new static is constructed once; scenario tests/harness/scenarios/guard_bits.toml.
 if(MSVC)
@@ -13,7 +16,7 @@ if(MSVC)
         string(REPLACE "${_cml_flag}" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
     endforeach()
 endif()
-cml_add_fixture(guard_bits SOURCES main.cpp make.cpp bits_nts.cpp bits_ts.cpp)
+cml_add_fixture(guard_bits SOURCES main.cpp make.cpp bits_nts.cpp bits_ts.cpp bits_eh.cpp)
 if(MSVC)
     # Function-local statics without the thread-safe initialisation (clang-cl: -fno-threadsafe-statics).
     set_source_files_properties(bits_nts.cpp PROPERTIES COMPILE_OPTIONS "/Zc:threadSafeInit-")
@@ -26,5 +29,5 @@ endif()
 
 add_test(NAME fixture.guard_bits.runs COMMAND fixture_guard_bits --ticks 3)
 set_tests_properties(fixture.guard_bits.runs PROPERTIES
-    PASS_REGULAR_EXPRESSION "TICK n=2 nts=100003 ntsx=0 nmark=1 ts=200003 tsx=0 tmark=1 made=0"
+    PASS_REGULAR_EXPRESSION "TICK n=2 nts=100003 ntsx=0 nmark=1 ts=200003 tsx=0 tmark=1 made=0 eh=500003 ehx=0 emark=1"
     TIMEOUT 30)
