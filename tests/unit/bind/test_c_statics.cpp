@@ -170,8 +170,17 @@ TEST_CASE("c statics: a genuinely new C static is new; a new local does not take
     o.symbol("fresh_one", 0x10, sec, false, false);
     o.symbol("other.counter", 0x30, sec, false, false);
     Built b = o.build();
-    auto r = plan_bind(w.input(b));
-    REQUIRE_MESSAGE(r.has_value(), err(r));
-    CHECK(find(*r, "fresh_one")->decision == DecisionKind::PatchNewData);
-    CHECK(find(*r, "other.counter")->decision == DecisionKind::PatchNewData);
+    std::vector<cml::Diag> errors;
+    BindPlan partial;
+    auto r = plan_bind(w.input(b), &errors, &partial);
+    // WP-64 (R-72, final rule): `other` has no procedure in the old image while `next` holds a `counter`, so other's `counter`
+    // may be the static of a function inlined into `next` (nothing tells which inlinee could hold a record): it is never decided
+    // new, and refused here (no proof) instead of taking `next`'s static (the accepted over-refusal of docs/wp/WP-64.md).
+    REQUIRE_FALSE(r.has_value());
+    REQUIRE(errors.size() == 1);
+    CHECK(errors[0].id() == "CML3207");
+    CHECK(errors[0].message.find("'next' (rva 0x1050) holds a record 'counter'") != std::string::npos);
+    CHECK(find(partial, "fresh_one")->decision == DecisionKind::PatchNewData);
+    CHECK(find(partial, "other.counter")->decision == DecisionKind::PatchNewData);
+    CHECK(find(partial, "other.counter")->source == BindSource::None);
 }

@@ -156,7 +156,7 @@ void check_refused(const Case& c, const std::string& why, const std::string& sym
     }
     REQUIRE(found != nullptr);
     CHECK(found->id() == "CML3207");
-    CHECK(contains(found->message, "has no record in a procedure of '" + helper + "'"));
+    CHECK(contains(found->message, "and its function '" + helper + "' has no procedure of its own there"));
     CHECK(contains(found->message, "as a new static the patch would construct it again"));
     CHECK(contains(found->message, why));
     CHECK(contains(found->what_to_do, "Leave the helper's source file and its callers unchanged while the program runs"));
@@ -198,7 +198,8 @@ void check_by_code(const Case& c, const std::string& symbol, const std::vector<s
             CHECK(s.inlinee_static);
             CHECK(s.step == "WP-64");
             CHECK(s.record_rva == d.old_address.rva);
-            CHECK(contains(s.risk, ", and the patch does not prove the record is its static ("));
+            CHECK(contains(s.risk, "holds a record '" + record + "' of the static's name, and '"));
+            CHECK(contains(s.risk, "' has no procedure of its own there, and the patch does not prove the record is the static ("));
             listed.push_back(s.proc);
         }
     }
@@ -252,7 +253,7 @@ TEST_CASE("WP-64 (R-72): a helper from a header whose content changed: the calle
 TEST_CASE("WP-64 (R-72): a caller with an own static of the name holds two records: refused (k4)") {
     // f's own `y` and kh's `y` are both plain records `y` of f: which one is kh's cannot be told.
     const Case c("k4_own_and_helper");
-    check_refused(c, "'f' holds records 'y' at 2 addresses (its own statics and those of what it inlined are recorded alike)");
+    check_refused(c, "holds records 'y' at 2 addresses (its own statics and those of what it inlined are recorded alike)");
 }
 
 TEST_CASE("WP-64 (R-72): a helper inlined into two callers is kept when both are unchanged (k5)") {
@@ -285,8 +286,7 @@ TEST_CASE("WP-64 (R-72, review of 2779baf, finding 4): a static function templat
     // `kt<2>` (one name, one signature, one header), so such a match is proven only by the callers' code: f is unchanged here.
     const Case c("k9_template");
     check_by_code(c, "?y@?1???$kt@$00@@YAAEAUObj@@XZ@4U1@A", {"f"}, true);
-    CHECK(contains(c.plan.inlined_owner_statics.front().risk, "inlined 'kt', which may be 'kt<1>' (template arguments and scopes aside)"));
-    CHECK(contains(c.plan.inlined_owner_statics.front().risk, "which is not the only inlinee named exactly 'kt<1>', so the patch cannot show which it is"));
+    CHECK(contains(c.plan.inlined_owner_statics.front().risk, "inlined 'kt', not named exactly 'kt<1>' (template arguments or scope)"));
 }
 
 TEST_CASE("WP-64 (R-72, delta review of 5a29f8c, finding 1): another instantiation never takes the old one's static (k10, kt<1> -> kt<2>)") {
@@ -480,7 +480,7 @@ TEST_CASE("WP-64 (R-72, convergence review of 3de0534, finding 1): a caller with
     Synth b;
     build(a);
     build(b);
-    check_fail_closed(a, b, {{kSynY, 0x40}}, kSynY, "'f' (rva 0x1060) has inline sites that cannot be read, so it may have inlined 'kh'");
+    check_fail_closed(a, b, {{kSynY, 0x40}}, kSynY, "'f' (rva 0x1060) has inline sites that cannot be read");
 }
 
 TEST_CASE("WP-64 (R-72, convergence review of 3de0534, finding 2): an inlinee that names the function otherwise could hold the static") {
@@ -498,7 +498,7 @@ TEST_CASE("WP-64 (R-72, convergence review of 3de0534, finding 2): an inlinee th
         build(a);
         build(b);
         const std::string y = "?y@?1???$kt@$00@?$Outer@H@@QEAAHXZ@4HA";
-        check_fail_closed(a, b, {{y, 0x40}}, y, "inlined 'Outer<int>::kt', which may be 'Outer<int>::kt<1>' (template arguments and scopes aside)");
+        check_fail_closed(a, b, {{y, 0x40}}, y, "inlined 'Outer<int>::kt', not named exactly 'Outer<int>::kt<1>' (template arguments or scope)");
     }
     SUBCASE("template arguments spelled otherwise: an inlinee `kt<struct Obj>` for the static of `kt<Obj>`") {
         const auto build = [](Synth& s) {
@@ -514,31 +514,80 @@ TEST_CASE("WP-64 (R-72, convergence review of 3de0534, finding 2): an inlinee th
         build(a);
         build(b);
         const std::string y = "?y@?1???$kt@UObj@@@@YAHXZ@4HA";
-        check_fail_closed(a, b, {{y, 0x40}}, y, "inlined 'kt<struct Obj>', which may be 'kt<Obj>' (template arguments and scopes aside)");
+        check_fail_closed(a, b, {{y, 0x40}}, y, "inlined 'kt<struct Obj>', not named exactly 'kt<Obj>' (template arguments or scope)");
     }
 }
 
-TEST_CASE("WP-64 (R-72, convergence review of 3de0534): a new function's static named like an unrelated record of a readable procedure is new") {
-    // f's inline sites are all readable and name no `kh`: its `y` is not kh's static, and kh (no procedure, no inline site) is new.
-    Synth s;
-    const std::uint32_t other = s.w.spec.ipi.record(tp::kLfFuncId, tp::lf_func_id(s.fn_int, "other"));
-    s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
-    s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
-    s.r().add(0x114D, site(other));
-    s.r().add(0x114E, tp::Bytes());
-    s.r().end();
-    std::vector<Diag> errors;
-    const BindPlan p = s.plan({{kSynY, 0x40}}, &errors);
-    const std::string all = all_of(errors);
-    CAPTURE(all);
-    CHECK_FALSE(contains(all, kSynY));
-    CHECK(p.inlined_owner_statics.empty());
-    CHECK(p.find_decision(kSynY)->decision == DecisionKind::PatchNewData);
-    CHECK(contains(p.find_decision(kSynY)->reason, "has no record in compiland"));
+TEST_CASE("WP-64 (R-72, final rule): a new function's static named like another old static is refused unless proven (accepted over-refusal)") {
+    // f's inline sites are all readable and name no `kh`, but nothing tries to tell which inlinee could hold a record any more: kh
+    // has no procedure of its own and f holds a record `y`, so kh's `y` is never decided new. Listed for f's code (with the flag;
+    // the code proof refuses it, since f's patch does not refer to it), refused without it.
+    const auto build = [](Synth& s) {
+        const std::uint32_t other = s.w.spec.ipi.record(tp::kLfFuncId, tp::lf_func_id(s.fn_int, "other"));
+        s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+        s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+        s.r().add(0x114D, site(other));
+        s.r().add(0x114E, tp::Bytes());
+        s.r().end();
+    };
+    Synth a;
+    Synth b;
+    build(a);
+    build(b);
+    check_fail_closed(a, b, {{kSynY, 0x40}}, kSynY, "'f' (rva 0x1060) inlined no function named like 'kh'");
 }
 
-TEST_CASE("WP-64 (R-72, delta review of 5a29f8c, finding 3): a procedure of the function's name whose signature cannot be read proves nothing") {
-    SUBCASE("a caller inlined kh and holds `y`: paired for the proof by the caller's code, as any unproven helper") {
+TEST_CASE("WP-64 (R-72, final rule): the static's own function is found by its exact decorated identity") {
+    SUBCASE("a procedure of kh's name whose signature cannot be read is not kh's own: the static is never new") {
+        const auto build = [](Synth& s) {
+            s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, 0x7777);
+            s.r().end();
+            s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+            s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+            s.r().end();
+        };
+        Synth a;
+        Synth b;
+        build(a);
+        build(b);
+        check_fail_closed(a, b, {{kSynY, 0x40}}, kSynY, "'f' (rva 0x1060) inlined no function named like 'kh'");
+    }
+    SUBCASE("an overload's out-of-line copy (another signature) is not kh's own (convergence of 43ad44a: h(int)::y was reset)") {
+        // The patch defines `int kh()` out of line; the old image has a procedure `kh` of signature `void()` (an overload).
+        const auto build = [](Synth& s) {
+            s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, s.fn_void);
+            s.r().end();
+            s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+            s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+            s.r().add(0x114D, site(s.kh));
+            s.r().add(0x114E, tp::Bytes());
+            s.r().end();
+            s.patch_function = "?kh@@YAHXZ";
+        };
+        Synth a;
+        Synth b;
+        build(a);
+        build(b);
+        check_fail_closed(a, b, {{kSynY, 0x30}}, kSynY, "'f' (rva 0x1060) holds a record 'y'");
+    }
+    SUBCASE("a procedure whose public name is the identity is its own: WP-64 does not act (an external function's new static)") {
+        Synth s;
+        s.r().proc(0x1110, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, 0x7777);
+        s.r().end();
+        s.w.pub_func("?kh@@YAHXZ", 0x90);
+        s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
+        s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+        s.r().end();
+        std::vector<Diag> errors;
+        const BindPlan p = s.plan({{kSynY, 0x40}}, &errors);
+        const std::string all = all_of(errors);
+        CAPTURE(all);
+        CHECK_FALSE(contains(all, kSynY));
+        CHECK(p.inlined_owner_statics.empty());
+        CHECK(p.find_decision(kSynY)->decision == DecisionKind::PatchNewData);
+        CHECK(contains(p.find_decision(kSynY)->reason, "has no record in compiland"));
+    }
+    SUBCASE("a caller inlined kh and holds `y`, next to a procedure of kh's name with an unreadable signature: listed for the code") {
         Synth s;
         s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, 0x7777);
         s.r().end();
@@ -557,20 +606,30 @@ TEST_CASE("WP-64 (R-72, delta review of 5a29f8c, finding 3): a procedure of the 
         CHECK(p.inlined_owner_statics.front().inlinee_static);
         CHECK(p.inlined_owner_statics.front().proc == "f");
     }
-    SUBCASE("no procedure could hold `y` (f's sites are readable and name no kh): new, as before") {
-        Synth s;
-        s.r().proc(0x110F, "kh", SynthWorld::kTextSec, 0x90, 0x10, 0, 0x7777);
-        s.r().end();
+}
+
+TEST_CASE("WP-64 (R-72, final rule): two inlinees of the function's last name in one caller are never proven by the patch (a::h, b::h)") {
+    // f inlined `a::h` and `b::h`; the record `y` is b::h's. The patch proof would have bound a::h's `y` to it (convergence review
+    // of 43ad44a): with two candidates the patch is not asked, and only f's code can prove it.
+    const auto build = [](Synth& s) {
+        const std::uint32_t na = s.w.spec.ipi.string_id("a");
+        const std::uint32_t nb = s.w.spec.ipi.string_id("b");
+        const std::uint32_t ha = s.w.spec.ipi.record(tp::kLfFuncId, tp::lf_func_id(s.fn_int, "h", na));
+        const std::uint32_t hb = s.w.spec.ipi.record(tp::kLfFuncId, tp::lf_func_id(s.fn_int, "h", nb));
         s.r().proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x30, 0, s.fn_void);
         s.r().data(0x110C, "y", SynthWorld::kDataSec, 0x30);
+        s.r().add(0x114D, site(ha));
+        s.r().add(0x114E, tp::Bytes());
+        s.r().add(0x114D, site(hb));
+        s.r().add(0x114E, tp::Bytes());
         s.r().end();
-        std::vector<Diag> errors;
-        const BindPlan p = s.plan({{kSynY, 0x40}}, &errors);
-        const std::string all = all_of(errors);
-        CAPTURE(all);
-        CHECK_FALSE(contains(all, kSynY));
-        CHECK(p.find_decision(kSynY)->decision == DecisionKind::PatchNewData);
-    }
+    };
+    Synth a;
+    Synth b;
+    build(a);
+    build(b);
+    const std::string y = "?y@?1??h@a@@YAHXZ@4HA";
+    check_fail_closed(a, b, {{y, 0x40}}, y, "'f' (rva 0x1060) inlined 2 functions named like 'a::h'");
 }
 
 TEST_CASE("WP-64 (R-72, delta review of 5a29f8c, finding 4): cl's guard is not tied to a kept static when a new one shares its scope") {
@@ -593,4 +652,32 @@ TEST_CASE("WP-64 (R-72, delta review of 5a29f8c, finding 4): cl's guard is not t
     CHECK(contains(all, "its scope also holds"));
     CHECK(p.find_decision(kSynGuard)->decision == DecisionKind::PatchNewData);
     CHECK(p.find_decision(z)->decision == DecisionKind::PatchNewData);
+}
+
+// ---- R-76 (known defects, not WP-64's: filed for the next wave) ------------------------------------------------------------
+// These assert TODAY's behaviour, so that R-76 starts from them; each is a silent reset or a wrong pairing to be fixed there.
+
+TEST_CASE("R-76 known defect: a functor's inlined operator() static is decided new (excluded from WP-64's search)") {
+    // `namespace { struct F { Obj& operator()() { static Obj y = make(1); return y; } }; }` inlined into f, g edited. The static's
+    // function is named `operator()`, which WP-64's search leaves to WP-40/56 (lambdas); they find no lambda, and the static is
+    // decided new: the patched f constructs y again (a silent reset). R-76 must bind it or refuse it.
+    const Case c("k11_functor");
+    const std::string all = c.errors();
+    CAPTURE(all);
+    CHECK(c.planned);
+    const SymbolDecision& y = c.decision("?y@?1???RF@?A0x76C01D42@@QEAAAEAUObj@@XZ@4U2@A");
+    CHECK(y.decision == DecisionKind::PatchNewData);  // KNOWN DEFECT (R-76): should be bound or refused
+    CHECK(contains(y.reason, "has no record in compiland"));
+}
+
+TEST_CASE("R-76 known defect: static_candidates pairs a new a::h::y with b::h's record by the last name component") {
+    // a::h and b::h are out-of-line procedures; only b::h had `static int y`. The patch moves it: b::h loses its `y`, a::h gains
+    // one. The record `y` of b::h matches a::h's static by the procedure's last component (`h`), and a::h's new static takes
+    // b::h's live object (a wrong pairing). R-76 must compare the whole scope.
+    const Case c("k12_cross_scope");
+    const std::string all = c.errors();
+    CAPTURE(all);
+    const SymbolDecision& ay = c.decision("?y@?1??h@a@@YAHH@Z@4HA");
+    CHECK(ay.decision == DecisionKind::BindOldData);  // KNOWN DEFECT (R-76): a::h's new static should be new
+    CHECK(ay.old_address.rva == c.record_rva("b::h"));
 }
