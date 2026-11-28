@@ -839,10 +839,20 @@ jobs:
 
       - name: Test under TSan
         run: |
+          # ctest -N lists what is registered, built or not: the count catches a suite that was renamed or dropped, and the check
+          # of the executables below one that was not built.
           ctest --test-dir "$BUILD_DIR" -N -R "$TSAN_TESTS" --no-tests=error | tee tsan-list.txt
           listed=$(grep -c "Test *#" tsan-list.txt || true)
           if [ "$listed" != "$TSAN_EXPECTED" ]; then
-            echo "::error::ctest lists $listed of the $TSAN_EXPECTED portable suites (a suite was renamed, dropped or not built)"
+            echo "::error::ctest lists $listed tests, not the $TSAN_EXPECTED portable suites (a suite was renamed or dropped)"
+            exit 1
+          fi
+          missing=""
+          for target in $TSAN_TARGETS; do
+            [ -x "$BUILD_DIR/bin/$target" ] || missing="$missing $target"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::not built:$missing"
             exit 1
           fi
           start=$(date +%s)

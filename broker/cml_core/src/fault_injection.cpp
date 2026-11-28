@@ -27,26 +27,6 @@ bool has_cleanup(const std::string& group) {
     return group == "restart" || group == "revert" || group == "exception-action" || group == "watch";
 }
 
-// WP-62 (R-70): an inject-failure that sends ArmFault without the gate (FaultInjector::begin_arming) ends its arming on every way out.
-class ArmingScope {
-public:
-    ArmingScope() = default;
-    ArmingScope(const ArmingScope&) = delete;
-    ArmingScope& operator=(const ArmingScope&) = delete;
-    ~ArmingScope() {
-        if (faults_ != nullptr) {
-            faults_->end_arming();
-        }
-    }
-    // `gate` is held (FaultInjector::lock_gate()); it is let go of here.
-    void begin(FaultInjector& faults, std::unique_lock<std::mutex>& gate) {
-        faults.begin_arming(gate);
-        faults_ = &faults;
-    }
-
-private:
-    FaultInjector* faults_ = nullptr;
-};
 
 }  // namespace
 
@@ -147,18 +127,48 @@ std::vector<std::string> FaultInjector::disarm_group(const char* group, std::uin
 
 void FaultInjector::note_agent_armed(fault::Stage stage, std::uint32_t pid, bool persist) {
     std::lock_guard<std::mutex> lock(mutex_);
-    agent_armed_[static_cast<std::size_t>(stage)].insert(pid);
-    if (persist && agent_persist_[static_cast<std::size_t>(stage)].insert(pid).second) {
+    const auto i = static_cast<std::size_t>(stage);
+    agent_armed_[i].insert(pid);
+    agent_pending_[i].insert(pid);  // WP-62: until the command has the agent's answer
+    agent_handed_back_[i].erase(pid);
+    if (persist && agent_persist_[i].insert(pid).second) {
         (void)save_locked();
     }
 }
 
 bool FaultInjector::take_agent_armed(fault::Stage stage, std::uint32_t pid) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (agent_persist_[static_cast<std::size_t>(stage)].erase(pid) != 0) {
+    const auto i = static_cast<std::size_t>(stage);
+    if (agent_persist_[i].erase(pid) != 0) {
         (void)save_locked();
     }
-    return agent_armed_[static_cast<std::size_t>(stage)].erase(pid) != 0;
+    const bool pending = agent_pending_[i].erase(pid) != 0;
+    agent_handed_back_[i].erase(pid);
+    return agent_armed_[i].erase(pid) != 0 || pending;
+}
+
+FaultInjector::AgentRecord FaultInjector::take_agent_record(fault::Stage stage, std::uint32_t pid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto i = static_cast<std::size_t>(stage);
+    if (agent_armed_[i].erase(pid) == 0) {
+        return AgentRecord::None;
+    }
+    if (agent_persist_[i].erase(pid) != 0) {
+        (void)save_locked();
+    }
+    if (agent_pending_[i].count(pid) != 0) {
+        agent_handed_back_[i].insert(pid);  // the command disarms it once the agent has answered (settle_agent_armed)
+        return AgentRecord::Pending;
+    }
+    return AgentRecord::Armed;
+}
+
+bool FaultInjector::settle_agent_armed(fault::Stage stage, std::uint32_t pid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto i = static_cast<std::size_t>(stage);
+    agent_pending_[i].erase(pid);
+    const bool handed_back = agent_handed_back_[i].erase(pid) != 0;
+    return !handed_back && agent_armed_[i].count(pid) != 0;
 }
 
 void FaultInjector::forget_process(std::uint32_t pid) {
@@ -236,22 +246,11 @@ void FaultInjector::end_operation(const char* group) {
 }
 
 std::unique_lock<std::mutex> FaultInjector::lock_gate() {
-    std::unique_lock<std::mutex> gate(gate_);
-    gate_cv_.wait(gate, [this] { return !arming_; });
-    return gate;
+    return std::unique_lock<std::mutex>(gate_);
 }
 
-void FaultInjector::begin_arming(std::unique_lock<std::mutex>& gate) {
-    arming_ = true;
-    gate.unlock();
-}
-
-void FaultInjector::end_arming() {
-    {
-        std::lock_guard<std::mutex> gate(gate_);
-        arming_ = false;
-    }
-    gate_cv_.notify_all();
+std::unique_lock<std::mutex> FaultInjector::lock_command() {
+    return std::unique_lock<std::mutex>(command_);
 }
 
 bool FaultInjector::gate_free_for_testing() {
@@ -259,9 +258,9 @@ bool FaultInjector::gate_free_for_testing() {
     return gate.owns_lock();
 }
 
-bool FaultInjector::arming_for_testing() {
-    std::lock_guard<std::mutex> gate(gate_);
-    return arming_;
+bool FaultInjector::command_free_for_testing() {
+    std::unique_lock<std::mutex> command(command_, std::try_to_lock);
+    return command.owns_lock();
 }
 
 bool FaultInjector::operation_running(const char* group) const {
@@ -532,10 +531,19 @@ std::vector<std::string> finish_injection(ReloadService& service, const char* gr
 #else
     std::vector<std::string> unused = service.faults().disarm_group(group, pid);
     for (const fault::StageInfo& s : fault::kStages) {
-        if (!s.agent_side || std::string(s.group) != group || !service.faults().take_agent_armed(s.stage, pid)) {
+        if (!s.agent_side || std::string(s.group) != group) {
             continue;
         }
-        if (std::shared_ptr<AgentLink> link = agent_alive ? service.link_for_pid(pid) : nullptr) {
+        const FaultInjector::AgentRecord record = service.faults().take_agent_record(s.stage, pid);
+        if (record == FaultInjector::AgentRecord::None) {
+            continue;
+        }
+        if (record == FaultInjector::AgentRecord::Pending) {
+            // WP-62: the inject-failure that arms it has not had the agent's answer yet. An ArmFault(0) sent now could overtake its
+            // ArmFault(1), and waiting for that answer would make this operation wait for the agent: the command disarms the stage
+            // itself once the agent has answered (settle_agent_armed).
+            CML_LOG(Trace, "failure injection: '%s' is still being armed in process %u; the inject-failure disarms it after the arming", s.name, pid);
+        } else if (std::shared_ptr<AgentLink> link = agent_alive ? service.link_for_pid(pid) : nullptr) {
             (void)arm_agent(*link, s.name, 0);  // count 0: disarm this stage (a no-op when it fired)
         }
         if (outcome.find("CML" + std::to_string(s.diag_id)) == std::string::npos) {
@@ -619,6 +627,10 @@ Result<Value> inject_failure(ReloadService& service, const Value& args) {
         persist = keep->as_bool();
     }
 
+    // WP-62 (R-70): one inject-failure command at a time, through its last ArmFault round trip, so the agents get the commands'
+    // ArmFaults in the commands' order. Operations never take this lock: they wait for no agent's answer to a command.
+    const std::unique_lock<std::mutex> command = service.faults().lock_command();
+
     // The agents this command reaches.
     std::vector<std::shared_ptr<AgentLink>> targets;
     if (pid) {
@@ -636,7 +648,7 @@ Result<Value> inject_failure(ReloadService& service, const Value& args) {
     // WP-44: "none" for a pid whose agent is gone clears what is armed or recorded for it, but only when the process host confirms that
     // the process has exited (a live process that is only disconnected stays armed in its agent, so its records stay too: CML5961).
     if (pid && targets.empty() && stage_name == fault::kDisarm && service.faults().armed_for_process(*pid) && service.process_exited(*pid)) {
-        const std::unique_lock<std::mutex> gate = service.faults().lock_gate();  // WP-62: after an inject-failure that is arming agents
+        const std::unique_lock<std::mutex> gate = service.faults().lock_gate();  // WP-62: the records change under the gate
         service.faults().disarm_process(*pid);
         CML_LOG(Info, "failure injection: process %u has exited (no agent connected); what was armed or recorded for it is cleared", *pid);
         Value cleared = Value::object();
@@ -657,17 +669,18 @@ Result<Value> inject_failure(ReloadService& service, const Value& args) {
     if (stage_name == fault::kDisarm) {
         // Disarm everything that can be disarmed, then say which agents could not be. WP-44: the persisted armings go as well; with a
         // pid only what can fire for that process (the other processes' armings and records stay).
-        // WP-62: under the gate, so an inject-failure that is arming agents ends first: clearing its records before its ArmFault reaches
-        // the agent would leave the agent armed with no record. Like an arming, the agents' ArmFault goes out without the gate, and
-        // nobody arms meanwhile (ArmingScope).
-        std::unique_lock<std::mutex> gate = service.faults().lock_gate();
-        if (pid) {
-            service.faults().disarm_process(*pid);
-        } else {
-            service.faults().disarm_all();
+        // WP-62: this command holds the command lock (taken above), so an inject-failure that is arming agents has ended first:
+        // clearing its records before its ArmFault reached the agent would leave the agent armed with no record, and a later arming
+        // waits for these ArmFaults. The records change under the gate; the agents' round trips go without it, so no operation waits
+        // for an agent that is slow to answer.
+        {
+            const std::unique_lock<std::mutex> gate = service.faults().lock_gate();
+            if (pid) {
+                service.faults().disarm_process(*pid);
+            } else {
+                service.faults().disarm_all();
+            }
         }
-        ArmingScope disarming;
-        disarming.begin(service.faults(), gate);
         std::vector<std::uint32_t> failed;
         std::string reasons;
         for (const std::shared_ptr<AgentLink>& link : targets) {
@@ -722,7 +735,7 @@ Result<Value> inject_failure(ReloadService& service, const Value& args) {
     // WP-43: a stage with an end-of-operation cleanup is armed for the next operation; arming it while one runs could fire in the middle of
     // it (the undo of a revert's re-pointing, say). R-51: the check and the arming are one step against the start of such an operation
     // (the gate, which the operations take while they start), and each operation disarms what is left while it still counts as running.
-    // WP-62 (R-70): the gate is held for the check and the records only, never while ArmFault goes to an agent (see begin_arming below).
+    // WP-62 (R-70): the gate is held for the check and the records only, never while ArmFault goes to an agent.
     const bool cleanup = has_cleanup(group);
     std::unique_lock<std::mutex> gate;
     if (cleanup) {
@@ -760,11 +773,11 @@ Result<Value> inject_failure(ReloadService& service, const Value& args) {
                 service.faults().note_agent_armed(info->stage, link->snapshot().pid, persist);
             }
         }
-        // WP-62 (R-70): the gate is let go of before the first ArmFault (the send lock of a link is never taken under it); an operation
-        // that starts meanwhile still waits, in lock_gate(), until the last ArmFault (and any undo) is done.
-        ArmingScope arming;
-        if (cleanup) {
-            arming.begin(service.faults(), gate);
+        // WP-62 (R-70): the gate is let go of before the first ArmFault (the send lock of a link is never taken under it). An operation
+        // may start meanwhile: it finds the records, which are pending until the agents have answered (settle below), and does not
+        // wait for those answers. Another inject-failure waits for this one (the command lock, held since the top).
+        if (gate.owns_lock()) {
+            gate.unlock();
         }
         // All or nothing: the agents already armed are disarmed again when one of them refuses.
         std::vector<std::shared_ptr<AgentLink>> armed;
@@ -782,6 +795,18 @@ Result<Value> inject_failure(ReloadService& service, const Value& args) {
             }
             armed.push_back(link);
             processes.push(Value::integer(link->snapshot().pid));
+        }
+        if (cleanup) {
+            // WP-62: the agents have answered. A record that an operation's end took meanwhile (it sent no ArmFault of its own, which
+            // could have overtaken this one) is disarmed here, after the arming, so no agent stays armed without a record.
+            for (const std::shared_ptr<AgentLink>& link : targets) {
+                const std::uint32_t target_pid = link->snapshot().pid;
+                if (!service.faults().settle_agent_armed(info->stage, target_pid)) {
+                    CML_LOG(Trace, "failure injection: an operation of process %u ended while '%s' was being armed in it; disarmed after the arming",
+                            target_pid, stage_name.c_str());
+                    (void)arm_agent(*link, stage_name, 0);
+                }
+            }
         }
         if (group == "exception") {
             service.faults().disarm(fault::Stage::ExceptionReport);  // WP-44: one arming of the group at a time (once this one stands)
