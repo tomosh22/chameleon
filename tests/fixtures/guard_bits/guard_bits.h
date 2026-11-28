@@ -20,8 +20,10 @@ struct GbBox {
     explicit GbBox(int id);
     ~GbBox();
 };
+// C4714 "marked as __forceinline not inlined": a shape the scenario reports, never a build error (bits_eh.cpp, the one TU
+// that constructs a GbPair, also disables it for its own code, where cl may report it).
 #if defined(_MSC_VER)
-// C4714 "marked as __forceinline not inlined" (wherever cl reports it): a shape the scenario reports, never a build error.
+#pragma warning(push)
 #pragma warning(disable : 4714)
 #endif
 struct GbPair {
@@ -29,6 +31,9 @@ struct GbPair {
     GbBox second;
     __forceinline explicit GbPair(int id) : first(id), second(id + 1) {}
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 void gb_nts_step();
 int gb_nts_value();  // 100000 + the calls of gb_nts_counter()

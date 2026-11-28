@@ -7,6 +7,10 @@
 // broker log shows which (the evidence R-73 asked for).
 #include "guard_bits.h"
 
+#if defined(_MSC_VER)
+#pragma warning(disable : 4714)  // GbPair's __forceinline constructor (guard_bits.h): never a build error here
+#endif
+
 int g_gb_eh = 0;
 int g_gb_eh_extra = 0;
 

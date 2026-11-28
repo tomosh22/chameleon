@@ -21,10 +21,12 @@
 //     `jmp`). WP-65 (R-75): every reference to `_Init_thread_header` / `_Init_thread_footer` / `_Init_thread_abort` in a
 //     section that uses a thread-safe guard must be one of these branches, right behind `lea rcx, [rip+<a guard>]`: a call
 //     (E8 rel32 by the function's own name, or FF /2 `call [rip+__imp_<name>]`) or, for the abort only, the same as a tail
-//     jump (E9 / FF /4); anything else (a jcc, a register-indirect call, `mov rax, [__imp_...]`, E8 to `__imp_...`, FF to
-//     the function itself) is not read. An abort of the guard is read only in an EH funclet (code that only a funclet's
-//     start reaches: `funclet_starts`) or as the end of a path of a region of its header (the initialiser abandoned); a
-//     tail jump to it must have nothing behind it, up to the next instruction that control reaches, but padding.
+//     jump (E9 / FF /4), naming the symbol at offset 0; anything else (a jcc, a register-indirect call, `mov rax,
+//     [__imp_...]`, E8 to `__imp_...`, FF to the function itself, `_Init_thread_header+0x10`) is not read. An abort of the
+//     guard is read only in an EH funclet (code that only a funclet's start reaches: `funclet_starts`) or inside a region of
+//     its header (the initialiser abandoned): a tail jump ends that path, a call returns and the code behind it is region
+//     code like any other. A tail jump to it must have nothing behind it, up to the next instruction that control reaches,
+//     but padding.
 // A claim's region is every instruction reachable from it (direct branches followed, calls return) that the code cannot
 // reach from any function start without passing the claim, up to the next use of the guard (a bitmask) or the guard's
 // footer (thread-safe: every path must end there or rejoin the rest of the code; none may end at a ret, a tail call or the
@@ -105,9 +107,11 @@ struct GuardCodeSection {
     std::vector<GuardCodeReloc> relocs;  // any order
     std::vector<std::uint32_t> function_starts;  // offsets of the section's function symbols (any order); 0 is added
     std::vector<GuardEntryRef> entry_refs;       // further places entered from outside (see GuardEntryRef)
-    // WP-65 (R-75): where the section's EH funclets start (the symbols named as funclets, `?dtor$<n>@...` and the like, and
-    // in cl's funclet section `.text$x` every function start). An `_Init_thread_abort` is read only in code that these
-    // starts reach and no other entry does (or in a region of the guard's header).
+    // WP-65 (R-75): where the section's EH funclets start: the symbols named as funclets (`?dtor$<n>@...` and the like) and,
+    // in cl's funclet section (named exactly `.text$x`), every place it is entered from outside; each kept only when the EH
+    // tables (`.xdata`) name it and nothing but them and `.pdata` does (a call or jump from code makes it an ordinary entry;
+    // the reader treats a relocation-free reference from the section's own code the same). An `_Init_thread_abort` is read
+    // only in code that these starts reach and no other entry does (or in a region of the guard's header).
     std::vector<std::uint32_t> funclet_starts;
     std::string outside_model;  // non-empty: why the section cannot be read at all (a function of it has catch handlers)
 };

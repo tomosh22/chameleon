@@ -179,6 +179,7 @@ struct Insn {
     std::uint32_t jump_to = kNone;        // a direct branch inside the section: its target
     std::uint32_t claim_reg = kNone;      // a claim stored from a register: that register (byte registers without REX | 0x100)
     std::uint32_t claim_width = 0;        // ... and the width of the store
+    bool abort_jmp = false;               // Abort: by a tail jump (E9, FF /4), not a call that returns
 };
 
 std::string hex_bytes(std::span<const std::byte> data, std::uint32_t offset, std::uint32_t count) {
@@ -602,6 +603,7 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
     // of the object names (GuardEntryRef). A function start is also a boundary: no instruction falls through into one.
     std::vector<bool> is_start(code.size(), false);
     std::vector<bool> is_entry(code.size(), false);
+    std::vector<bool> internal_target(code.size(), false);  // named by the section's own code (never a funclet's start)
     for (const std::uint32_t e : entries) {
         is_start[e] = true;
         is_entry[e] = true;
@@ -615,6 +617,7 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
             return fail(out, "the code at +" + hex(from) + " in " + cs.name + " names +" + hex(to) + " without a relocation, inside an instruction");
         }
         is_entry[k] = true;
+        internal_target[k] = true;
     }
     for (const GuardEntryRef& ref : cs.entry_refs) {
         if (ref.lookup_key) {
@@ -674,13 +677,15 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
             pred[s].push_back(k);
         }
     }
-    // WP-65 (R-75): what the EH funclets' starts reach, and what every other entry reaches (the functions' own code).
+    // WP-65 (R-75): what the EH funclets' starts reach, and what every other entry reaches (the functions' own code). A
+    // funclet start that the section's own code names (a relocation-free call or address) is an ordinary entry (review 1,
+    // item 2; the planner already leaves out every start that a relocation from code or data names).
     std::vector<bool> funclet_reach(code.size(), false);
     std::vector<bool> normal_reach(code.size(), false);
     {
         const std::set<std::uint32_t> funclet_at(cs.funclet_starts.begin(), cs.funclet_starts.end());
         for (const std::uint32_t e : entries) {
-            std::vector<bool>& seen = funclet_at.count(code[e].start) != 0 ? funclet_reach : normal_reach;
+            std::vector<bool>& seen = funclet_at.count(code[e].start) != 0 && !internal_target[e] ? funclet_reach : normal_reach;
             std::vector<std::uint32_t> todo = {e};
             while (!todo.empty()) {
                 const std::uint32_t x = todo.back();
@@ -708,7 +713,8 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
         return (o.ok || o.ok3) && o.riprel && (insn.flags & lde::kInsnRipRel) != 0 && rel.offset == insn.start + o.disp_at;
     };
     // An accepted branch to one of the CRT's guard functions (R-75): E8 / E9 rel32 naming the function itself, or FF /2 / FF
-    // /4 through a RIP-relative operand naming its `__imp_` slot; the relocation is the branch's only one and its operand.
+    // /4 through a RIP-relative operand naming its `__imp_` slot; the relocation is the branch's only one and its operand,
+    // and it names the symbol itself (offset 0: not `_Init_thread_header+0x10`, not `[__imp_...+8]`; review 1, item 3).
     // `jmp`: a tail jump (E9, FF /4). Crt::None for anything else.
     const auto crt_branch = [&](std::uint32_t k, bool& jmp) -> Crt {
         const Insn& b = code[k];
@@ -720,7 +726,7 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
         const GuardCodeReloc& rel = relocs[b.relocs[0]];
         bool import = false;
         const Crt fn = crt_function(rel.target, import);
-        if (fn == Crt::None || rel.rel_tail != 0) {
+        if (fn == Crt::None || rel.rel_tail != 0 || field_offset(rel, b) != 0) {
             return Crt::None;
         }
         if ((c.op == 0xE8 || c.op == 0xE9) && c.rex == 0 && b.length == 5 && rel.offset == b.start + 1) {
@@ -805,6 +811,7 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
                                          ", not by padding: it is not read as the end of a funclet");
                 }
                 insn.use = fn == Crt::Header ? Use::Header : (fn == Crt::Footer ? Use::Footer : Use::Abort);
+                insn.abort_jmp = fn == Crt::Abort && jmp;
                 continue;
             }
             return fail(out, "the guard is used at " + where(i) + " by an instruction that is not read");
@@ -1025,10 +1032,14 @@ bool Reader::section(const GuardCodeSection& cs, GuardCodeReading& out) {
                     continue;
                 }
                 if (insn.use == Use::Abort) {
-                    region_aborts.insert(x);  // R-75: the initialiser is abandoned and the guard reset; this path ends here
-                    continue;
-                }
-                if (insn.use != Use::None && insn.use != Use::Read) {
+                    // R-75: the initialiser is abandoned and the guard reset. A tail jump ends the path; a call returns, and
+                    // the code behind it is region code with every check (review 1, item 1: a bound static written after
+                    // the call is counted).
+                    region_aborts.insert(x);
+                    if (insn.abort_jmp) {
+                        continue;
+                    }
+                } else if (insn.use != Use::None && insn.use != Use::Read) {
                     return fail(out, "the region of the guard's _Init_thread_header at " + where(c) + " reaches another use of the guard at " + where(x));
                 }
                 if (succ[x].empty()) {

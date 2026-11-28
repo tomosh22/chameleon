@@ -1,6 +1,6 @@
 --- a/bits_eh.cpp
 +++ b/bits_eh.cpp
-@@ -13,7 +13,10 @@
+@@ -17,7 +17,10 @@
  __declspec(noinline) inline int gb_eh_counter()
  {
      static int calls = 0;
@@ -11,7 +11,7 @@
      return 500000 + calls;
  }
 
-@@ -34,5 +37,5 @@
+@@ -38,5 +41,5 @@
 
  int gb_eh_mark()
  {
