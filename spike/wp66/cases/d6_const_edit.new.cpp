@@ -1,0 +1,3 @@
+#include "common.h"
+namespace { int s_count = 0; }
+void f() { int& a = []() -> int& { static int x = 5; return x; }(); a += 2; ++s_count; sink(a + s_count); }
