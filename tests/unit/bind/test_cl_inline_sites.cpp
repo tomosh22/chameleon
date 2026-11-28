@@ -341,7 +341,11 @@ TEST_CASE("WP-66: what the position does not prove stays refused") {
         CAPTURE(c.errors());
         CHECK_FALSE(c.accepted());
         CHECK(contains(c.errors(), "CML3207 static data 'h::x'"));
-        CHECK(contains(c.errors(), "the inline site of 'h' there"));
+        // (Merge of WP-64, R-72) h has no procedure of its own and f holds a record `x`: WP-64 never decides h::x new. It is listed
+        // for f's code, which changed (the edit is in f), so the proof refuses it with CML3207: the same verdict as WP-66's reset
+        // refusal ("... the inline site of 'h' there"), reached by WP-64's path first.
+        CHECK(contains(c.errors(), "'f' (rva 0x1070) holds a record 'x' of the static's name"));
+        CHECK(contains(c.errors(), "the code of 'f' changed"));
         // f's own y lies outside the site: proven f's own (not listed).
         CHECK_FALSE(c.owner_listed("?y@?1??f@@YAXPEAHH@Z@4UObj@@A"));
     }

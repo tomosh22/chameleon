@@ -4,6 +4,7 @@
 // is harmless). lambdas.cpp: R-48 item 1, the statics of inlined lambdas. parts.cpp: R-48 item 4, an aggregate clang-cl
 // splits. nested.cpp: R-60, the static of a nested lambda and its guard. bitmask.cpp: R-67, an inline function's statics
 // without thread-safe initialisation (clang-cl's `??_B` bitmask). helpers.cpp and r57.cpp: R-57, inlined `static` helpers.
+// keep.cpp and keepsame.cpp: R-72, the static of a kept, inlined `static` helper.
 
 struct O2Name {
     int id;
@@ -47,3 +48,14 @@ void o2_r57_step();
 int o2_r57_value();  // 960000 + n
 int o2_r57_made();   // stays 1
 int o2_r57_mark();
+// WP-64 (R-72): keep.cpp, the static of a kept `static` helper from an unchanged header (keep.h), inlined; bound on a reload.
+void o2_keep_step();
+int o2_keep_value();  // 980000 + n
+int o2_keep_made();   // stays 1
+int o2_keep_mark();
+// WP-64 (R-72): keepsame.cpp, the same with the helper in the edited file (WP-60's h9_keep_helper): kept while its caller is
+// unchanged (ksame_10); when the caller is edited (ksame_11) refused under clang-cl, kept by ordinary pairing under cl.
+void o2_ksame_step();
+int o2_ksame_value();  // 990000 + n
+int o2_ksame_made();   // stays 1
+int o2_ksame_mark();

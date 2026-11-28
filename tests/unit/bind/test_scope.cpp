@@ -41,14 +41,19 @@ TEST_CASE("scope: f::counter in the old image is not g::counter in the patch") {
     auto fn = o.function("?g@@YAXXZ");
     o.reloc(fn.section, 3, c, kRel32);
     Built b = o.build();
-    auto r = plan_bind(w.input(b));
-    REQUIRE_MESSAGE(r.has_value(), err(r));
-    const SymbolDecision* s = find(*r, "?counter@?1??g@@YAXXZ@4HA");
+    std::vector<cml::Diag> errors;
+    BindPlan partial;
+    auto r = plan_bind(w.input(b), &errors, &partial);
+    // WP-64 (R-72, final rule): g has no procedure in the old image while f holds a `counter`, so g's `counter` may be the static
+    // of a function inlined into f: it is never decided new, and refused here (no proof), never paired with f's (the accepted
+    // over-refusal of docs/wp/WP-64.md).
+    REQUIRE_FALSE(r.has_value());
+    REQUIRE(errors.size() == 1);
+    CHECK(errors[0].id() == "CML3207");
+    const SymbolDecision* s = find(partial, "?counter@?1??g@@YAXXZ@4HA");
     REQUIRE(s != nullptr);
     CHECK(s->decision == DecisionKind::PatchNewData);
     CHECK(s->source == BindSource::None);
-    CHECK(r->fixups.empty());  // its own copy is used
-    CHECK(r->new_globals.size() == 1);
 }
 
 TEST_CASE("scope: a lambda moved from g() to f() is a new function, not a hook of g's lambda") {

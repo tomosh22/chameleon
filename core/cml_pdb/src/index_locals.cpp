@@ -558,6 +558,7 @@ Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, b
     std::vector<std::uint32_t> path;
     enum class State { Before, Inside, Done } state = State::Before;
     std::size_t depth_inside = 0;  // scopes open since the wanted procedure's record, itself included
+    std::uint32_t sites = 0;       // WP-64: inline sites opened so far
     bool walked = true;
     // WP-66 (R-65): the scopes opened inside the wanted procedure, innermost last, with what each inline site records of
     // itself (its inlinee and the offset of its S_INLINESITE_END); `sites_ok` turns false when one is too short to read or
@@ -594,7 +595,12 @@ Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, b
         }
         if (cv::is_scope_opener(k)) {
             ++depth_inside;
-            scopes.open(cv::is_proc(k) ? ScopeStack::Kind::Proc : (k == cv::S_BLOCK32 ? ScopeStack::Kind::Block : ScopeStack::Kind::Other), kOther);
+            if (k == cv::S_INLINESITE || k == cv::S_INLINESITE2) {
+                // WP-64 (R-72): numbered, so that the records of one inlined call can be told from another's.
+                scopes.open(ScopeStack::Kind::InlineSite, ++sites, n >= 12 ? rd32(b + 8) : 0);
+            } else {
+                scopes.open(cv::is_proc(k) ? ScopeStack::Kind::Proc : (k == cv::S_BLOCK32 ? ScopeStack::Kind::Block : ScopeStack::Kind::Other), kOther);
+            }
             Opened o;
             if (k == cv::S_INLINESITE || k == cv::S_INLINESITE2) {
                 // pParent (4), pEnd (4), inlinee (4), then the binary annotations.
@@ -648,6 +654,7 @@ Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, b
         s.rva = impl.rva_or_none(rd16(b + 8), rd32(b + 4));
         s.block_path = path;
         s.plain_scopes = plain;
+        s.inline_site = scopes.innermost_site(s.inlinee);
         for (const Opened& o : opened) {
             if (o.site) {
                 ++s.site_depth;

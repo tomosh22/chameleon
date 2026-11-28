@@ -1,0 +1,11 @@
+--- a/keepsame.cpp
++++ b/keepsame.cpp
+@@ -33,7 +33,7 @@
+ {
+     ++s_ksame_calls;
+     O2Name& n = ksame_name();
+-    n.hits += 1;
++    n.hits += 2;
+     g_ksame_value = n.id + n.hits;
+ }
+
