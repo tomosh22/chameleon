@@ -42,7 +42,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: spike-wp70-r2-inputs-${{ matrix.os }}
+          name: spike-wp70-r3-inputs-${{ matrix.os }}
           path: |
-            tests/unit/bind/wp66/e8_*
+            tests/unit/bind/wp66/e9_*
           retention-days: 14
