@@ -116,8 +116,9 @@ public:
     }
 
     // WP-52: a `.debug$S` section with the object's S_COMPILE3 (CodeView C13 signature, one DEBUG_S_SYMBOLS subsection),
-    // whose version string names the compiler ("clang version 18.1.3", "Microsoft (R) Optimizing Compiler").
-    std::uint32_t compile3(const std::string& version) {
+    // whose version string names the compiler ("clang version 18.1.3", "Microsoft (R) Optimizing Compiler"). WP-68: `fe_major`,
+    // `fe_minor`, the front end's version (cl's inline-site positions are read from 19.44 on, WP-66).
+    std::uint32_t compile3(const std::string& version, std::uint16_t fe_major = 0, std::uint16_t fe_minor = 0) {
         std::vector<std::uint8_t> rec;
         const auto put16 = [&rec](std::uint32_t v) {
             rec.push_back(static_cast<std::uint8_t>(v & 0xFF));
@@ -128,8 +129,10 @@ public:
         put16(1);  // flags: C++
         put16(0);
         put16(0xD0);  // machine: x64
-        for (int k = 0; k < 8; ++k) {
-            put16(0);  // front end and back end versions
+        put16(fe_major);  // front end major, minor, build, QFE; back end major, minor, build, QFE
+        put16(fe_minor);
+        for (int k = 2; k < 8; ++k) {
+            put16(0);
         }
         rec.insert(rec.end(), version.begin(), version.end());
         rec.push_back(0);

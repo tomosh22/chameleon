@@ -820,8 +820,13 @@ private:
     bool in_old_tls(std::uint32_t rva);
     std::set<std::uint32_t> tls_rvas_;  // RVAs of the thread-local records looked at
     bool ensure_compiland_symbols();
+    // WP-68 (R-76 (1)): `members`, the statics of the group (data): a function-local static's record is a candidate only in a
+    // procedure of its own function (pairing_function, foreign_procedure); `dropped` counts the records of the name left out so, and
+    // `inlinee_dropped` the last records that WP-66's filter then showed to be an inlinee's (counted apart, R76-PAIRING inlinees=).
     std::vector<const pdb::SymbolView*> static_candidates(const std::string& base, const std::string& encl, bool want_function,
-                                                          const std::string& display = {}, int tls_mode = 0, const std::string& decorated = {});
+                                                          const std::string& display = {}, int tls_mode = 0, const std::string& decorated = {},
+                                                          const std::vector<std::uint32_t>* members = nullptr, std::size_t* dropped = nullptr,
+                                                          std::size_t* inlinee_dropped = nullptr);
     // WP-40: a record of `base` directly in the procedure of the function that encloses the lambda of a static's display
     // name ("f::<lambda_1>::operator()::sname" -> a record "sname" of procedure "f"): clang-cl records the static of an
     // inlined call operator there. Empty `enclosing`: the static is not in a lambda. WP-56 (R-66): is_inlined_record also
@@ -911,6 +916,39 @@ private:
     std::size_t wp64_listed_ = 0;   // ... paired and listed for the proof by the callers' code
     std::size_t wp64_refused_ = 0;  // ... refused (CML3207)
     std::size_t wp64_guards_ = 0;   // guards of those statics tied to their record in the caller's inline site (cl)
+    // WP-64 / WP-68: the static's own function exactly, its decorated name as the static's scope spells it with every name
+    // back-reference written out (`?y@?1??h@@YAHH@Z@4HA` -> `?h@@YAHH@Z`); "" for a C static of a C compiland (`c_static`, named
+    // by its function's name alone) or where the scope cannot be read.
+    std::string static_function_identity(const Sym& sy, bool* c_static);
+    // The patch's out-of-line function of that identity, readable, or null (the patch's functions are indexed once).
+    const pdb::FunctionSignature* patch_function_signature(const std::string& identity);
+    // WP-68 (R-76 (1), ADR-0049): the static's function as a pairing compares it, read from the static's display (`display`,
+    // its back-references written out) or, for a C static without one, `encl`: its canonical full name (lambda numbers and
+    // spaces aside) in `wanted`. `kind`: 0 the function cannot be read, 1 a function (its records pair by full name), 2 a
+    // closure's call operator (a lambda: WP-37/40/56's rules).
+    int pairing_function(const std::string& display, const std::string& base, const std::string& encl, const std::vector<std::uint32_t>* members, std::string& wanted);
+    // Why the old procedure `proc` is not the function `wanted` of any of `members` ("" when it can be: its public name is the
+    // function's identity, or its full canonical name is `wanted` and, where both can be read, its signature is the patch's
+    // procedure's, and no public name at its address names another function).
+    std::string foreign_procedure(const pdb::SymbolView& proc, const std::string& wanted, const std::vector<std::uint32_t>* members);
+    struct ProcIdentities {
+        std::vector<std::string> publics;  // the C++ public names at the procedure's address, written out
+        bool unreadable = false;           // one of them could not be written out
+    };
+    std::unordered_map<std::uint32_t, ProcIdentities> proc_identities_;  // by SymbolView::index (foreign_procedure)
+    // WP-68 (R-76 (1)): after pass B, a static of a group of several statics (overloads share a display) paired with a record of a
+    // procedure that is not its own function by foreign_procedure is refused (CML3207).
+    void refuse_foreign_pairings(const std::vector<std::uint32_t>& members, const std::string& wanted, std::map<std::uint32_t, Match>& matched);
+    std::size_t r76_dropped_ = 0;    // candidates dropped: another function's record of the name (R-76 (1))
+    std::size_t r76_inlinees_ = 0;   // ... and with them, the last records of the name, in an inlinee's site (WP-66's filter; pass A)
+    std::size_t r76_refused_ = 0;    // statics refused (CML3207) for it: their function cannot be read, or a pairing was another function's
+    std::size_t r76_functors_ = 0;   // statics of a functor's operator() searched like an inlined helper's (R-76 (2))
+    std::size_t r76_closures_ = 0;   // new statics refused under cl: a site of any closure of their function holds their name (R-76 (3))
+    // WP-68 (R-76 (3)): the old RVAs bound to the running process (a record at one of them is another static's object, the only
+    // exemption of R-76 (3)). Read once, after every decision.
+    const std::set<std::uint32_t>& bound_rvas();
+    std::set<std::uint32_t> bound_rvas_;
+    bool bound_rvas_read_ = false;
     std::set<std::uint32_t> wp51_checked_;  // positions of the statics already judged
     std::set<std::uint32_t> wp57_listed_;   // WP-57: positions of the statics listed in inlined_owner_statics (they teach no layout)
     // WP-51: a static `sy` of function `encl` about to be paired with `record`. When the record lies directly in `encl`'s
@@ -1375,7 +1413,9 @@ const std::vector<Planner::RecordExtent>& Planner::section_extents(std::uint16_t
 }
 
 std::vector<const pdb::SymbolView*> Planner::static_candidates(const std::string& base, const std::string& encl, bool want_function,
-                                                                const std::string& display, int tls_mode, const std::string& decorated) {
+                                                                const std::string& display, int tls_mode, const std::string& decorated,
+                                                                const std::vector<std::uint32_t>* members, std::size_t* dropped,
+                                                                std::size_t* inlinee_dropped) {
     const StageTimer timer(plan_.stage_ms.candidates);  // WP-58
     // A static matches an old record ONLY when its scope matches exactly: the same enclosing function, or
     // file scope. Records of other scopes are never candidates (a wrong match would bind live state or a
@@ -1480,9 +1520,32 @@ std::vector<const pdb::SymbolView*> Planner::static_candidates(const std::string
         // says nothing about which lambda it belongs to: it is never paired by its name (pass A defers it); the section
         // layout or the place in the function decides, or the static is refused.
         const std::string enclosing = encl == "operator()" ? lambda_enclosing(display, base) : std::string();
+        // WP-68 (R-76 (1), ADR-0049): a record of a procedure named like the static's function by its last component alone is no
+        // candidate (`A::h::y` is not `B::h`'s, an overload's `h::y` not another overload's): its procedure must be the static's
+        // function by its full canonical name and, where it can be read, its signature (foreign_procedure). A lambda's static keeps
+        // WP-37/40/56's rules (its closure decides); a static whose function cannot be read has no candidate by name.
+        std::string wanted;
+        const int fn_kind = encl.empty() ? 2 : pairing_function(display, base, encl, members, wanted);
+        std::size_t foreign_here = 0;
         for (const pdb::SymbolView* v : all) {
             const bool local = v->parent_proc != pdb::kNoSymbol;
             if (encl.empty() ? !local : (local && (parent_last(*v) == encl || is_inlined_record(v, enclosing)))) {
+                if (!encl.empty() && fn_kind != 2 && !is_inlined_record(v, enclosing)) {
+                    std::string why;
+                    if (fn_kind == 0) {
+                        why = "the static's function cannot be read from its name";
+                    } else if (v->parent_proc >= comp_syms_.size() || !pdb::is_proc_kind(comp_syms_[v->parent_proc].kind)) {
+                        why = "its procedure cannot be read";
+                    } else {
+                        why = foreign_procedure(comp_syms_[v->parent_proc], wanted, members);
+                    }
+                    if (!why.empty()) {
+                        ++foreign_here;
+                        CML_LOG(Trace, "R76-FOREIGN '%s' of '%s': the record at rva %s in '%s' is no candidate: %s", base.c_str(), wanted.empty() ? encl.c_str() : wanted.c_str(),
+                                hex(v->rva).c_str(), std::string(v->parent_name).c_str(), why.c_str());
+                        continue;
+                    }
+                }
                 out.push_back(v);
             }
         }
@@ -1490,7 +1553,11 @@ std::vector<const pdb::SymbolView*> Planner::static_candidates(const std::string
         // static (cl records the statics of inlined code in its site, the function's own outside every site): it is no
         // candidate of the function's own static. Never all of them: a static whose every record is in a site is left to the
         // rules as before (none of them is taken for new by this).
-        if (!encl.empty() && encl != "operator()" && out.size() > 1 && cl_positions()) {
+        // (WP-68, review of 98c9cfe, finding 4) The records R-76 dropped as other functions' count toward that: on main they were
+        // candidates, and the filter ran over them. Where some were dropped, a record the filter shows to be an inlinee's is no
+        // candidate even when it is the last: it is dropped and counted with them, so the static goes to WP-64's fail-closed path
+        // (and WP-52's reset rule, which sees the record in a procedure of its function), never paired with it.
+        if (!encl.empty() && encl != "operator()" && out.size() + foreign_here > 1 && cl_positions()) {
             std::vector<const pdb::SymbolView*> kept;
             for (const pdb::SymbolView* v : out) {
                 // (Review of 3dcdbd3: only where the patch shows that the inlinee defines a static of this name; an own static whose
@@ -1505,10 +1572,23 @@ std::vector<const pdb::SymbolView*> Planner::static_candidates(const std::string
                 }
                 kept.push_back(v);
             }
-            if (!kept.empty() && kept.size() != out.size()) {
+            if ((!kept.empty() || foreign_here != 0) && kept.size() != out.size()) {
                 wp66_filtered_ += out.size() - kept.size();
+                if (kept.empty()) {
+                    // (Review of 7d2835c, nit 3) Counted on their own (R76-PAIRING ... inlinees=), not as other functions' records;
+                    // the static has records of other functions dropped already (foreign_here), so the callers route it the same.
+                    if (inlinee_dropped != nullptr) {
+                        *inlinee_dropped += out.size();
+                    }
+                    CML_LOG(Trace, "R76-INLINEE '%s' of '%s': %zu record(s) in an inlinee's site left after the records of other functions were dropped: "
+                            "no candidate of the function's own static either",
+                            base.c_str(), wanted.empty() ? encl.c_str() : wanted.c_str(), out.size());
+                }
                 out = std::move(kept);
             }
+        }
+        if (dropped != nullptr) {
+            *dropped += foreign_here;
         }
     }
     std::sort(out.begin(), out.end(), by_rva);
@@ -2724,7 +2804,167 @@ std::string without_template_args(std::string_view n) {
     return out;
 }
 
+// WP-68: a canonical name without the spaces a spelling may or may not put between its tokens (`A<B<int> >` and `A<B<int>>`,
+// `f<int, char>`); a space between two characters of words stays (`unsigned int`, `(anonymous namespace)`).
+std::string compact_name(std::string_view n) {
+    const auto word = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'; };
+    std::string out;
+    out.reserve(n.size());
+    for (std::size_t k = 0; k < n.size(); ++k) {
+        if (n[k] == ' ') {
+            if (!out.empty() && k + 1 < n.size() && word(out.back()) && word(n[k + 1])) {
+                out.push_back(' ');
+            }
+            continue;
+        }
+        out.push_back(n[k]);
+    }
+    return out;
+}
+
 }  // namespace
+
+std::string Planner::static_function_identity(const Sym& sy, bool* c_static) {
+    // (Moved from pair_kept_helper_static, WP-64's check of 5e75711, ruling 2.) Only in a C compiland (S_COMPILE3 language C), which
+    // has no overloads and in which a static function's name is unique, does a C static name its function by name alone: clang-cl
+    // spells it `h.y`, cl `?y@?1??h@@9@9` (C linkage, scope encoding `9`). In a C++ compiland an `extern "C"` function can share
+    // its name with a C++ overload, so such a static goes through the exact identity (which its `9` scope does not give).
+    const pdb::Compiland& unit = pdb_.compiland(ci_);
+    const bool c_unit = unit.has_compile3 && unit.compile.language == 0;
+    const bool cl_c_static = sy.name.size() > 5 && sy.name[0] == '?' && sy.name.compare(sy.name.size() - 5, 5, "@@9@9") == 0;
+    const bool c = c_unit && ((!sy.name.empty() && sy.name[0] != '?') || cl_c_static);
+    if (c_static != nullptr) {
+        *c_static = c;
+    }
+    if (c) {
+        return {};
+    }
+    const std::optional<LocalScopeKey> key = local_scope_key(sy.name, false);
+    if (key && key->rest.size() > 2 && key->rest[key->rest.size() - 2] == '@') {
+        return key->rest.substr(0, key->rest.size() - 2);
+    }
+    return {};
+}
+
+const pdb::FunctionSignature* Planner::patch_function_signature(const std::string& identity) {
+    if (!patch_functions_indexed_) {
+        // (WP-64, nit 5) The patch's defined functions, once, by their decorated names written out.
+        patch_functions_indexed_ = true;
+        for (std::uint32_t k = 0; k < syms_.size(); ++k) {
+            const Sym& f = syms_[k];
+            if (f.defined && f.dec.type == SymbolType::Function && f.dec.section != 0) {
+                if (const std::optional<std::string> resolved = resolved_decorated_name(f.name)) {
+                    patch_functions_by_identity_.emplace(*resolved, k);
+                }
+            }
+        }
+    }
+    const auto it = identity.empty() ? patch_functions_by_identity_.end() : patch_functions_by_identity_.find(identity);
+    if (it == patch_functions_by_identity_.end()) {
+        return nullptr;
+    }
+    const pdb::FunctionSignature& sig = new_signature(syms_[it->second]);
+    return sig.known ? &sig : nullptr;
+}
+
+int Planner::pairing_function(const std::string& display, const std::string& base, const std::string& encl, const std::vector<std::uint32_t>* members,
+                              std::string& wanted) {
+    wanted.clear();
+    if (display.empty()) {
+        // A C static ("kh.y" under clang-cl): its function is named by `encl` alone. Any other static without a display has no
+        // function that can be read.
+        bool c_style = members != nullptr && !members->empty() && !encl.empty();
+        for (std::size_t k = 0; c_style && k < members->size(); ++k) {
+            const std::string& n = syms_[(*members)[k]].name;
+            c_style = !n.empty() && n[0] != '?';
+        }
+        if (c_style) {
+            wanted = compact_name(encl);
+            return 1;
+        }
+        return encl == "operator()" ? 2 : 0;
+    }
+    const std::string canonical = canonical_lambda_names(normalized_pdb_name(display));
+    const std::string suffix = "::" + base;
+    if (canonical.size() <= suffix.size() || canonical.compare(canonical.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        return encl == "operator()" ? 2 : 0;
+    }
+    const std::string function = canonical.substr(0, canonical.size() - suffix.size());
+    // A closure's call operator (a lambda's static: `f::<lambda>::operator()`, or a lambda at namespace scope) keeps its own rules.
+    const std::string op = "<lambda>::operator()";
+    if (encl == "operator()" && (function == op || (function.size() > op.size() + 2 && function.compare(function.size() - op.size() - 2, op.size() + 2, "::" + op) == 0))) {
+        return 2;
+    }
+    wanted = compact_name(function);
+    return 1;
+}
+
+std::string Planner::foreign_procedure(const pdb::SymbolView& proc, const std::string& wanted, const std::vector<std::uint32_t>* members) {
+    const std::string have = compact_name(comp_norm(&proc).canonical);
+    if (members == nullptr || members->empty()) {
+        return have == wanted ? std::string() : "its procedure is '" + have + "', not '" + wanted + "'";
+    }
+    // The decorated names of the procedure's public symbols, written out (an external function has one; ICF can fold several).
+    // (Read once per procedure: every static of the name asks again in pass A, pass B and the undefined-symbol chain.)
+    auto cached = proc_identities_.find(proc.index);
+    if (cached == proc_identities_.end()) {
+        ProcIdentities ids;
+        if (proc.rva != pdb::kNoRva) {
+            const Result<std::vector<pdb::SymbolView>> pubs = pdb_.publics_at_rva(proc.rva);
+            for (std::size_t k = 0; pubs && k < pubs->size(); ++k) {
+                const std::string_view n = (*pubs)[k].name;
+                if (n.empty() || n[0] != '?') {
+                    continue;  // a C name says nothing about a C++ function's identity
+                }
+                if (const std::optional<std::string> r = resolved_decorated_name(n)) {
+                    ids.publics.push_back(*r);
+                } else {
+                    ids.unreadable = true;
+                }
+            }
+        }
+        cached = proc_identities_.emplace(proc.index, std::move(ids)).first;
+    }
+    const std::vector<std::string>& publics = cached->second.publics;
+    const bool unreadable_public = cached->second.unreadable;
+    std::string why;
+    for (const std::uint32_t m : *members) {
+        if (is_guard_variable(syms_[m].name)) {
+            // A guard's scope spells its back-references by the compiler's rule for the guard's own name (WP-52), so its identity
+            // is not read here: the full name decides, and the guard follows its statics (WP-52/64's guard rules).
+            if (have == wanted) {
+                return {};
+            }
+            why = "its procedure is '" + have + "', not '" + wanted + "'";
+            continue;
+        }
+        bool c_static = false;
+        const std::string identity = static_function_identity(syms_[m], &c_static);
+        if (!identity.empty() && std::find(publics.begin(), publics.end(), identity) != publics.end()) {
+            return {};  // its public name is the function's exact identity
+        }
+        if (have != wanted) {
+            why = "its procedure is '" + have + "', not '" + wanted + "'";
+            continue;
+        }
+        if (c_static) {
+            return {};  // a C function of a C compiland: its name is unique there
+        }
+        const pdb::FunctionSignature* patch_sig = identity.empty() ? nullptr : patch_function_signature(identity);
+        const pdb::FunctionSignature& old_sig = old_signature(proc);
+        const bool same_signature = patch_sig != nullptr && old_sig.known && patch_sig->text == old_sig.text;
+        if (patch_sig != nullptr && old_sig.known && !same_signature) {
+            why = "its signature is not that of the patch's procedure of '" + wanted + "' (another overload)";
+            continue;
+        }
+        if (!identity.empty() && !same_signature && !publics.empty() && !unreadable_public) {
+            why = "its public name is another function's (another overload)";
+            continue;
+        }
+        return {};
+    }
+    return why;
+}
 
 bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base, const std::string& function, std::map<std::uint32_t, Match>& matched) {
     // WP-64 (R-72, ADR-0048). A `static` helper inlined into every caller has no procedure in the old image: clang-cl records
@@ -2747,17 +2987,8 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
     // name is unique, does a C static name its function by name alone: clang-cl spells it `h.y`, cl `?y@?1??h@@9@9` (C
     // linkage, scope encoding `9`). In a C++ compiland an `extern "C"` function can share its name with a C++ overload, so such
     // a static goes through the exact identity (which its `9` scope does not give: it fails closed).
-    const pdb::Compiland& unit = pdb_.compiland(ci_);
-    const bool c_unit = unit.has_compile3 && unit.compile.language == 0;
-    const bool cl_c_static = sy.name.size() > 5 && sy.name[0] == '?' && sy.name.compare(sy.name.size() - 5, 5, "@@9@9") == 0;
-    const bool c_static = c_unit && ((!sy.name.empty() && sy.name[0] != '?') || cl_c_static);
-    std::string identity;
-    if (!c_static) {
-        const std::optional<LocalScopeKey> key = local_scope_key(sy.name, false);
-        if (key && key->rest.size() > 2 && key->rest[key->rest.size() - 2] == '@') {
-            identity = key->rest.substr(0, key->rest.size() - 2);
-        }
-    }
+    bool c_static = false;
+    const std::string identity = static_function_identity(sy, &c_static);
     // (Review of e62324d, finding 1; check of 5e75711, ruling 3) The canonical names collapse lambda numbers (`kt<<lambda_1>>` and
     // `kt<<lambda_2>>` are both `kt<<lambda>>`) and block numbers (`f::`2'::S::g` and `f::`3'::S::g` are both `f::S::g`), so
     // where the function's name holds a closure or a block-local scope, only its exact public name proves a procedure its own.
@@ -2779,18 +3010,6 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
             }
         }
     }
-    if (!patch_functions_indexed_) {
-        // (Nit 5) The patch's defined functions, once, by their decorated names written out.
-        patch_functions_indexed_ = true;
-        for (std::uint32_t k = 0; k < syms_.size(); ++k) {
-            const Sym& f = syms_[k];
-            if (f.defined && f.dec.type == SymbolType::Function && f.dec.section != 0) {
-                if (const std::optional<std::string> resolved = resolved_decorated_name(f.name)) {
-                    patch_functions_by_identity_.emplace(*resolved, k);
-                }
-            }
-        }
-    }
     // An old procedure of exactly that identity (looked for among the procedures of the function's name), by rules sound by
     // construction (check of 5e75711):
     //  - its public name is the identity;
@@ -2804,12 +3023,7 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
     if (const auto it = procs_by_canonical_.find(wanted); it != procs_by_canonical_.end()) {
         named_procs = it->second;
     }
-    const auto patch_own = identity.empty() ? patch_functions_by_identity_.end() : patch_functions_by_identity_.find(identity);
-    const pdb::FunctionSignature* patch_signature = nullptr;
-    if (patch_own != patch_functions_by_identity_.end()) {
-        const pdb::FunctionSignature& sig = new_signature(syms_[patch_own->second]);
-        patch_signature = sig.known ? &sig : nullptr;
-    }
+    const pdb::FunctionSignature* patch_signature = patch_function_signature(identity);  // (nit 5: indexed once)
     std::string own;
     for (const std::uint32_t i : named_procs) {
         if (!own.empty()) {
@@ -3010,6 +3224,41 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
     sy.diagnosed = true;
     decide(sy, DecisionKind::PatchNewData, BindSource::None, sy.dec.type, {}, "static of an inlined helper whose record is not proven (CML3207)");
     return true;
+}
+
+void Planner::refuse_foreign_pairings(const std::vector<std::uint32_t>& members, const std::string& wanted, std::map<std::uint32_t, Match>& matched) {
+    for (const std::uint32_t pos : members) {
+        const auto it = matched.find(pos);
+        if (it == matched.end() || it->second.view == nullptr || syms_[pos].diagnosed || it->second.how == BindSource::CompilandHelper ||
+            it->second.how == BindSource::CompilandInlineSite) {
+            continue;  // (a helper's record lies in its caller, WP-64; a site's in the procedure that inlined it, WP-66)
+        }
+        const pdb::SymbolView& record = *it->second.view;
+        if (record.parent_proc == pdb::kNoSymbol || record.parent_proc >= comp_syms_.size() || !pdb::is_proc_kind(comp_syms_[record.parent_proc].kind)) {
+            continue;
+        }
+        const pdb::SymbolView& proc = comp_syms_[record.parent_proc];
+        const std::vector<std::uint32_t> self = {pos};
+        const std::string why = foreign_procedure(proc, wanted, &self);
+        if (why.empty()) {
+            continue;
+        }
+        Sym& sy = syms_[pos];
+        ++r76_refused_;
+        CML_LOG(Info, "R76-PAIRING static='%s' refused: paired with the record at rva %s in '%s', which is not its function: %s", sy.dec.display.c_str(), hex(record.rva).c_str(),
+                std::string(proc.name).c_str(), why.c_str());
+        error(diag::kAmbiguousStatic,
+              "static data '" + sy.dec.display + "' (" + sy.name + ") in " + in_.object_name + " could be paired only with the record '" + std::string(record.name) + "' at rva " +
+                  hex(record.rva) + " of '" + std::string(proc.name) + "' in compiland " + std::to_string(ci_) + ", and " + why +
+                  ", so it is another function's static; it cannot be bound to the running object, and as a new static the patch would construct it again",
+              "Rename the static (or one of the overloads), or hot-restart.");
+        matched.erase(it);
+        wp57_listed_.erase(pos);
+        std::vector<InlinedOwnerStatic>& listed = plan_.inlined_owner_statics;
+        listed.erase(std::remove_if(listed.begin(), listed.end(), [&](const InlinedOwnerStatic& s) { return s.symbol == sy.name; }), listed.end());
+        sy.diagnosed = true;
+        decide(sy, DecisionKind::PatchNewData, BindSource::None, sy.dec.type, {}, "static paired with another function's record (CML3207)");
+    }
 }
 
 void Planner::refuse_helper_conflicts(std::map<std::uint32_t, Match>& matched) {
@@ -5614,8 +5863,13 @@ void Planner::bridge_statics() {
 
     // Pass A: unambiguous name matches (also learns the section deltas).
     for (auto& [key, g] : groups) {
+        std::size_t foreign = 0;  // WP-68 (R-76 (1)): records of the name in procedures of other functions, no candidates
+        std::size_t inlinees = 0;  // ... and the last records, in an inlinee's site, that WP-66's filter dropped with them
         std::vector<const pdb::SymbolView*> cands =
-            static_candidates(g.base, g.encl, g.is_func, g.shown, g.is_tls ? 1 : 0, g.is_func && g.members.size() == 1 ? syms_[g.members.front()].name : std::string());
+            static_candidates(g.base, g.encl, g.is_func, g.shown, g.is_tls ? 1 : 0, g.is_func && g.members.size() == 1 ? syms_[g.members.front()].name : std::string(),
+                              &g.members, &foreign, &inlinees);
+        r76_dropped_ += foreign;
+        r76_inlinees_ += inlinees;
         // WP-46 (review): a destructor's record that is its deleting destructor (`should_call_delete`, F-41.3) is no candidate
         // in pass A either, where one member and one candidate pair by the name alone.
         if (g.is_func && !g.base.empty() && g.base[0] == '~') {
@@ -5667,8 +5921,12 @@ void Planner::bridge_statics() {
             // record is then one of a caller's (pair_kept_helper_static). A thread-safe guard is tied to its static's record
             // after pass A (pair_kept_helper_guard), where the compiland records guards (cl); clang-cl records none, and pass C
             // places it from the layout.
+            // WP-68 (R-76 (2), ADR-0049): a non-lambda functor's `operator()` is searched like any other function (only a closure's
+            // call operator is left to WP-40/56, which search the enclosing chain).
             std::string helper_function;
-            if (!g.is_func && !g.is_tls && !g.encl.empty() && g.encl != "operator()") {
+            std::string fn_wanted;
+            const bool functor = g.encl == "operator()" && pairing_function(g.shown, g.base, g.encl, &g.members, fn_wanted) == 1;
+            if (!g.is_func && !g.is_tls && !g.encl.empty() && (g.encl != "operator()" || functor)) {
                 const std::string suffix = "::" + g.base;
                 if (!g.shown.empty() && g.shown.size() > suffix.size() && g.shown.compare(g.shown.size() - suffix.size(), suffix.size(), suffix) == 0) {
                     helper_function = g.shown.substr(0, g.shown.size() - suffix.size());
@@ -5686,6 +5944,22 @@ void Planner::bridge_statics() {
                     continue;  // compilers without a PDB record for the guard (clang): pass C
                 }
                 if (!helper_function.empty() && pair_kept_helper_static(pos, g.base, helper_function, matched)) {
+                    r76_functors_ += functor ? 1u : 0u;
+                    continue;
+                }
+                if (foreign != 0 && helper_function.empty() && !g.is_func && !g.is_tls) {
+                    // WP-68 (R-76 (1)): the records of the name lie in procedures that are not shown to be the static's function, and
+                    // that function cannot be read to look further (WP-64): never new (one of them may be its running object).
+                    ++r76_refused_;
+                    CML_LOG(Info, "R76-PAIRING static='%s' refused: %zu record(s) '%s' of procedures not shown to be its function, which cannot be read", sy.dec.display.c_str(),
+                            foreign, g.base.c_str());
+                    error(diag::kAmbiguousStatic,
+                          "static data '" + sy.dec.display + "' (" + sy.name + ") in " + in_.object_name + " has no record in a procedure of its own function in compiland " +
+                              std::to_string(ci_) + ", while " + std::to_string(foreign) + " record(s) '" + g.base +
+                              "' lie in procedures named like it, and its function cannot be read from its name to tell whether one of them is its running object; as a new static the patch would construct it again",
+                          "Rename the static, or hot-restart.");
+                    sy.diagnosed = true;
+                    decide(sy, DecisionKind::PatchNewData, BindSource::None, sy.dec.type, {}, "static whose function cannot be read, next to records of its name (CML3207)");
                     continue;
                 }
                 decide(sy, g.is_func ? DecisionKind::PatchNewFunction : DecisionKind::PatchNewData, BindSource::None, sy.dec.type, {},
@@ -5696,7 +5970,9 @@ void Planner::bridge_statics() {
         // (WP-40: a record of a lambda's static found in the procedure that inlined the lambda is not identified by its
         // name; see static_candidates.)
         const std::string enclosing = g.is_func || g.encl != "operator()" ? std::string() : lambda_enclosing(g.shown, g.base);
-        if (g.members.size() == 1 && cands.size() == 1 && !is_inlined_record(cands.front(), enclosing)) {
+        // (WP-68: where records of other functions were dropped, the group takes pass B's steps, as it did with them on main: a
+        // pairing there by its function teaches no layout, WP-46's review.)
+        if (g.members.size() == 1 && cands.size() == 1 && foreign == 0 && !is_inlined_record(cands.front(), enclosing)) {
             // WP-51 (R-54): before the pair teaches the section layout.
             if (!g.is_func && refuse_inlined_owner(syms_[g.members.front()], *cands.front(), g.encl, "pass A")) {
                 continue;
@@ -5723,7 +5999,8 @@ void Planner::bridge_statics() {
     for (const std::string& key : deferred) {
         Group& g = groups[key];
         Pending& p = pending[key];
-        p.cands = static_candidates(g.base, g.encl, g.is_func, g.shown, g.is_tls ? 1 : 0, g.is_func && g.members.size() == 1 ? syms_[g.members.front()].name : std::string());
+        p.cands = static_candidates(g.base, g.encl, g.is_func, g.shown, g.is_tls ? 1 : 0, g.is_func && g.members.size() == 1 ? syms_[g.members.front()].name : std::string(),
+                                    &g.members);
         p.free_cands = p.cands;
         p.unmatched = g.members;
     }
@@ -5858,6 +6135,14 @@ void Planner::bridge_statics() {
     }
     }
 
+    // WP-68 (R-76 (1)): the candidates of a group are those of any of its statics' functions; where the group holds several
+    // statics (overloads share a display), each pairing must be with a procedure of that static's own function.
+    for (const auto& [key, g] : groups) {
+        std::string wanted;
+        if (!g.is_func && !g.encl.empty() && g.members.size() > 1 && pairing_function(g.shown, g.base, g.encl, &g.members, wanted) == 1) {
+            refuse_foreign_pairings(g.members, wanted, matched);
+        }
+    }
     refuse_helper_conflicts(matched);  // WP-64 (check of 5e75711, nit 4): pass B's pairings too
     // WP-64 (review of 2779baf, finding 1): the guards of helpers' statics paired in pass A, by the inline site of their record.
     // (Convergence review of 3de0534: after pass B, so that a static of the guard's scope that pass B paired counts as bound.)
@@ -6010,6 +6295,12 @@ void Planner::bridge_statics() {
     if (wp66_site_ + wp66_own_ + wp66_filtered_ + wp66_reset_ != 0) {
         CML_LOG(Info, "WP66-POSITIONS object=%s by_site=%zu own=%zu filtered=%zu reset=%zu", in_.object_name.c_str(), wp66_site_, wp66_own_, wp66_filtered_, wp66_reset_);
     }
+    if (r76_dropped_ + r76_inlinees_ + r76_refused_ + r76_functors_ + r76_closures_ != 0) {
+        // WP-68 (R-76): per object, whenever a pairing rule of R-76 acted (the corpus reads these).
+        CML_LOG(Info, "R76-PAIRING object=%s foreign=%zu inlinees=%zu refused=%zu functors=%zu closures=%zu", in_.object_name.c_str(), r76_dropped_, r76_inlinees_,
+                r76_refused_, r76_functors_,
+                r76_closures_);
+    }
 }
 
 namespace {
@@ -6059,6 +6350,21 @@ std::optional<std::string> Planner::top_function_of(std::uint32_t pos) {
 // function records is new, as before. Procedures are matched by their display name, lambda numbers and parameter lists
 // aside (overloads collapse: an accepted over-refusal); one whose function cannot be told counts as the same. Guards are
 // not looked at: a guard follows its static.
+const std::set<std::uint32_t>& Planner::bound_rvas() {
+    if (bound_rvas_read_) {
+        return bound_rvas_;
+    }
+    bound_rvas_read_ = true;
+    for (const Sym& sy : syms_) {
+        if (sy.defined && sy.decided && !sy.diagnosed && sy.dec.type == SymbolType::Data && sy.dec.decision == DecisionKind::BindOldData && sy.dec.old_address.valid &&
+            sy.dec.old_address.rva != kNoRva) {
+            bound_rvas_.insert(sy.dec.old_address.rva);
+        }
+    }
+    CML_LOG(Trace, "R76-BOUND-RVAS object=%s bound addresses=%zu", in_.object_name.c_str(), bound_rvas_.size());
+    return bound_rvas_;
+}
+
 void Planner::refuse_reset_statics() {
     bool have_records = false;
     for (std::uint32_t pos = 0; pos < syms_.size(); ++pos) {
@@ -6110,6 +6416,29 @@ void Planner::refuse_reset_statics() {
                         // static's own closure, as the closure step compares them.)
                         if (!call_operator_scope(s.name).empty() && closure_begins(own_closure_scope(s), own_closure_key(s), closure->tail, closure->key)) {
                             inlinee = e.class_name + "::" + e.name;
+                        } else if (!call_operator_scope(s.name).empty()) {
+                            // WP-68 (R-76 (3), ADR-0049): the closure's number is not compared. An edit that adds or deletes a lambda
+                            // in front of it renumbers the lambdas of f, so the site of ANY closure of the static's function is its
+                            // possible old object. The only exemption is a record whose own address is bound to another static (it is
+                            // that static's object). An exemption for a closure that a bound static "claims" was removed (reviews of
+                            // 98c9cfe and 7d2835c): a claimant of the static's own closure renumbered (lambda_1::z paired with the old
+                            // lambda_2's z, while lambda_2's x lies only in the kept call<lambda_2>) or of a lambda nested in it shows
+                            // that the old closure IS this static's, so the exemption reset its x.
+                            const std::string op = canonical_lambda_names(normalized_pdb_name(display_name("??R" + (closure->key ? *closure->key : closure->tail))));
+                            const std::string suffix = "::operator()";
+                            const std::string of = op.size() > suffix.size() && op.compare(op.size() - suffix.size(), suffix.size(), suffix) == 0 ? top_of(op) : std::string();
+                            bool exempt = false;
+                            if (!of.empty() && of == *top && bound_rvas().count(v.rva) != 0) {
+                                exempt = true;
+                                CML_LOG(Trace, "R76-CLOSURE static=%s record rva=%s in '%s': the record's address is bound to another static: not this rule",
+                                        s.name.c_str(), hex(v.rva).c_str(), std::string(proc.name).c_str());
+                            }
+                            if (!of.empty() && of == *top && !exempt) {
+                                ++r76_closures_;
+                                CML_LOG(Info, "R76-CLOSURE static=%s record rva=%s in '%s': in the inline site of closure %s of '%s' (its number not compared): refused",
+                                        s.name.c_str(), hex(v.rva).c_str(), std::string(proc.name).c_str(), closure->tail.c_str(), of.c_str());
+                                inlinee = e.class_name + "::" + e.name;
+                            }
                         }
                     } else if (inlinee_is_function(e, *top)) {
                         inlinee = e.class_name.empty() ? e.name : e.class_name + "::" + e.name;
@@ -7288,11 +7617,19 @@ std::optional<OldRef> Planner::resolve_name(Sym& sy) {
         const std::string encl = enclosing_function(name);
         // (WP-56: the display with the back-references of a local scope written out.)
         const std::string shown = sy.dec.display == name ? std::string() : local_display(static_cast<std::uint32_t>(&sy - syms_.data()));
+        const std::vector<std::uint32_t> self = {static_cast<std::uint32_t>(&sy - syms_.data())};  // (WP-68: its function's identity)
         for (const bool want_function : {false, true}) {
-            const std::vector<const pdb::SymbolView*> cands = static_candidates(base, encl, want_function, want_function && !shown.empty() ? sy.dec.display : shown, -1, want_function ? name : std::string());
+            std::size_t foreign = 0;
+            const std::vector<const pdb::SymbolView*> cands = static_candidates(base, encl, want_function, want_function && !shown.empty() ? sy.dec.display : shown, -1,
+                                                                                want_function ? name : std::string(), &self, &foreign);
             // (A record of a lambda's static in the procedure that inlined the lambda does not identify it by name.)
             const std::string enclosing = want_function || encl != "operator()" ? std::string() : lambda_enclosing(shown, base);
-            if (cands.size() == 1 && !is_inlined_record(cands.front(), enclosing)) {
+            // (WP-68, review of 98c9cfe, finding 2) Where records of other functions were dropped, the one left is not bound by its
+            // name here: on main it was one of several (not bound), and pass A's checks (lambda risk, layout) do not run here.
+            if (foreign != 0) {
+                CML_LOG(Trace, "R76-FOREIGN undefined '%s': %zu record(s) of other functions dropped, %zu left: not bound by name", name.c_str(), foreign, cands.size());
+            }
+            if (foreign == 0 && cands.size() == 1 && !is_inlined_record(cands.front(), enclosing)) {
                 OldRef r;
                 r.addr = module_address(cands.front()->rva);
                 r.source = BindSource::CompilandStatic;
