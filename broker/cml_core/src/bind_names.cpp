@@ -826,23 +826,26 @@ struct BackrefReader {
         std::vector<std::string> outer;
         outer.swap(names);
         std::string name;
-        if (peek() == '?' && extended && peek(1) != '\0' && peek(1) != '$') {
-            // WP-69: an operator template ("?$?R...": a generic lambda's call operator); its name is the operator's code.
-            const std::size_t len = peek(1) == '_' ? 3 : 2;
-            if (i + len > s.size()) {
+        const auto code = [](char c) { return is_digit(c) || (c >= 'A' && c <= 'Z'); };
+        if (peek() == '?' && extended) {
+            // WP-69: an operator template ("?$?R...": a generic lambda's call operator); its name is the operator's code
+            // (`?R`, `?_R`, `?__L`), which the back-reference table does not hold (only identifiers are memorised).
+            const std::size_t len = code(peek(1)) ? 2 : peek(1) == '_' && code(peek(2)) ? 3 : peek(1) == '_' && peek(2) == '_' && code(peek(3)) ? 4 : 0;
+            if (len == 0) {
                 names.swap(outer);
                 on_chain = chain_was;
                 return fail();
             }
-            name.assign(s.substr(i, len));
+            out += s.substr(i, len);
             i += len;
         } else if (peek() == '?' || !identifier(name)) {
             names.swap(outer);
             on_chain = chain_was;
             return fail();  // an operator template ("??$?6...") is not read
+        } else {
+            memorize(name);
+            out += name;
         }
-        memorize(name);
-        out += name;
         while (ok && peek() != '@') {
             if (i >= s.size() || !type(out)) {
                 fail();
@@ -1131,9 +1134,20 @@ struct BackrefReader {
                 return ok;
             }
             if (c == 'M') {
+                // (`Val<3>` is `$MH02`, `Val<-2>` `$MH0?1`, `Val<E::b>` `$MW4E@@00`, clang-cl 18: the type, then the argument of
+                // a `$0` or `$1` without its '$'.)
                 out += "$M";
                 i += 2;
-                return type(out) && type(out);
+                if (!type(out)) {
+                    return false;
+                }
+                if (peek() == '0') {
+                    return take_any(out) && number(out);
+                }
+                if (peek() == '1' && peek(1) == '?') {
+                    return take_any(out) && symbol(out);
+                }
+                return fail();
             }
         }
         return fail();

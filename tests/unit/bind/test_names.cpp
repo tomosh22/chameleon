@@ -254,3 +254,92 @@ TEST_CASE("local_scope_key (review): a lambda of another function in a template 
     REQUIRE(local_scope_key(r, false).has_value());
     CHECK(rest_of("?$TSS0@?1???$run@V<lambda_0>@?0??main@@9@@@YAHV<lambda_0>@?0??main@@9@@Z@4HA") == rest_of(r));
 }
+
+// ---- WP-69 (R-80; review of 9ad84e7, item 1): lambda_scope, the chain of a static's scope by local_scope_key's grammar -------
+
+namespace {
+
+// The frames of the chain, one letter each ('L' a closure's call operator, 'G' a call operator template, 'O' anything else),
+// or "(none)" when the scope is not read.
+std::string frames_of(std::string_view name) {
+    const std::optional<LambdaScope> scope = lambda_scope(name);
+    if (!scope) {
+        return "(none)";
+    }
+    std::string out;
+    for (const LambdaScopeFrame& f : scope->frames) {
+        out += f.kind == LambdaScopeFrame::Kind::LambdaOp ? 'L' : f.kind == LambdaScopeFrame::Kind::GenericLambdaOp ? 'G' : 'O';
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("lambda_scope: the forms of local_scope_key's grammar in the scope of a lambda's static (clang-cl 18 /O2 names)") {
+    // `void* f(P) { return [] { static int s = 0; return (void*)&s; }(); }` for each parameter form, as clang-cl 18 decorates
+    // the static (the Microsoft mangling cl writes too).
+    const char* const names[] = {
+        "?s@?1???R<lambda_0>@?0??f_fp@@YAPEAXP6AXXZ@Z@QEBA?A?<auto>@@XZ@4HA",                           // P6: void (*)()
+        "?s@?1???R<lambda_1>@?0??f_fn@@YAPEAXU?$function@$$A6AXXZ@@@Z@QEBA?A?<auto>@@XZ@4HA",           // $$A6: function<void()>
+        "?s@?1???R<lambda_2>@?0??f_arr@@YAPEAXAEAY02H@Z@QEBA?A?<auto>@@XZ@4HA",                         // Y: int (&)[3]
+        "?s@?1???R<lambda_3>@?0??f_var@@YAPEAXHZZ@QEBA?A?<auto>@@XZ@4HA",                               // ZZ: (int, ...)
+        "?s@?1???R<lambda_4>@?0??f_cv@@YAPEAXU?$Box@$$CBH@@@Z@QEBA?A?<auto>@@XZ@4HA",                   // $$C: Box<const int>
+        "?s@?1???R<lambda_5>@?0??f_null@@YAPEAX$$T@Z@QEBA?A?<auto>@@XZ@4HA",                            // $$T: nullptr_t
+        "?s@?1???R<lambda_6>@?0??f_empty@@YAPEAXU?$Box@$$V@@@Z@QEBA?A?<auto>@@XZ@4HA",                  // $$V: Box<>
+        "?s@?1???R<lambda_7>@?0??f_packs@@YAPEAXU?$Box@H@@U?$Box@$$V@@@Z@QEBA?A?<auto>@@XZ@4HA",
+        "?s@?1???R<lambda_1>@?0???$tt@H$$ZD@@YAPEAXU?$Box@H@@U?$Box@D@@@Z@QEBA?A?<auto>@@XZ@4HA",       // $$Z: two packs
+        "?s@?1???R<lambda_8>@?0??ref@S@@QEGAAPEAXXZ@QEBA?A?<auto>@@XZ@4HA",                             // G: S::ref() &
+        "?s@?1???R<lambda_9>@?0??rref@S@@QEHAAPEAXXZ@QEBA?A?<auto>@@XZ@4HA",                            // H: S::rref() &&
+        "?s@?1???R<lambda_10>@?0??f_e@@YAPEAXU?$Ptr@$1?g_obj@@3HA@@@Z@QEBA?A?<auto>@@XZ@4HA",           // $1: Ptr<&g_obj>
+        "?s@?1???R<lambda_11>@?0??f_h@@YAPEAXU?$Mem@$1?mf@S@@QEAAXXZ@@@Z@QEBA?A?<auto>@@XZ@4HA",        // Mem<&S::mf>
+        "?s@?1???R<lambda_1>@?0??f_mi@@YAPEAXU?$MemMI@$H?c@MI@@QEAAXXZA@@@@Z@QEBA?A?<auto>@@XZ@4HA",    // $H: a base adjusted
+        "?s@?1???R<lambda_2>@?0??f_vb@@YAPEAXU?$MemVB@$I?v@VB@@QEAAXXZA@A@@@@Z@QEBA?A?<auto>@@XZ@4HA",  // $I: a virtual base
+        "?s@?1???R<lambda_12>@?0??f_m@@YAPEAXU?$Val@$MH02@@@Z@QEBA?A?<auto>@@XZ@4HA",                   // $M: Val<3> (auto)
+        "?s@?1???R<lambda_3>@?0??f_mn@@YAPEAXU?$Val@$MH0?1@@@Z@QEBA?A?<auto>@@XZ@4HA",                  // Val<-2>
+        "?s@?1???R<lambda_2>@?0??f_me@@YAPEAXU?$Val@$MW4E@@00@@@Z@QEBA?A?<auto>@@XZ@4HA",               // Val<E::b>
+        "?s@?1???R<lambda_4>@?0??f_mb@@YAPEAXU?$Val@$M_N00@@@Z@QEBA?A?<auto>@@XZ@4HA",                  // Val<true>
+        "?s@?1???R<lambda_0>@?0??f_mp@@YAPEAXU?$Val@$1?g_obj@@3HA@@@Z@QEBA?A?<auto>@@XZ@4HA",           // Val<&g_obj>
+        "?s@?1???R<lambda_1>@?0???$t_pack@$$V@@YAPEAXXZ@QEBA?A?<auto>@@XZ@4HA",                         // t_pack<>
+        "?s@?1???R<lambda_1>@?0???$t_pack@HD@@YAPEAXXZ@QEBA?A?<auto>@@XZ@4HA",
+    };
+    for (const char* n : names) {
+        const std::string name = n;  // (doctest prints no pointers)
+        CAPTURE(name);
+        CHECK(frames_of(n) == "LO");
+        // Where local_scope_key reads the name too, both spell the scope alike (its reading is unchanged).
+        if (const std::optional<LocalScopeKey> k = local_scope_key(n, false)) {
+            CHECK(lambda_scope(n)->rest == k->rest);
+        }
+    }
+    // A generic lambda's call operator template (`[](auto) { static int s; ... }(1)` in `t_gen<int>`).
+    CHECK(frames_of("?s@?1???$?RH@<lambda_1>@?0???$t_gen@H@@YAPEAXH@Z@QEBA?A?<auto>@@H@Z@4HA") == "GO");
+    // The forms only lambda_scope reads leave local_scope_key as it was: no key.
+    CHECK_FALSE(local_scope_key("?s@?1???$?RH@<lambda_1>@?0???$t_gen@H@@YAPEAXH@Z@QEBA?A?<auto>@@H@Z@4HA", false).has_value());
+    CHECK_FALSE(local_scope_key("?s@?1???R<lambda_1>@?0??f_mi@@YAPEAXU?$MemMI@$H?c@MI@@QEAAXXZA@@@@Z@QEBA?A?<auto>@@XZ@4HA", false).has_value());
+    CHECK_FALSE(local_scope_key("?s@?1???R<lambda_12>@?0??f_m@@YAPEAXU?$Val@$MH02@@@Z@QEBA?A?<auto>@@XZ@4HA", false).has_value());
+}
+
+TEST_CASE("lambda_scope: the chain, written forms, and what is still not read") {
+    // Nested lambdas: the static's own call operator, the one it is local to, then f.
+    CHECK(frames_of("?s@?1???R<lambda_1>@?0???R<lambda_0>@?0??f@@YAXXZ@QEBA@XZ@QEBA@XZ@4HA") == "LLO");
+    // A function local to a lambda that is no call operator.
+    CHECK(frames_of("?s@?1??helper@?1???R<lambda_0>@?0??f@@YAXXZ@QEBA@XZ@YAXXZ@4HA") == "OLO");
+    // A lambda in a template argument or a parameter type is no frame: `run<lambda>`'s static is not a lambda's.
+    CHECK(frames_of("?r@?1???$run@V<lambda_0>@?0??main@@9@@@YAHV<lambda_0>@?0??main@@9@@Z@4URegistry@@A") == "O");
+    // A plain function's static: one frame.
+    CHECK(frames_of("?x@?1??f@@YAXXZ@4HA") == "O");
+    // $E (a reference to an object) and $J (a pointer to member function with three adjustments), written as cl writes them.
+    CHECK(frames_of("?s@?1???R<lambda_0>@?0??f@@YAPEAXU?$Ref@$E?g_obj@@3HA@@@Z@QEBA?A?<auto>@@XZ@4HA") == "LO");
+    CHECK(frames_of("?s@?1???R<lambda_0>@?0??f@@YAPEAXU?$M@$J?v@VB@@QEAAXXZA@A@A@@@@Z@QEBA?A?<auto>@@XZ@4HA") == "LO");
+    CHECK(frames_of("?s@?1???R<lambda_0>@?0??f@@YAPEAXU?$Val@$MPEAH1?g_obj@@3HA@@@Z@QEBA?A?<auto>@@XZ@4HA") == "LO");  // $M, a pointer
+    CHECK(frames_of("?s@?1???R<lambda_0>@?0??f@@YAPEAXU?$Val@$MHX@@@Z@QEBA?A?<auto>@@XZ@4HA") == "(none)");  // $M, no argument read
+    // Still not read (never a guess): a pointer-to-member parameter, an extern "C" encoding, an unknown '$' form, an operator
+    // template whose code is not one, a guard, no function scope.
+    CHECK(frames_of("?s@?1???R<lambda_0>@?0??pm@@YAHP8K@@EAAXXZ@Z@QEBA@XZ@4HA") == "(none)");
+    CHECK(frames_of("?s@?1???R<lambda_0>@?0??f@@$$J0YAXXZ@QEBA@XZ@4HA") == "(none)");
+    CHECK(frames_of("?s@?1???R<lambda_0>@?0??f@@YAXU?$T@$Q?x@@3HA@@@Z@QEBA@XZ@4HA") == "(none)");
+    CHECK(frames_of("?s@?1???$?@H@<lambda_1>@?0??f@@YAXXZ@QEBA@H@Z@4HA") == "(none)");
+    CHECK(frames_of("?$TSS0@?1???R<lambda_0>@?0??f@@YAXXZ@QEBA@XZ@4HA") == "(none)");
+    CHECK(frames_of("?g@?A0xABCDEFAB@@3HA") == "(none)");
+    CHECK(frames_of("?x@?1??f@@YAXXZ") == "(none)");  // truncated
+}

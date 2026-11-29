@@ -6491,8 +6491,8 @@ namespace {
 
 // WP-69 (exemption (d), ruling on 6cc3c9d; review of e7a8a47, items 1 and 2): whether a recorded cl command line provably
 // compiled without inlining. Fails (with `why`) on a line with a `\"` or a quote left open, a response file (@file), a back-end
-// switch (/d1..., /d2...), a /B option other than /Bt and /Bv, a /GL in effect (the last of /GL and /GL- wins), or an /O option the reader does not know. Otherwise
-// inlining is provably off when
+// switch (/d1..., /d2...), a /B option other than /Bt and /Bv, a /GL in effect (the last of /GL and /GL- wins), or an /O
+// option the reader does not know. Otherwise inlining is provably off when
 //   (i)  /Od appears and no /O option other than /Od and /Ob0 appears anywhere; or
 //   (ii) the last /Ob option is /Ob0, and it comes after every /O1, /O2, /Ox, /Og, /Ot and /Os.
 // Tokens are separated by blanks, a double-quoted part belonging to its token; '/' and '-' both start an option.

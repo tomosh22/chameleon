@@ -695,6 +695,54 @@ TEST_CASE("WP-69: the same plan with an old compiland that is not provably clang
     CHECK(decision(partial, static_in_lambda("sname", 2)).old_address.rva == 0x3030);
 }
 
+TEST_CASE("WP-69 (review of 9ad84e7, item 1): a lambda's static in a scope with a function pointer, std::function or $M is read") {
+    // New statics of lambdas of functions whose parameters use the forms local_scope_key's grammar reads (P6, $$A6, $M, $H): the
+    // check reads their chain, so a cl compiland refuses them for the reason the rule gives (no kept call operator), and clang-cl's
+    // (an empty command line) lets them be new.
+    const char* const names[] = {
+        "?s@?1???R<lambda_0>@?0??f_fp@@YAPEAXP6AXXZ@Z@QEBA?A?<auto>@@XZ@4HA",
+        "?s@?1???R<lambda_1>@?0??f_fn@@YAPEAXV?$function@$$A6AXXZ@std@@@Z@QEBA?A?<auto>@@XZ@4HA",
+        "?s@?1???R<lambda_12>@?0??f_m@@YAPEAXU?$Val@$MH02@@@Z@QEBA?A?<auto>@@XZ@4HA",
+        "?s@?1???R<lambda_1>@?0??f_mi@@YAPEAXU?$MemMI@$H?c@MI@@QEAAXXZA@@@@Z@QEBA?A?<auto>@@XZ@4HA",
+    };
+    for (const bool clang : {false, true}) {
+        CAPTURE(clang);
+        LambdaWorld lw(clang ? "clang version 18.1.3" : "Microsoft (R) Optimizing Compiler", 44);
+        if (clang) {
+            lw.w.tu_buildinfo();
+        }
+        lw.lambda(1, 0x60, 0x20);
+        lw.open();
+        SynthObj o;
+        const std::uint32_t d = o.section(".data", kData, 0x60);
+        o.symbol(static_in_lambda("sname", 1), 0x20, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("$TSS0", 1), 0x28, static_cast<std::int32_t>(d), false, false);
+        std::uint32_t at = 0x30;
+        for (const char* n : names) {
+            o.symbol(n, at, static_cast<std::int32_t>(d), false, false);
+            at += 8;
+        }
+        Built b = o.build();
+        std::vector<cml::Diag> errors;
+        auto r = plan_bind(lw.w.input(b), &errors);
+        if (clang) {
+            REQUIRE_MESSAGE(r.has_value(), err(r));
+            for (const char* n : names) {
+                CHECK(decision(*r, n).decision == DecisionKind::PatchNewData);
+            }
+        } else {
+            REQUIRE_FALSE(r.has_value());
+            CHECK(errors.size() == 4);
+            for (const cml::Diag& e : errors) {
+                CAPTURE(e.message);
+                CHECK(e.id() == "CML3207");
+                CHECK(contains(e.message, "keeps no procedure of its lambda's call operator"));
+                CHECK_FALSE(contains(e.message, "cannot be read"));
+            }
+        }
+    }
+}
+
 TEST_CASE("WP-69 (d): a cl compiland whose recorded command line proves inlining off lets a new lambda's static be new") {
     // The plan above (g's two new lambdas) against a cl compiland with this S_ENVBLOCK command line ("" = no S_ENVBLOCK and no
     // S_BUILDINFO). New with inlining provably off; refused (CML3207) otherwise, the last of conflicting options winning.
