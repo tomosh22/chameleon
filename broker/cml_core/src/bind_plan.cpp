@@ -1814,10 +1814,11 @@ const Planner::InlineVerdict& Planner::inline_verdict(std::uint32_t proc, bool a
 }
 
 std::optional<std::string> Planner::closure_tail_key(const InlineVerdict& v, std::size_t k) {
-    if (k < v.closure_keys.size() && v.closure_keys.size() == v.closure_tails.size()) {
+    if (k < v.closure_keys.size() && v.closure_keys.size() == v.closure_tails.size() && v.closure_keys[k]) {
         return v.closure_keys[k];
     }
-    // (A verdict without keys: resolved on the tail, as before WP-70.)
+    // (A verdict without keys, or a raw name that cannot be resolved (review of 2f03ca1, finding 2): resolved on the tail, as
+    // before WP-70.)
     const std::optional<std::string> r = k < v.closure_tails.size() ? resolved_qualified_name(v.closure_tails[k]) : std::nullopt;
     return r ? std::optional<std::string>(pdb::without_tu_discriminator(*r)) : std::nullopt;
 }
@@ -1986,11 +1987,19 @@ bool Planner::cl_positions() {
             old_version = std::string(c.compile.version);
             const bool old_cl = old_version.find("Microsoft") != std::string::npos && old_version.find("clang") == std::string::npos;
             // (WP-70, R-77 item 5) The command line from S_ENVBLOCK, else from S_BUILDINFO, which is where cl records it.
+            // (Review of 2f03ca1, finding 3) An S_BUILDINFO that cannot be read, or that records no readable command line, is not
+            // taken for "no /GL".
             std::optional<std::string> cmd;
+            std::string cmd_why;
             if (const std::optional<std::string_view> env_cmd = c.command()) {
                 cmd = std::string(*env_cmd);
             } else if (old_cl) {
-                if (const Result<pdb::BuildEnv> env = pdb_.build_env(ci_); env && env->command()) {
+                const Result<pdb::BuildEnv> env = pdb_.build_env(ci_);
+                if (!env) {
+                    cmd_why = env.error().message;
+                } else if (env->source != pdb::EnvSource::None && !env->command()) {
+                    cmd_why = "its S_BUILDINFO names no command line";
+                } else if (env->command()) {
                     cmd = std::string(*env->command());
                 }
             }
@@ -2000,6 +2009,8 @@ bool Planner::cl_positions() {
                 why = "the old compiland's cl front end " + std::to_string(c.compile.frontend[0]) + "." + std::to_string(c.compile.frontend[1]) + " is older than 19.44";
             } else if (c.compile.ltcg || (cmd && command_has_gl(*cmd))) {
                 why = "the old compiland was compiled with /GL";
+            } else if (!cmd_why.empty()) {
+                why = "the recorded command line cannot be read (" + cmd_why + ")";
             } else {
                 old_ok = true;
             }
@@ -2446,8 +2457,14 @@ bool Planner::pair_by_inline_site(const std::string& base, const std::string& en
     // gives up.
     {
         const std::string prefix = enclosing + "::";
-        const auto of_function = [&](const std::string& tail, const std::optional<std::string>& key) {
-            return starts_with(closure_operator_name(key ? *key : tail), prefix);
+        // (Review of 2f03ca1, finding 2) A closure whose name cannot be resolved, or whose call operator's name cannot be read,
+        // counts as one of the function's: the check fails closed.
+        const auto of_function = [&](const std::optional<std::string>& key) {
+            if (!key) {
+                return true;
+            }
+            const std::string& name = closure_operator_name(*key);
+            return name.empty() || name[0] == '?' || starts_with(name, prefix);
         };
         std::set<const pdb::SymbolView*> seen(free_cands.begin(), free_cands.end());
         for (const std::uint32_t i : records_named(base)) {
@@ -2458,10 +2475,17 @@ bool Planner::pair_by_inline_site(const std::string& base, const std::string& en
             const RecordSite& rs = record_site(v);
             if (!rs.known) {
                 const InlineVerdict& host = inline_verdict(v.parent_proc);
+                // (Review of 2f03ca1, finding 2) Closure code whose closure is not named (no unique name kept, an inlinee that cannot
+                // be read) may be a lambda of the function's: fails closed.
+                if (host.closures != host.closure_tails.size() || host.unreadable != 0) {
+                    return give_up("'" + std::string(comp_syms_[v.parent_proc].name) + "' records '" + base + "' at rva " + hex(v.rva) +
+                                   ", its inline sites cannot be read completely, and it inlined closure code (or an inlinee that cannot be read) whose "
+                                   "closure cannot be named");
+                }
                 for (std::size_t k = 0; k < host.closure_tails.size(); ++k) {
                     // (WP-70, R-77 item 3: the key resolved on the unique name as recorded, as closure_of_inlinee resolves it.)
                     const std::string& tail = host.closure_tails[k];
-                    if (of_function(tail, closure_tail_key(host, k))) {
+                    if (of_function(closure_tail_key(host, k))) {
                         return give_up("'" + std::string(comp_syms_[v.parent_proc].name) + "' inlined the lambda " + tail + " of '" + enclosing +
                                        "' and records '" + base + "' at rva " + hex(v.rva) + ", but its inline sites cannot be read completely");
                     }
@@ -2472,7 +2496,7 @@ bool Planner::pair_by_inline_site(const std::string& base, const std::string& en
                 continue;
             }
             const std::optional<ClosureId> id = closure_of_inlinee(rs.inlinee);
-            if (!id || !of_function(id->tail, id->key)) {
+            if (!id || !of_function(id->key)) {
                 continue;
             }
             bool claimed = false;
@@ -3148,7 +3172,7 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
     if (structural && !exact_name_only && cl_positions()) {
         // WP-70 (R-79): under cl the helper's static lies in the helper's inline site in every caller (WP-66's probe: e1, h1, e3),
         // and the patch, which inlines the helper too, records it in its site there. The record is the static's when every record
-        // of the name in each holder lies in a site whose innermost inlinee is the function, by name and scope and by one signature,
+        // of the name in each holder lies in a site whose innermost inlinee is the function exactly (template arguments kept) and by one signature,
         // and the patch's site of the static names an inlinee of that name and signature: an overload, or the helper with a changed
         // signature, is another function. This needs no unchanged code: the caller may be the edited function.
         const std::string site_why = helper_by_site(sy, function, identity, base, procs);
@@ -3214,6 +3238,24 @@ std::string Planner::helper_by_site(const Sym& sy, const std::string& function, 
     const auto shown = [](const pdb::PdbIndex::Inlinee& e) {
         return e.readable ? (e.class_name.empty() ? (e.scope.empty() ? e.name : e.scope + "::" + e.name) : e.class_name + "::" + e.name) : std::string("(unreadable)");
     };
+    // (Review of 2f03ca1, finding 1) The inlinee is the function exactly: its qualified name with every template argument list
+    // kept (the signature does not carry them: ctr<1> and ctr<2> have one signature), its class or scope read. A name that cannot
+    // be compared so is no match.
+    const std::string wanted = canonical_lambda_names(normalized_pdb_name(function));
+    const auto is_function = [&](const pdb::PdbIndex::Inlinee& e) {
+        if (!e.readable || e.name.empty() || closure_of_inlinee(e)) {
+            return false;
+        }
+        std::string qualifier;
+        if (e.member) {
+            qualifier = e.class_name;
+        } else if (e.scope_known) {
+            qualifier = e.scope;
+        } else {
+            return false;
+        }
+        return canonical_lambda_names(normalized_pdb_name(qualifier.empty() ? e.name : qualifier + "::" + e.name)) == wanted;
+    };
     // The old side: every record of the name in every holder, in a site of the function (its innermost one), one signature.
     std::optional<std::string> old_sig;
     for (const std::uint32_t proc : holders) {
@@ -3232,8 +3274,18 @@ std::string Planner::helper_by_site(const Sym& sy, const std::string& function, 
                 return at + " lies outside every inline site (a static of " + where + " itself)";
             }
             const pdb::PdbIndex::Inlinee& e = s.inlinee;
-            if (!e.readable || (!e.member && !e.scope_known) || closure_of_inlinee(e) || !inlinee_is_function(e, function)) {  // (scope read: R-76 (1))
-                return at + " lies in the inline site of '" + shown(e) + "', not of '" + function + "'";
+            if (!is_function(e)) {
+                return at + " lies in the inline site of '" + shown(e) + "', not of '" + function + "' exactly (name, template arguments and scope)";
+            }
+            // (Finding 1, as own_by_position) No public symbol other than the static's own decorated name at the record's address.
+            const Result<std::vector<pdb::SymbolView>> pubs = pdb_.publics_at_rva(v.rva);
+            if (!pubs) {
+                return "the public symbols at rva " + hex(v.rva) + " cannot be read";
+            }
+            for (const pdb::SymbolView& p : *pubs) {
+                if (p.name != sy.name) {
+                    return "the public symbol '" + std::string(p.name) + "' is at rva " + hex(v.rva);
+                }
             }
             if (!e.signature_known) {
                 return "the signature of '" + shown(e) + "', inlined into " + where + ", cannot be read";
@@ -3293,8 +3345,8 @@ std::string Planner::helper_by_site(const Sym& sy, const std::string& function, 
             if (pe == nullptr) {
                 return "the inline sites of a procedure of the patch that declares it cannot be read";
             }
-            if (!pe->readable || (!pe->member && !pe->scope_known) || closure_of_inlinee(*pe) || !inlinee_is_function(*pe, function)) {
-                return "the patch records the static in the inline site of '" + shown(*pe) + "', not of '" + function + "'";
+            if (!is_function(*pe)) {
+                return "the patch records the static in the inline site of '" + shown(*pe) + "', not of '" + function + "' exactly";
             }
             if (!pe->signature_known || pe->signature != *old_sig) {
                 return "the patch's site of '" + function + "' names the signature " + (pe->signature_known ? pe->signature : std::string("(unreadable)")) + ", the old sites " +
@@ -5851,10 +5903,8 @@ void Planner::bridge_statics() {
             }
             const pdb::FunctionSignature& sig = old_signature(v);
             const std::string u = pdb::without_tu_discriminator(sig.class_unique_name);
-            if (!sig.known) {
-                operators_complete = false;
-            }
             if (!sig.known || !sig.member || u.size() <= 4 || u.compare(0, 3, ".?A") != 0) {
+                operators_complete = false;  // (review of 2f03ca1, finding 4: also a class that cannot be read)
                 continue;
             }
             ClosureId id;

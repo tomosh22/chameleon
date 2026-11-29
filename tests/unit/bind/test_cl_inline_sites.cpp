@@ -961,3 +961,69 @@ TEST_CASE("WP-70 (R-77 item 7): the rewritten copies of the inputs are removed w
     }
     CHECK_FALSE(std::ifstream(path, std::ios::binary).good());
 }
+
+// ---- WP-70, review of 2f03ca1 --------------------------------------------------------------------------------------------
+
+TEST_CASE("WP-70 review (finding 2): a closure whose name cannot be resolved counts as the function's in the cross-procedure check") {
+    // k1 with call<lambda_2>'s site end moved (as in item 3) and lambda_2's unique name made unreadable after its first component
+    // (`?1?@f` for `?1??f`, its discriminator kept): neither the recorded name nor the stripped tail resolves. main read the
+    // stripped tail as written, did not take it for a closure of f, and bound the patch's lambda_1 (the old lambda_2) to the
+    // deleted lambda_1's record. Now the check fails closed.
+    const Rewritten pdb = rewritten("k1_elsewhere.pdb", "k1_bad_name.pdb", [](std::vector<std::byte>& b) {
+        const std::vector<std::size_t> at = find_all(b, {0x4D, 0x11, 0xB0, 0x00, 0x00, 0x00, 0x6C, 0x01, 0x00, 0x00});
+        REQUIRE(at.size() == 1);
+        b[at[0] + 6] = static_cast<std::byte>(0x68);  // pEnd 364 -> 360
+        replace_text(b, "<lambda_2>@?1??f@@YAXXZ@`781f3b47", "<lambda_2>@?1?@f@@YAXXZ@`781f3b47");
+    });
+    const TraceLog logged;
+    const Case c("k1_elsewhere", std::string(), pdb);
+    CAPTURE(c.errors());
+    CHECK_FALSE(c.accepted());
+    CHECK(c.by_site() == 0);
+    CHECK_FALSE(bound(c, kX));
+    CHECK(logged.has("WP66-SITE-NO", "inlined the lambda <lambda_2>@?1?@f@@YAXXZ@ of 'f'"));
+}
+
+TEST_CASE("WP-70 review (finding 3): a recorded command line that cannot be read is not taken for 'no /GL'") {
+    // c1's S_BUILDINFO (BuildId 0x1010) pointed at an LF_STRING_ID (0x1000): build_env fails, so positions are not read and c1 is
+    // refused as on main before WP-66.
+    const Rewritten pdb = rewritten("c1_wp40_once.pdb", "c1_bad_buildinfo.pdb", [](std::vector<std::byte>& b) {
+        const std::vector<std::size_t> at = find_all(b, {0x06, 0x00, 0x4C, 0x11, 0x10, 0x10, 0x00, 0x00});
+        REQUIRE(at.size() == 1);
+        b[at[0] + 4] = static_cast<std::byte>(0x00);  // BuildId 0x1010 -> 0x1000
+    });
+    const TraceLog logged;
+    const Case c("c1_wp40_once", std::string(), pdb);
+    CHECK_FALSE(c.accepted());
+    CHECK(c.by_site() == 0);
+    CHECK(logged.has("WP66-CL", "why=the recorded command line cannot be read"));
+}
+
+TEST_CASE("WP-70 review (finding 1): a function template's static is never bound by a site that names the template without its arguments") {
+    // e6: `template <int N> static Obj& ctr()` with `static Obj c`, ctr<1> fully inlined into f; the edit switches f to ctr<2>
+    // (same signature). cl names the inlinee `ctr` (LF_FUNC_ID drops the template arguments), so the site cannot tell ctr<1> from
+    // ctr<2>. In 2f03ca1 helper_by_site bound ctr<2>::c to ctr<1>::c's live object; now it is listed and refused by f's code, as
+    // on main. e7 (the control: ctr<1> kept, f edited) is refused the same way: the names cannot be compared exactly.
+    {
+        const auto pdb = pdb::PdbIndex::open_pdb(path_of("e6_template_switch.pdb"));
+        REQUIRE(pdb.has_value());
+        const std::vector<pdb::ProcStatic> st = statics_of(**pdb, "e6_template_switch.old.obj", "f");
+        REQUIRE(!st.empty());
+        CHECK(st.front().site_depth == 1);
+        pdb::PdbIndex::Inlinee e;
+        e.id = st.front().site_inlinee;
+        pdb::PdbIndex::resolve_inlinee((*pdb)->types(), e);
+        CHECK(e.name == "ctr");  // the template arguments are not recorded
+    }
+    for (const char* name : {"e6_template_switch", "e7_template_same"}) {
+        CAPTURE(name);
+        const TraceLog logged;
+        const Case c(name);
+        CAPTURE(c.errors());
+        CHECK_FALSE(c.accepted());
+        CHECK(logged.has("WP70-HELPER-SITE", "not proven by its site"));
+        CHECK(logged.has("WP70-HELPER-SITE", "exactly (name, template arguments and scope)"));
+        CHECK_FALSE(logged.has("WP70-HELPER-SITE", " bound to the record"));
+        CHECK(contains(c.errors(), "the code of 'f' changed"));
+    }
+}
