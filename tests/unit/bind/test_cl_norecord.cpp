@@ -1,17 +1,19 @@
-// WP-69 (R-80, ADR-0049): under cl a lambda's static that the old image records nowhere is refused, never reset.
+// WP-69 (R-80, ADR-0049): under cl a lambda's static that the old image may record nowhere is refused, never reset.
 //
 // cl /O2 inlines a lambda whose call operator only returns its static's address (`[]() -> int& { static int x = 5; return x; }`)
 // without an S_INLINESITE: the caller's procedure lists the call operator in its S_INLINEES record and nothing else. With
 // /OPT:REF the out-of-line call operator is dropped with the only record of the static. The static still lives in the
 // compiland's .data (constant) or .bss (zero) and the caller's code uses its address, but no record, public or global names it
 // (the probe of docs/wp/WP-69.md, cl 19.44 and 19.52: WP-66's d6 and its variants). Until WP-69 the patch's static was decided
-// new and the reload reset the running object. Now, under cl, a lambda's static that would be new while its closure's call
-// operator was inlined into an old procedure (an inline site, or an S_INLINEES entry) and no procedure of that call operator is
-// kept is refused (CML3207). A kept call operator (/OPT:NOREF) records every static of its lambda, so a name it does not record
-// is new. A static truly new to the edit in an inlined lambda is refused with the rest: the accepted over-refusal.
+// new and the reload reset the running object. Since review round 1 the rule fails closed: a lambda's static (generic lambdas
+// included) that would be new is refused (CML3207) unless the old compiland is provably clang-cl's, or keeps a procedure of the
+// static's own call operator and of every call operator it is nested in (a kept call operator records every static of its
+// lambda, so a name it does not record is new). Statics new to a lambda whose call operator was dropped, and those of a lambda
+// new to the edit, are refused with the rest: the accepted over-refusal.
 //
 // The inputs are real: tests/unit/bind/wp69/<case>.{exe,pdb} (cl /O2 /Ob2 /Z7 and link /DEBUG:FULL /OPT:REF /OPT:ICF without a
-// CRT; <case>.noref.* with /OPT:NOREF) and <case>.patch.obj, built on windows-2022 by tests/unit/bind/wp69/build.ps1.
+// CRT; <case>.noref.* with /OPT:NOREF; d6_zo with /Zo-) and <case>.patch.obj, built on windows-2022 by
+// tests/unit/bind/wp69/build.ps1.
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
@@ -162,13 +164,13 @@ std::string rewritten(const std::string& input, const std::string& out_name, con
     return path;
 }
 
-// The offsets where `pattern` occurs.
+// The offsets where `pattern` occurs (-1: any byte).
 std::vector<std::size_t> find_all(const std::vector<std::byte>& bytes, const std::vector<int>& pattern) {
     std::vector<std::size_t> out;
     for (std::size_t k = 0; k + pattern.size() <= bytes.size(); ++k) {
         bool hit = true;
         for (std::size_t j = 0; hit && j < pattern.size(); ++j) {
-            hit = static_cast<int>(bytes[k + j]) == pattern[j];
+            hit = pattern[j] < 0 || static_cast<int>(bytes[k + j]) == pattern[j];
         }
         if (hit) {
             out.push_back(k);
@@ -197,10 +199,23 @@ std::size_t inlinees_record(const std::vector<std::byte>& b) {
 }
 
 const char* const kX = "?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAHXZ@4HA";
+const char* const kNoProc = "keeps no procedure of its lambda's call operator";
 
 void check_new(const Case& c, const std::string& symbol) {
     CAPTURE(symbol);
     CHECK(c.decision(symbol).decision == DecisionKind::PatchNewData);
+}
+
+// The one refusal of a case: WP-69's, naming `symbol`, its message containing `why`.
+void check_refused(const Case& c, const std::string& symbol, const std::string& why = kNoProc) {
+    CAPTURE(symbol);
+    CHECK_FALSE(c.accepted());
+    CHECK(c.norecord_refusals(symbol) == 1);
+    const auto it = std::find_if(c.plan_errors.begin(), c.plan_errors.end(), [&](const Diag& d) { return contains(d.message, symbol); });
+    REQUIRE(it != c.plan_errors.end());
+    CHECK(contains(it->message, why));
+    CHECK(contains(it->what_to_do, "/OPT:NOREF"));
+    check_new(c, symbol);
 }
 
 }  // namespace
@@ -229,109 +244,125 @@ TEST_CASE("WP-69: cml_pdb reads the call operator cl lists in S_INLINEES where i
     CHECK(std::none_of(syms->begin(), syms->end(), [](const pdb::SymbolView& v) { return pdb::is_data_kind(v.kind) && v.name == "x"; }));
 }
 
-TEST_CASE("WP-69: a lambda's static recorded nowhere under /OPT:REF is refused, not reset") {
-    SUBCASE("d6: constant initialiser, f edited (accepted on main: x new, the running object reset)") {
-        const Case c("d6_const_edit");
+TEST_CASE("WP-69: the S_INLINEES reader marks what it cannot read") {
+    const auto listed = [](const std::string& pdb_path) {
+        const auto pdb = pdb::PdbIndex::open_pdb(pdb_path);
+        REQUIRE(pdb.has_value());
+        const pdb::SymbolView f = proc_of(**pdb, "d6_const_edit.old.obj", "f");
+        const auto pi = (*pdb)->proc_inlinees(f);
+        REQUIRE(pi.has_value());
+        return *pi;
+    };
+    SUBCASE("an id with no IPI record: listed, unreadable") {
+        const std::string pdb = rewritten("d6_const_edit.pdb", "wp69_d6_badid.pdb", [](std::vector<std::byte>& b) {
+            const std::size_t at = inlinees_record(b);
+            b[at + 8] = static_cast<std::byte>(0xF0);  // the id: 0x7FF0 (no such IPI record)
+            b[at + 9] = static_cast<std::byte>(0x7F);
+        });
+        const pdb::PdbIndex::ProcInlinees pi = listed(pdb);
+        REQUIRE(pi.listed.size() == 1);
+        CHECK_FALSE(pi.listed[0].readable);
+        // The plan does not depend on the list (it refuses for want of a kept call operator either way).
+        const Case c("d6_const_edit", std::string(), pdb);
         CAPTURE(c.errors());
-        CHECK_FALSE(c.accepted());
-        CHECK(c.norecord_refusals(kX) == 1);
-        CHECK(c.plan_errors.size() == 1);
-        CHECK(contains(c.plan_errors[0].message, "inlined into f"));
-        CHECK(contains(c.plan_errors[0].message, "listed in its S_INLINEES"));
-        CHECK(contains(c.plan_errors[0].what_to_do, "/OPT:NOREF"));
+        check_refused(c, kX);
     }
-    SUBCASE("z1: zero initialiser (.bss)") {
-        const Case c("z1_zero_edit");
+    SUBCASE("a record shorter than its count: cut, and not readable") {
+        const std::string pdb = rewritten("d6_const_edit.pdb", "wp69_d6_count.pdb", [](std::vector<std::byte>& b) {
+            b[inlinees_record(b) + 4] = static_cast<std::byte>(0x05);  // count 5 in a record with room for one
+        });
+        const pdb::PdbIndex::ProcInlinees pi = listed(pdb);
+        CHECK_FALSE(pi.listed_readable);
+        CHECK(pi.listed.size() == 1);
+        const Case c("d6_const_edit", std::string(), pdb);
         CAPTURE(c.errors());
-        CHECK_FALSE(c.accepted());
-        CHECK(c.norecord_refusals(kX) == 1);
+        check_refused(c, kX);
+    }
+    SUBCASE("an S_INLINEES below the procedure's own level (review of 14a7e81): not read, and the list is not readable") {
+        // f's S_FRAMEPROC (right in front of the S_INLINEES) becomes an S_BLOCK32 and the S_UDT behind it an S_END: the
+        // S_INLINEES then lies in a block of f.
+        const std::string pdb = rewritten("d6_const_edit.pdb", "wp69_d6_nested.pdb", [](std::vector<std::byte>& b) {
+            const std::size_t at = inlinees_record(b);
+            REQUIRE(at >= 32);
+            REQUIRE(static_cast<int>(b[at - 32]) == 0x1E);
+            REQUIRE(static_cast<int>(b[at - 30]) == 0x12);
+            REQUIRE(static_cast<int>(b[at - 29]) == 0x10);
+            b[at - 30] = static_cast<std::byte>(0x03);  // S_BLOCK32 (0x1103)
+            b[at - 29] = static_cast<std::byte>(0x11);
+            REQUIRE(static_cast<int>(b[at + 14]) == 0x08);
+            REQUIRE(static_cast<int>(b[at + 15]) == 0x11);
+            b[at + 14] = static_cast<std::byte>(0x06);  // S_END (0x0006)
+            b[at + 15] = static_cast<std::byte>(0x00);
+        });
+        const pdb::PdbIndex::ProcInlinees pi = listed(pdb);
+        CHECK_FALSE(pi.listed_readable);
+        CHECK(pi.listed.empty());
+    }
+}
+
+TEST_CASE("WP-69: a lambda's static recorded nowhere under /OPT:REF is refused, not reset") {
+    for (const char* name : {"d6_const_edit", "z1_zero_edit", "d6_zo", "s1_const_same", "r1_renamed", "n1_new_static", "q2_kept_by_pointer_edit",
+                             "q3_in_call_edit", "p2_call_inlined_edit"}) {
+        // d6 (constant), z1 (zero, .bss), d6 with /Zo-, s1 (f unchanged), r1 (renamed), n1 (truly new), q2 (inlined into f and the
+        // kept static invoker), q3 (inlined into a kept call<L>), p2 (call<L> inlined into f and dropped as well; 14a7e81: reset)
+        SUBCASE(name) {
+            const Case c(name);
+            CAPTURE(c.errors());
+            check_refused(c, kX);
+        }
     }
     SUBCASE("o1: a class type with a constant aggregate initialiser") {
         const Case c("o1_obj_const_edit");
         CAPTURE(c.errors());
-        CHECK_FALSE(c.accepted());
-        CHECK(c.norecord_refusals("?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAUObj@@XZ@4U3@A") == 1);
+        check_refused(c, "?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAUObj@@XZ@4U3@A");
     }
-    SUBCASE("m1: two lambdas of f, each with a constant x: both refused, each by its own closure") {
+    SUBCASE("m1: two lambdas of f, each with a constant x: both refused") {
         const Case c("m1_two_lambdas_edit");
         CAPTURE(c.errors());
-        CHECK_FALSE(c.accepted());
         CHECK(c.norecord_refusals() == 2);
         CHECK(c.norecord_refusals(kX) == 1);
         CHECK(c.norecord_refusals("?x@?1???R<lambda_2>@?1??f@@YAXXZ@QEBAAEAHXZ@4HA") == 1);
     }
-    SUBCASE("q1: the static of a nested lambda: f lists only the outer call operator in its S_INLINEES (main: reset)") {
-        const Case c("q1_nested_const_edit");
-        CAPTURE(c.errors());
-        CHECK_FALSE(c.accepted());
-        CHECK(c.norecord_refusals("?x@?1???R<lambda_1>@?1???R1?1??f@@YAXXZ@QEBAAEAHXZ@QEBAAEAHXZ@4HA") == 1);
-        REQUIRE(c.plan_errors.size() == 1);
-        CHECK(contains(c.plan_errors[0].message, "its lambda lies in the lambda <lambda_1>@?1??f@@YAXXZ@"));
-    }
-    SUBCASE("q2: the call operator inlined into f and into the kept static invoker (its pointer escapes); no operator kept") {
-        const Case c("q2_kept_by_pointer_edit");
-        CAPTURE(c.errors());
-        CHECK_FALSE(c.accepted());
-        CHECK(c.norecord_refusals(kX) == 1);
-    }
-    SUBCASE("q3: the call operator inlined into a kept call<lambda>, not into f") {
-        const Case c("q3_in_call_edit");
-        CAPTURE(c.errors());
-        CHECK_FALSE(c.accepted());
-        CHECK(c.norecord_refusals(kX) == 1);
-        REQUIRE(c.plan_errors.size() == 1);
-        CHECK(contains(c.plan_errors[0].message, "inlined into call<"));
-    }
-}
-
-TEST_CASE("WP-69: the accepted over-refusals: nothing in the old image tells these from d6") {
-    SUBCASE("s1: f unchanged (the patch is the old source)") {
-        const Case c("s1_const_same");
-        CAPTURE(c.errors());
-        CHECK(c.norecord_refusals(kX) == 1);
-    }
-    SUBCASE("r1: the static renamed (y -> x): f's code is the same, so the old code cannot tell the names either") {
-        const Case c("r1_renamed");
-        CAPTURE(c.errors());
-        CHECK(c.norecord_refusals(kX) == 1);
-    }
-    SUBCASE("n1: a static new to the edit in a lambda that had none") {
-        const Case c("n1_new_static");
-        CAPTURE(c.errors());
-        CHECK(c.norecord_refusals(kX) == 1);
-    }
-    SUBCASE("n2: a static new to a lambda with code of its own (an inline site, no record of the name in it)") {
+    SUBCASE("n2: a static new to a lambda with code of its own (an inline site without a record of the name)") {
         const Case c("n2_new_static_site");
         CAPTURE(c.errors());
-        CHECK(c.norecord_refusals("?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAHH@Z@4HA") == 1);
-        REQUIRE(c.plan_errors.size() == 1);
-        CHECK(contains(c.plan_errors[0].message, "an inline site"));
+        check_refused(c, "?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAHH@Z@4HA");
+    }
+    SUBCASE("p1: the lambda lies in an internal get() that f inlined and /OPT:REF dropped: f lists only get (14a7e81: reset)") {
+        const Case c("p1_get_wrapper_edit");
+        CAPTURE(c.errors());
+        check_refused(c, "?x@?1???R<lambda_1>@?1??get@@YAAEAHXZ@QEBAAEAHXZ@4HA");
+    }
+    SUBCASE("q1: the static of a nested lambda (f lists only the outer call operator)") {
+        const Case c("q1_nested_const_edit");
+        CAPTURE(c.errors());
+        check_refused(c, "?x@?1???R<lambda_1>@?1???R1?1??f@@YAXXZ@QEBAAEAHXZ@QEBAAEAHXZ@4HA");
+    }
+    SUBCASE("w1: a generic lambda, `??$?RH@<lambda_1>` (14a7e81: never a candidate, reset)") {
+        const Case c("w1_generic_edit");
+        CAPTURE(c.errors());
+        check_refused(c, "?x@?1???$?RH@<lambda_1>@?1??f@@YAXXZ@QEBAAEAHH@Z@4HA", "a generic lambda");
+    }
+    SUBCASE("k1: a lambda new to the edit (its closure has no old call operator): refused, the accepted over-refusal") {
+        const Case c("k1_new_lambda");
+        CAPTURE(c.errors());
+        CHECK(c.norecord_refusals() == 2);
+        CHECK(c.norecord_refusals("?y@?1???R<lambda_2>@?1??f@@YAXXZ@QEBAAEAHXZ@4HA") == 1);
     }
 }
 
-TEST_CASE("WP-69: a static of another lambda of the function is refused while one of its lambdas is inlined unrecorded") {
-    // d6's patch with its closure renamed <lambda_1> -> <lambda_7> (every spelling in the object): a lambda the old image does
-    // not have. Its static is not that of the inlined <lambda_1>, by name; but a lambda deleted or added renumbers the others,
-    // and the old <lambda_1>'s static has no record that could tell. Refused.
-    const std::string obj =
-        rewritten("d6_const_edit.patch.obj", "wp69_d6_lambda7.patch.obj", [](std::vector<std::byte>& b) { replace_text(b, "<lambda_1>", "<lambda_7>"); });
-    const Case c("d6_const_edit", std::string(), std::string(), obj);
-    CAPTURE(c.errors());
-    const std::string x7 = "?x@?1???R<lambda_7>@?1??f@@YAXXZ@QEBAAEAHXZ@4HA";
-    CHECK(c.norecord_refusals(x7) == 1);
-    REQUIRE(c.plan_errors.size() == 1);
-    CHECK(contains(c.plan_errors[0].message, "another lambda of 'f'"));
-    CHECK(contains(c.plan_errors[0].message, "<lambda_1>"));
-}
-
-TEST_CASE("WP-69: a kept call operator records its lambda's statics, so nothing changes with /OPT:NOREF") {
-    SUBCASE("d6 /OPT:NOREF: x bound to the record in the kept call operator, as on main") {
-        const Case c("d6_const_edit", "d6_const_edit.noref");
-        CAPTURE(c.errors());
-        CHECK(c.accepted());
-        const SymbolDecision& d = c.decision(kX);
-        CHECK(d.decision == DecisionKind::BindOldData);
-        CHECK(d.old_address.rva == 0x3000);
+TEST_CASE("WP-69: a kept call operator records its lambda's statics (/OPT:NOREF)") {
+    SUBCASE("d6, p1 /OPT:NOREF: x bound to the record in the kept call operator, as on main") {
+        for (const char* name : {"d6_const_edit", "p1_get_wrapper_edit"}) {
+            CAPTURE(name);
+            const Case c(name, std::string(name) + ".noref");
+            CAPTURE(c.errors());
+            CHECK(c.accepted());
+            CHECK(c.norecord_refusals() == 0);
+            const std::string x = std::string(name) == "d6_const_edit" ? kX : "?x@?1???R<lambda_1>@?1??get@@YAAEAHXZ@QEBAAEAHXZ@4HA";
+            CHECK(c.decision(x).decision == DecisionKind::BindOldData);
+            CHECK(c.decision(x).old_address.rva == 0x3000);
+        }
     }
     SUBCASE("n1 /OPT:NOREF: the kept call operator records no x: new, as on main (no over-refusal)") {
         const Case c("n1_new_static", "n1_new_static.noref");
@@ -339,6 +370,52 @@ TEST_CASE("WP-69: a kept call operator records its lambda's statics, so nothing 
         CHECK(c.accepted());
         check_new(c, kX);
         CHECK(c.norecord_refusals() == 0);
+    }
+    SUBCASE("k1 /OPT:NOREF: the new lambda's static is refused even so (its closure has no old call operator)") {
+        const Case c("k1_new_lambda", "k1_new_lambda.noref");
+        CAPTURE(c.errors());
+        CHECK(c.norecord_refusals("?y@?1???R<lambda_2>@?1??f@@YAXXZ@QEBAAEAHXZ@4HA") == 1);
+        CHECK(c.decision(kX).decision == DecisionKind::BindOldData);  // the old lambda's x keeps its record
+    }
+    SUBCASE("w1 /OPT:NOREF: the generic lambda's x is refused by WP-52's reset rule, as on main (not WP-69's)") {
+        const Case c("w1_generic_edit", "w1_generic_edit.noref");
+        CAPTURE(c.errors());
+        CHECK_FALSE(c.accepted());
+        CHECK(c.norecord_refusals() == 0);
+    }
+    // q1 /OPT:NOREF with the patch's inner static renamed x -> w (a static new to the inner lambda): both call operators are
+    // kept, so w is new; with the outer one taken away (its procedure's name rewritten so that it is no call operator), w is
+    // refused for the call operator of the lambda it is nested in.
+    const char* const inner_w = "?w@?1???R<lambda_1>@?1???R1?1??f@@YAXXZ@QEBAAEAHXZ@QEBAAEAHXZ@4HA";
+    const std::string obj = rewritten("q1_nested_const_edit.patch.obj", "wp69_q1_w.patch.obj",
+                                      [](std::vector<std::byte>& b) { replace_text(b, "?x@?1???R<lambda_1>@?1???R1", "?w@?1???R<lambda_1>@?1???R1"); });
+    SUBCASE("q1 /OPT:NOREF, a static new to the inner lambda: both call operators kept, new") {
+        const Case c("q1_nested_const_edit", "q1_nested_const_edit.noref", std::string(), obj);
+        CAPTURE(c.errors());
+        CHECK(c.norecord_refusals() == 0);
+        check_new(c, inner_w);
+    }
+    SUBCASE("q1 /OPT:NOREF without the outer call operator's procedure: refused for the lambda it is nested in") {
+        const std::string pdb = rewritten("q1_nested_const_edit.noref.pdb", "wp69_q1_noouter.pdb", [](std::vector<std::byte>& b) {
+            // The outer call operator's record names "`f'::`2'::<lambda_1>::operator()" (NUL-terminated); the inner one's name
+            // contains it followed by a quote. Only the procedure records' names are rewritten (the globals' S_LPROCREF too).
+            const std::string from = std::string("`f'::`2'::<lambda_1>::operator()") + '\0';
+            const std::string to = std::string("`f'::`2'::<lambda_1>::operatoX()") + '\0';
+            const std::vector<std::size_t> at = find_all(b, std::vector<int>(from.begin(), from.end()));
+            REQUIRE(!at.empty());
+            for (const std::size_t k : at) {
+                REQUIRE(k > 0);
+                if (static_cast<char>(b[k - 1]) == '`') {
+                    continue;  // (part of the inner name)
+                }
+                for (std::size_t j = 0; j < to.size(); ++j) {
+                    b[k + j] = static_cast<std::byte>(to[j]);
+                }
+            }
+        });
+        const Case c("q1_nested_const_edit", "q1_nested_const_edit.noref", pdb, obj);
+        CAPTURE(c.errors());
+        check_refused(c, inner_w, "the lambda it is nested in");
     }
 }
 
@@ -363,27 +440,7 @@ TEST_CASE("WP-69: shapes WP-69 does not act on are decided as on main") {
     }
 }
 
-TEST_CASE("WP-69: what cannot be read is refused; a compiland that is not cl's is left alone") {
-    SUBCASE("the S_INLINEES entry names an id that cannot be resolved") {
-        const std::string pdb = rewritten("d6_const_edit.pdb", "wp69_d6_badid.pdb", [](std::vector<std::byte>& b) {
-            const std::size_t at = inlinees_record(b);
-            b[at + 8] = static_cast<std::byte>(0xF0);  // the id: 0x7FF0 (no such IPI record)
-            b[at + 9] = static_cast<std::byte>(0x7F);
-        });
-        const Case c("d6_const_edit", std::string(), pdb);
-        CAPTURE(c.errors());
-        CHECK(c.norecord_refusals(kX) == 1);
-        REQUIRE(c.plan_errors.size() == 1);
-        CHECK(contains(c.plan_errors[0].message, "cannot be told"));
-    }
-    SUBCASE("an S_INLINEES record shorter than its count") {
-        const std::string pdb = rewritten("d6_const_edit.pdb", "wp69_d6_count.pdb", [](std::vector<std::byte>& b) {
-            b[inlinees_record(b) + 4] = static_cast<std::byte>(0x05);  // count 5 in a record with room for one
-        });
-        const Case c("d6_const_edit", std::string(), pdb);
-        CAPTURE(c.errors());
-        CHECK(c.norecord_refusals(kX) == 1);
-    }
+TEST_CASE("WP-69: only a compiland that is provably clang-cl's is left alone") {
     SUBCASE("the old compiland's S_COMPILE3 names clang: WP-69 does not run (x new, as on main)") {
         const std::string pdb = rewritten("d6_const_edit.pdb", "wp69_d6_clang.pdb", [](std::vector<std::byte>& b) {
             replace_text(b, "Microsoft (R) Optimizing Compiler", "clang version 18.1.3 (WP-69 test)");
@@ -393,5 +450,19 @@ TEST_CASE("WP-69: what cannot be read is refused; a compiland that is not cl's i
         CHECK(c.accepted());
         check_new(c, kX);
         CHECK(c.norecord_refusals() == 0);
+    }
+    SUBCASE("no S_COMPILE3 at all (the records turned into S_SKIP): refused") {
+        const std::string pdb = rewritten("d6_const_edit.pdb", "wp69_d6_nocompile3.pdb", [](std::vector<std::byte>& b) {
+            // S_COMPILE3 of cl 19.44 for x64: the kind, the flags (any), machine 0xD0, front end 19.44.
+            const std::vector<std::size_t> at = find_all(b, {0x3C, 0x11, -1, -1, -1, -1, 0xD0, 0x00, 0x13, 0x00, 0x2C, 0x00});
+            REQUIRE(!at.empty());
+            for (const std::size_t k : at) {
+                b[k] = static_cast<std::byte>(0x07);  // S_SKIP
+                b[k + 1] = static_cast<std::byte>(0x00);
+            }
+        });
+        const Case c("d6_const_edit", std::string(), pdb);
+        CAPTURE(c.errors());
+        check_refused(c, kX, "without an S_COMPILE3 record");
     }
 }

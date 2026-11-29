@@ -3,8 +3,8 @@
 #   constant-initialised; `zcount`, zero-initialised). Under cl the old PDB records neither static anywhere: the inlined call
 #   operator left no S_INLINESITE, only an S_INLINEES entry in its caller, and /OPT:REF dropped the out-of-line call operator
 #   that held the record (the probe of docs/wp/WP-69.md, WP-66's d6). Until WP-69 the patch's statics were decided new and the
-#   reload reset them silently (count back to 400001, zero to 410001). Now, under cl, a lambda's static that would be new while
-#   its closure was inlined and no call operator of it is kept is refused (CML3207, WP69-NORECORD), in both steps:
+#   reload reset them silently (count back to 400001, zero to 410001). Now a lambda's static that would be new is refused
+#   (CML3207, WP69-NORECORD) unless the old compiland is clang-cl's or keeps its call operator; under cl, in both steps:
 #   - step_1 edits nr_step() (c += 2): the d6 shape;
 #   - mark_3 edits nr_mark() only: refused as well (the accepted over-refusal; nothing in the image says which static the
 #     address the inlined code uses is).

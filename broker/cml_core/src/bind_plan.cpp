@@ -580,11 +580,11 @@ private:
     // record's live object, which a new static would reset. `top_function_of`: the outermost function of a static of the
     // patch, as a canonical display name ("o2_nest_step"); nullopt when it cannot be read (then any procedure counts).
     void refuse_reset_statics();
-    // WP-69 (R-80, ADR-0049): under cl, a lambda's static decided new (no record of it anywhere) while a lambda of its function
-    // (its own, one enclosing it, or another one) was inlined into an old procedure of the compiland with no call operator kept
-    // is refused (CML3207): cl with /OPT:REF records a constant-initialised static of such inlined code nowhere (the probe of
-    // docs/wp/WP-69.md), so the running object may exist with no record, and a new static would reset it. A static truly new to
-    // the edit is refused with it (accepted).
+    // WP-69 (R-80, ADR-0049; fail closed since review round 1): a lambda's static decided new (no record of it anywhere) is
+    // refused (CML3207) unless the old compiland is provably clang-cl's, or keeps a procedure of the static's own call operator
+    // and of every enclosing lambda's: cl with /OPT:REF records a constant-initialised static of an inlined lambda nowhere (the
+    // probe of docs/wp/WP-69.md), so the running object may exist with no record, and a new static would reset it. A static
+    // truly new to such a lambda is refused with it (accepted).
     void refuse_unrecorded_closure_statics();
     std::size_t wp69_refused_ = 0;
     std::optional<std::string> top_function_of(std::uint32_t pos);
@@ -6138,24 +6138,52 @@ void Planner::refuse_reset_statics() {
     }
 }
 
-// WP-69 (R-80, ADR-0049). cl /O2 inlines a lambda whose call operator only returns its static's address without an
-// S_INLINESITE: the caller lists the call operator in its S_INLINEES record and nothing else. With /OPT:REF the out-of-line
-// call operator is dropped with the only record of the static (constant or zero initialiser: no guard, no initialisation
-// code). The static still lives in the compiland's .data or .bss and the caller's code uses its address, but no record, public
-// or global names it, and nothing else in the image says which static that address is (a renamed static leaves the same
-// traces: the probe of docs/wp/WP-69.md, WP-66's d6 and its variants, cl 19.44 and 19.52). It cannot be bound, and as a new
-// static the patch would reset it. So, under cl (the old compiland's S_COMPILE3), a lambda's function-local static that is new
-// here is refused (CML3207) while a lambda of its outermost function was inlined into an old procedure of the compiland (an
-// inline site, or an S_INLINEES entry) and no procedure of that lambda's call operator is kept:
-//   * its own lambda: the running object may exist without a record;
-//   * another lambda of the function: a lambda deleted or added renumbers the others, and the static may be that lambda's.
-// A kept call operator (/OPT:NOREF, or a call that was not inlined) records every static of its lambda (every NOREF image of
-// the probe), so with every inlined lambda of the function kept nothing is refused. Inlinees and call operators that cannot be
-// read count as inlined and not kept (when in doubt, refuse). A static truly new to the edit in an inlined lambda is refused with
-// the rest: the accepted over-refusal. clang-cl records every static of inlined code in the caller (WP-51, WP-53): nothing here
-// runs for a compiland that is not cl's.
+// WP-69 (R-80, ADR-0049; review round 1: fail closed). cl /O2 inlines a lambda whose call operator only returns its static's
+// address without an S_INLINESITE (only an S_INLINEES entry in its caller), and /OPT:REF drops the out-of-line call operator
+// with the only record of the static: the old image then names the static nowhere, and nothing in it says which static the
+// address the caller uses is (a renamed static leaves the same image: the probe of docs/wp/WP-69.md, cl 19.44 and 19.52).
+// Positive evidence of the inlining cannot be relied on (a wrapper that was dropped as well, /GL, /Zo-, versions nobody
+// probed), so the rule is inverted: a function-local static of a lambda (its own function, or a function it is nested in, is
+// a closure's call operator, generic ones included) that would be new is refused (CML3207) unless
+//   (a) the old compiland is provably clang-cl's (its S_COMPILE3 is readable and names clang): clang records every static of
+//       inlined code in the caller (WP-51, WP-53), and nothing changes there; or
+//   (b) the old compiland keeps a procedure of the static's own call operator and of the call operator of every lambda it is
+//       nested in, matched by the closure's unique name with its name back-references written out (resolved_qualified_name,
+//       the static's side by local_scope_key: the one form both sides are compared in). A kept call operator records every
+//       static of its lambda (every /OPT:NOREF image of the probe), so a name it does not record is new.
+// Everything else refuses: cl, an unknown compiler, no S_COMPILE3, a call operator template (generic lambda: no exemption is
+// read for it), a static of a function nested in a lambda that is not a call operator, a scope that cannot be read. Accepted
+// over-refusal: under cl with /OPT:REF, a static truly new to a lambda whose call operator was dropped, and a new lambda's
+// static whenever its closure is new to the edit.
+namespace {
+
+// The positions in a resolved function-local scope (local_scope_key's `rest`) where a closure's call operator begins:
+// "??R<lambda_" (the closure's name follows "??R"). `generic`: a call operator template of a closure ("??$?R", then its
+// template arguments, then the closure) is in the scope.
+std::vector<std::size_t> closure_operators(std::string_view rest, bool& generic) {
+    std::vector<std::size_t> out;
+    generic = false;
+    for (std::size_t p = rest.find("??R<lambda_"); p != std::string_view::npos; p = rest.find("??R<lambda_", p + 1)) {
+        out.push_back(p);
+    }
+    for (std::size_t p = rest.find("??$?R"); p != std::string_view::npos; p = rest.find("??$?R", p + 1)) {
+        if (rest.find("<lambda_", p) != std::string_view::npos) {
+            generic = true;
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
 void Planner::refuse_unrecorded_closure_statics() {
-    std::vector<std::uint32_t> candidates;
+    struct Candidate {
+        std::uint32_t pos = 0;
+        std::optional<LocalScopeKey> key;  // the static's scope with its back-references written out
+        std::vector<std::size_t> ops;      // where closures' call operators begin in key->rest (innermost first)
+        bool generic = false;
+    };
+    std::vector<Candidate> candidates;
     for (std::uint32_t pos = 0; pos < syms_.size(); ++pos) {
         const Sym& s = syms_[pos];
         if (!s.defined || s.dec.type != SymbolType::Data || !s.decided || s.dec.decision != DecisionKind::PatchNewData || s.diagnosed || s.name.size() < 2 ||
@@ -6165,138 +6193,100 @@ void Planner::refuse_unrecorded_closure_statics() {
         if (s.dec.section != 0 && secs_[s.dec.section - 1].tls) {
             continue;  // a new thread_local is WP-24's (CML3400)
         }
-        if (call_operator_scope(s.name).empty()) {
-            continue;  // not a lambda's static
+        const std::size_t at = s.name.find('@');
+        if (at == std::string::npos || block_prefix_length(std::string_view(s.name).substr(at + 1)) == 0) {
+            continue;  // not function-local
         }
-        candidates.push_back(pos);
+        Candidate c;
+        c.pos = pos;
+        c.key = local_scope_key(s.name, false);
+        if (c.key) {
+            c.ops = closure_operators(c.key->rest, c.generic);
+            if (c.ops.empty() && !c.generic) {
+                continue;  // no lambda in its scope: not a lambda's static
+            }
+        } else {
+            // (A scope local_scope_key cannot read: a generic lambda's `??$?R<template arguments><closure>` among others.)
+            const std::size_t t = s.name.find("??$?R");
+            c.generic = t != std::string::npos && s.name.find("<lambda_", t) != std::string::npos;
+            if (!c.generic && s.name.find("?R<lambda_") == std::string::npos) {
+                continue;  // no lambda written in it
+            }
+        }
+        candidates.push_back(std::move(c));
     }
     if (candidates.empty()) {
         return;
     }
-    if (ci_ >= pdb_.compiland_count() || !pdb_.compiland(ci_).has_compile3) {
-        return;  // (no S_COMPILE3: no compiler can be told; cl and clang-cl both write one)
-    }
-    const std::string version(pdb_.compiland(ci_).compile.version);
-    if (version.find("Microsoft") == std::string::npos || version.find("clang") != std::string::npos) {
-        return;  // not cl's
-    }
-    if (!ensure_compiland_symbols()) {
+    // (a) clang-cl, provably.
+    const bool has_compile3 = ci_ < pdb_.compiland_count() && pdb_.compiland(ci_).has_compile3;
+    const std::string version = has_compile3 ? std::string(pdb_.compiland(ci_).compile.version) : std::string();
+    if (has_compile3 && version.find("clang") != std::string::npos) {
         return;
     }
-    // Every procedure of the compiland, read in one walk: the closures whose call operators it inlined (sites at any depth, and
-    // its S_INLINEES list), and the closure whose call operator it is.
-    std::vector<std::uint32_t> procs;
-    std::vector<pdb::SymbolView> views;
-    for (std::uint32_t i = 0; i < comp_syms_.size(); ++i) {
-        if (pdb::is_proc_kind(comp_syms_[i].kind)) {
-            procs.push_back(i);
-            views.push_back(comp_syms_[i]);
-        }
+    const std::string compiler = !has_compile3 ? "a compiland without an S_COMPILE3 record" : "'" + version + "'";
+    if (!ensure_compiland_symbols()) {
+        return;  // (fatal: the plan fails)
     }
-    struct Inlined {
-        ClosureId id;
-        std::string top;    // the closure's outermost function ("f"); empty when it cannot be read
-        std::string where;  // the procedure, for the message
-        bool kept = false;  // a procedure of its call operator is kept
-    };
-    std::vector<Inlined> inlined;
+    // The call operators the old compiland keeps, by their closure (closure_of: the class of the procedure's signature).
     std::vector<ClosureId> kept;
-    std::string unreadable;  // a procedure whose inlinees cannot all be read
-    Result<std::vector<pdb::PdbIndex::ProcInlinees>> sites = std::vector<pdb::PdbIndex::ProcInlinees>();
-    if (!views.empty()) {
-        sites = pdb_.procs_inlinees(views);
-    }
-    if (!sites) {
-        unreadable = "the compiland's inline sites (" + sites.error().message + ")";
-    }
-    for (std::size_t k = 0; k < procs.size(); ++k) {
-        const pdb::SymbolView& proc = comp_syms_[procs[k]];
-        if (last_component(proc.name) == "operator()") {
-            pdb::SymbolView probe = proc;
-            probe.parent_proc = procs[k];  // (closure_of reads the record's enclosing procedure: here the procedure itself)
-            const ClosureId own = closure_of(probe);
-            if (own.known && !own.tail.empty()) {
-                kept.push_back(own);
-            }
-        }
-        if (!sites) {
+    std::vector<std::uint32_t> procs;
+    for (std::uint32_t i = 0; i < comp_syms_.size(); ++i) {
+        const pdb::SymbolView& proc = comp_syms_[i];
+        if (!pdb::is_proc_kind(proc.kind)) {
             continue;
         }
-        const pdb::PdbIndex::ProcInlinees& pi = (*sites)[k];
-        if (unreadable.empty() && (!pi.complete || !pi.listed_readable)) {
-            unreadable = std::string(proc.name) + " (" + (!pi.complete ? "more inlinees than are read" : "its S_INLINEES list is cut short") + ")";
+        procs.push_back(i);
+        if (last_component(proc.name).compare(0, 10, "operator()") != 0) {
+            continue;
         }
-        // (cl writes no S_INLINESITE where the inlined call operator only returned its static's address, the probe's d6, but
-        // lists the call operator among the procedure's inlinees.)
-        for (const std::vector<pdb::PdbIndex::Inlinee>* list : {&pi.inlinees, &pi.listed}) {
-            for (const pdb::PdbIndex::Inlinee& e : *list) {
-                if (!e.readable) {
-                    if (unreadable.empty()) {
-                        unreadable = std::string(proc.name) + " (an inlinee cannot be read: " + e.why + ")";
-                    }
-                    continue;
-                }
-                std::optional<ClosureId> closure = closure_of_inlinee(e);
-                if (!closure) {
-                    continue;
-                }
-                const std::string& op = closure_operator_name(closure->key ? *closure->key : closure->tail);
-                Inlined in;
-                in.top = op.empty() || op[0] == '?' ? std::string() : top_of(op);
-                in.where = std::string(proc.name) + " (rva " + hex(proc.rva) + (list == &pi.listed ? ", listed in its S_INLINEES" : ", an inline site") + ")";
-                in.id = std::move(*closure);
-                inlined.push_back(std::move(in));
-            }
+        pdb::SymbolView probe = proc;
+        probe.parent_proc = i;  // (closure_of reads the record's enclosing procedure: here the procedure itself)
+        const ClosureId id = closure_of(probe);
+        if (id.known && id.tail.compare(0, 8, "<lambda_") == 0) {
+            kept.push_back(id);
         }
     }
-    const auto same_closure = [](const ClosureId& a, const ClosureId& b) { return a.key && b.key ? *a.key == *b.key : a.tail == b.tail; };
-    for (Inlined& in : inlined) {
-        in.kept = std::any_of(kept.begin(), kept.end(), [&](const ClosureId& k) { return same_closure(in.id, k); });
-    }
-    for (const std::uint32_t pos : candidates) {
-        Sym& s = syms_[pos];
-        const std::string scope = own_closure_scope(s);
-        const std::optional<std::string> key = own_closure_key(s);
-        const std::optional<std::string> top = top_function_of(pos);
-        const Inlined* own = nullptr;        // the static's own lambda, inlined with no call operator kept
-        const Inlined* other = nullptr;      // another lambda of its function, inlined with no call operator kept
-        const Inlined* enclosing = nullptr;  // ... one that encloses the static's lambda (the probe's q1: cl lists only the outer one)
-        for (const Inlined& in : inlined) {
-            if (in.kept) {
-                continue;
-            }
-            if (closure_begins(scope, key, in.id.tail, in.id.key)) {
-                own = own != nullptr ? own : &in;
-            } else if (!top || in.top.empty() || in.top == *top) {
-                other = other != nullptr ? other : &in;
-                const bool encloses = key && in.id.key ? key->find("??R" + *in.id.key) != std::string::npos : scope.find("??R" + in.id.tail) != std::string::npos;
-                enclosing = enclosing == nullptr && encloses ? &in : enclosing;
-            }
-        }
-        CML_LOG(Trace, "WP69-NORECORD static=%s closure=%s function='%s' own-inlined='%s' other-inlined='%s' unreadable='%s'", s.name.c_str(), scope.c_str(),
-                top ? top->c_str() : "(unknown)", own != nullptr ? own->where.c_str() : "", other != nullptr ? (other->id.tail + " in " + other->where).c_str() : "",
-                unreadable.c_str());
+    const auto kept_key = [&](std::string_view rest_at) {
+        return std::any_of(kept.begin(), kept.end(), [&](const ClosureId& k) { return k.key && !k.key->empty() && starts_with(rest_at, *k.key); });
+    };
+    for (const Candidate& c : candidates) {
+        Sym& s = syms_[c.pos];
         std::string why;
-        if (own != nullptr) {
-            why = "the call operator of its lambda was inlined into " + own->where + " in compiland " + std::to_string(ci_) + ", and no procedure of it is kept there";
-        } else if (enclosing != nullptr) {
-            why = "its lambda lies in the lambda " + enclosing->id.tail + ", whose call operator was inlined into " + enclosing->where + " in compiland " +
-                  std::to_string(ci_) + " with no procedure of it kept (cl lists only the outer call operator there, the inner one's code inlined with it)";
-        } else if (other != nullptr) {
-            why = "the call operator of another lambda of '" + (top ? *top : std::string("its function")) + "' (" + other->id.tail + ") was inlined into " + other->where +
-                  " in compiland " + std::to_string(ci_) + " with no procedure of it kept, and this static may be that lambda's (a lambda deleted or added renumbers the others)";
-        } else if (!unreadable.empty()) {
-            why = "whether a lambda of its function was inlined cannot be told: " + unreadable;
+        if (c.generic) {
+            why = "its lambda's call operator is a template (a generic lambda), for which no kept procedure is read";
+        } else if (!c.key) {
+            why = "its scope cannot be read";
+        } else if (c.ops.front() != 0) {
+            why = "its function, nested in a lambda, is not a lambda's call operator";
         } else {
-            continue;  // every inlined lambda of its function keeps its call operator, which records its statics: new
+            // Its own closure (rule (d)'s pairing applied, as the closure step compares them), then every enclosing one.
+            const std::string scope = own_closure_scope(s);
+            const std::optional<std::string> own_key = own_closure_key(s);
+            const bool own = std::any_of(kept.begin(), kept.end(), [&](const ClosureId& k) { return closure_begins(scope, own_key, k.tail, k.key); });
+            if (!own) {
+                why = "the old compiland keeps no procedure of its lambda's call operator (" + scope.substr(0, scope.find('@')) + ")";
+            }
+            for (std::size_t j = 1; why.empty() && j < c.ops.size(); ++j) {
+                const std::string_view at = std::string_view(c.key->rest).substr(c.ops[j] + 3);
+                if (!kept_key(at)) {
+                    why = "the old compiland keeps no procedure of the call operator of the lambda it is nested in (" + std::string(at.substr(0, at.find('@'))) + ")";
+                }
+            }
+        }
+        CML_LOG(Trace, "WP69-NORECORD static=%s compiler=%s lambdas=%zu generic=%d kept-call-operators=%zu: %s", s.name.c_str(), compiler.c_str(), c.ops.size(),
+                c.generic ? 1 : 0, kept.size(), why.empty() ? "every call operator kept: new" : why.c_str());
+        if (why.empty()) {
+            continue;  // (b): a kept call operator records its lambda's statics, and none of them is this one
         }
         ++wp69_refused_;
         CML_LOG(Info, "WP69-NORECORD static=%s refused: %s", s.name.c_str(), why.c_str());
         error(diag::kAmbiguousStatic,
-              "static data " + describe(s) + " in " + in_.object_name + " would be new in the patch, but " + why +
-                  ": cl records the static of an inlined lambda that needs no initialisation code (a constant or zero initialiser) nowhere once /OPT:REF "
-                  "drops the call operator, so the running object may exist without a record, and a new static would reset it",
-              "Link with /OPT:NOREF (a kept call operator records its statics), hot-restart, or rename the static if it really is new.");
+              "static data " + describe(s) + " in " + in_.object_name + " would be new in the patch, but compiland " + std::to_string(ci_) + " (" + compiler +
+                  ", not clang-cl) holds no record of it and " + why +
+                  ": cl records the static of an inlined lambda that needs no initialisation code (a constant or zero initialiser) only in the call operator's own "
+                  "procedure, which /OPT:REF drops, so the running object may exist without a record, and a new static would reset it",
+              "Link with /OPT:NOREF (chameleon_enable does; a kept call operator records its statics), hot-restart, or rename the static if it really is new.");
         s.diagnosed = true;
     }
     if (wp69_refused_ != 0) {

@@ -498,6 +498,9 @@ std::string call_operator_symbol(int n, const std::string& function = "?1??f@@YA
 }
 
 struct LambdaWorld {
+    // (WP-69: `compiler`, the S_COMPILE3 version of the old compiland; a lambda's new static is refused unless it is clang's or
+    // its call operator has an old procedure.)
+    explicit LambdaWorld(const std::string& compiler = "Test Compiler 19.44") : w(compiler) {}
     SynthWorld w;
     Types types;
     // An old lambda of `function` whose operator() holds `sname` at data offset `at` and its guard right after.
@@ -630,7 +633,8 @@ TEST_CASE("lambda statics: a changed set of lambdas is ambiguous (CML3207), not 
 }
 
 TEST_CASE("lambda statics: lambdas of a function that had no such static are new; other functions' statics are not touched") {
-    LambdaWorld lw;
+    // The old compiland is clang-cl's (WP-69: under any other compiler the new lambdas' statics are refused, below).
+    LambdaWorld lw("clang version 18.1.3");
     lw.lambda(1, 0x60, 0x20);
     lw.lambda(2, 0x70, 0x30);
     lw.open();
@@ -657,6 +661,37 @@ TEST_CASE("lambda statics: lambdas of a function that had no such static are new
         CHECK(contains(s.reason, "no lambda of that function"));
     }
     CHECK(r->new_globals.size() == 2);
+}
+
+TEST_CASE("WP-69: the same plan with an old compiland that is not provably clang-cl's: g's new lambdas' statics are refused") {
+    // g's lambdas have no call operator in the old compiland, so nothing proves that their statics have no unrecorded live
+    // object there (cl with /OPT:REF records them nowhere); f's lambdas, whose call operators are kept, are paired as before.
+    LambdaWorld lw;
+    lw.lambda(1, 0x60, 0x20);
+    lw.lambda(2, 0x70, 0x30);
+    lw.open();
+    const std::string in_g = "?1??g@@YAXXZ@";
+    SynthObj o;
+    const std::uint32_t d = o.section(".data", kData, 0x60);
+    o.symbol(static_in_lambda("sname", 1), 0x20, static_cast<std::int32_t>(d), false, false);
+    o.symbol(static_in_lambda("$TSS0", 1), 0x28, static_cast<std::int32_t>(d), false, false);
+    o.symbol(static_in_lambda("sname", 2), 0x30, static_cast<std::int32_t>(d), false, false);
+    o.symbol(static_in_lambda("$TSS0", 2), 0x38, static_cast<std::int32_t>(d), false, false);
+    o.symbol(static_in_lambda("sname", 1, in_g), 0x40, static_cast<std::int32_t>(d), false, false);
+    o.symbol(static_in_lambda("sname", 2, in_g), 0x50, static_cast<std::int32_t>(d), false, false);
+    Built b = o.build();
+    std::vector<cml::Diag> errors;
+    BindPlan partial;
+    auto r = plan_bind(lw.w.input(b), &errors, &partial);
+    REQUIRE_FALSE(r.has_value());
+    REQUIRE(errors.size() == 2);
+    for (const cml::Diag& e : errors) {
+        CHECK(e.id() == "CML3207");
+        CHECK(contains(e.message, "g::<lambda_"));
+        CHECK(contains(e.message, "keeps no procedure of its lambda's call operator"));
+    }
+    CHECK(decision(partial, static_in_lambda("sname", 1)).old_address.rva == 0x3020);
+    CHECK(decision(partial, static_in_lambda("sname", 2)).old_address.rva == 0x3030);
 }
 
 TEST_CASE("lambda statics: without type records the planner does what it did before WP-37") {

@@ -173,6 +173,12 @@ Result<std::vector<PdbIndex::ProcInlinees>> PdbIndex::procs_inlinees(const std::
             }
             continue;
         }
+        if (k == cv::S_INLINEES && !scopes.empty() && scopes.back().owner != kNone && !scopes.back().root) {
+            // (Review of 14a7e81) cl writes S_INLINEES directly in the procedure; one in a scope below it is not read, and the
+            // list is not complete.
+            out[scopes.back().owner].listed_readable = false;
+            continue;
+        }
         if (k == cv::S_INLINEES && !scopes.empty() && scopes.back().owner != kNone && scopes.back().root) {
             // WP-69: count u32, then `count` inlinee ids (an array of invocation counts may follow). Read where it lies
             // directly in a wanted procedure.
