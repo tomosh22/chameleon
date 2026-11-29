@@ -1918,3 +1918,14 @@ evidence) waits until R-76/R-80 show which over-refusals remain. Rules as in ADR
     An optional (c), "f had no lambdas at all", is allowed only if it is sound by construction.
   - Accepted over-refusal: a truly new static of a lambda whose call operator /OPT:REF dropped.
   - The helper shape (h1, h2) is filed as R-81.
+
+### Wave 17 paused (user request, 2026-11-29)
+
+- **WP-68 (#105) merged** as 759f30e.
+- **Open PRs:**
+  - **WP-70 (#103):** converged at 14cd348. After the merge of WP-68, ruled to split cl's position gate: binding needs the full gate; refusal rules need only cl and readable sites. That change needs a high delta review and a full ci, corpus and fuzz run.
+  - **WP-69 (#104):** round 4 (ScopeChainReader grammar, clang command-line edge cases, /B) plus the merge of main. It then needs a final delta read and a full CI run.
+  - **WP-71 (#106):** round 3 (unjudged pairings are violations) plus the merge of main, dropping R-76(1) from the known list. It then needs a final delta read and a fuzz run.
+- **The agents stopped after their current step.** Each PR's head may or may not hold that step: check the branch against the agent's last report.
+- **Probe branches to delete:** spike/wp70-r1, spike/wp69-d.
+- **Roadmap items added in wave 17:** R-81..R-86.
