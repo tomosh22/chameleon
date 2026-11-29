@@ -1929,3 +1929,8 @@ evidence) waits until R-76/R-80 show which over-refusals remain. Rules as in ADR
 - **The agents stopped after their current step.** Each PR's head may or may not hold that step: check the branch against the agent's last report.
 - **Probe branches to delete:** spike/wp70-r1, spike/wp69-d.
 - **Roadmap items added in wave 17:** R-81..R-86.
+- **Heads at the pause** (each pushed after its Linux tests passed; none has a corpus or fuzz run yet):
+  - **WP-70 #103 at ac412e8:** merge of main plus the gate split. Next: a high delta review of 88067b4..ac412e8, then ci, corpus and fuzz.
+  - **WP-69 #104 at 26b5010:** round 4 plus the merge of main. lambda_scope() now reuses BackrefReader's grammar. Next: a final delta read of 9ad84e7..26b5010, then ci, corpus and fuzz.
+  - **WP-71 #106 at a9d7d92:** round 3 plus the merge of main, with R-76(1) dropped from the known list (the k12 seed now plans clean). Next: a final delta read of d5bf53f..a9d7d92 and a fuzz run (its 10-minute mutation runs were skipped).
+  - Merge order once all are green: WP-70, WP-69 and WP-71 overlap only through main, so each later one merges main and re-runs CI.
