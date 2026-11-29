@@ -833,6 +833,9 @@ private:
         // The closures whose code it inlined (unique names without ".?AV" and the unit's discriminator: how a static's
         // decorated scope spells its closure after "??R").
         std::vector<std::string> closure_tails;
+        // WP-70 (R-77 item 3): each tail's key, resolved on the unique name as recorded (the discriminator dropped afterwards, as
+        // closure_of and closure_of_inlinee do); nullopt where it cannot be resolved. Parallel to closure_tails.
+        std::vector<std::optional<std::string>> closure_keys;
         // WP-60 (R-57): every other inlinee whose statics the compiler may have recorded in this procedure (InlineHelper).
         std::vector<InlineHelper> helpers;
         std::uint32_t sites = 0;
@@ -846,6 +849,8 @@ private:
     // `ask` false (WP-64): the verdict is read without counting the procedure in WP-51's summary (WP51-INLINEES), so that its
     // numbers stay those of the statics paired into their own function's procedure.
     const InlineVerdict& inline_verdict(std::uint32_t proc, bool ask = true);
+    // WP-70 (R-77 item 3): the key of `v.closure_tails[k]` resolved on the unique name as recorded (InlineVerdict::closure_keys).
+    static std::optional<std::string> closure_tail_key(const InlineVerdict& v, std::size_t k);
     void judge_inlinees(std::uint32_t proc, const Result<pdb::PdbIndex::ProcInlinees>& sites);
     // WP-55 (R-62): the verdict an earlier plan against the same image kept (PlanInput::inline_verdicts), into inline_verdicts_.
     bool cached_verdict(std::uint32_t proc);
@@ -932,10 +937,25 @@ private:
         bool known = false;     // the procedure's sites were read completely and consistently
         std::uint32_t depth = 0;
         pdb::PdbIndex::Inlinee inlinee;  // the innermost site's inlinee, resolved (depth > 0)
+        // WP-70 (R-78): every site's inlinee, outermost first (nest.back() is `inlinee`), resolved.
+        std::vector<pdb::PdbIndex::Inlinee> nest;
     };
     const RecordSite& record_site(const pdb::SymbolView& record);
     std::unordered_map<std::uint32_t, RecordSite> record_sites_;      // by symbol index
     std::set<std::uint32_t> record_sites_read_;                       // procedures read
+    std::map<std::uint32_t, pdb::PdbIndex::Inlinee> resolved_inlinees_;  // by IPI index (record_site, compiland_site_closures)
+    const pdb::PdbIndex::Inlinee& resolved_inlinee(std::uint32_t id);
+    // WP-70 (R-77 item 1): the old compiland records inline sites (all of them name their inlinee): cl compiled it with /Zo, so
+    // a procedure there without any site inlined nothing, and its records lie outside every site. Read once per plan.
+    bool compiland_records_sites();
+    int compiland_sites_ = -1;  // -1 not read yet
+    pdb::PdbIndex::CompilandSites compiland_sites_read_;
+    // WP-70 (R-77 item 2): the closure (tail and key, as closure_of_inlinee gives them) of every call operator the old compiland
+    // inlined anywhere. `compiland_site_closures_complete_` (set by the first call): the compiland records sites and every
+    // site's inlinee could be read, so a closure not in the list was inlined nowhere.
+    const std::vector<ClosureId>& compiland_site_closures();
+    std::optional<std::vector<ClosureId>> compiland_site_closures_;
+    bool compiland_site_closures_complete_ = false;
     // The record is provably its procedure's own static under cl: outside every inline site of a procedure whose sites were
     // read completely, and no public symbol other than `decorated` (the patch's name of the static) at its address (the static
     // of an external inline function is an external symbol: it has one). `why` says why not.
@@ -967,6 +987,16 @@ private:
     std::size_t wp66_own_ = 0;       // own statics whose record is proven the procedure's own by its position
     std::size_t wp66_filtered_ = 0;  // candidates of own statics dropped because they lie in an inlinee's site
     std::size_t wp66_reset_ = 0;     // new statics refused: an inlinee's site of their function records one of their name
+    std::size_t wp70_no_sites_ = 0;  // R-77: procedures without any site read as such in a compiland with sites
+    std::size_t wp70_nested_ = 0;    // R-78: lambda statics paired by the innermost site of a nest of call operators
+    std::size_t wp70_helper_ = 0;    // R-79: a kept helper's statics paired by its site, the signature from the patch's site
+    std::size_t wp70_new_lambdas_ = 0;  // R-77 item 2: patch lambdas new to the edit skipped by lambdas_visible
+    std::size_t wp70_kept_ = 0;      // R-77 item 4: candidate sets kept whole (the filter would have left only site records)
+    // WP-70 (R-79): the helper `function`'s static `sy` paired with `record` by the inline sites of the holders: under cl every
+    // record of the name in each holder lies in a site whose innermost inlinee is the function, with one signature, and the patch
+    // records the static in a site of an inlinee of that name and signature (or defines the function out of line with it).
+    // Empty: proven; otherwise why not.
+    std::string helper_by_site(const Sym& sy, const std::string& function, const std::string& identity, const std::string& base, const std::vector<std::uint32_t>& holders);
 
     std::optional<OldRef> resolve_name(Sym& sy);  // the undefined-symbol chain
 
@@ -1498,7 +1528,20 @@ std::vector<const pdb::SymbolView*> Planner::static_candidates(const std::string
                 }
                 kept.push_back(v);
             }
-            if (!kept.empty() && kept.size() != out.size()) {
+            // WP-70 (R-77 item 4): the filter is applied only when it keeps a record outside every site (one the position can prove
+            // the function's own). Left with records in sites only (an inlinee the edit deleted, whose static the patch no longer
+            // defines), the whole set stays: a record in a site is not the own static's by its place, and cutting the set would let
+            // one such record pass for the only candidate.
+            bool outside = false;
+            for (const pdb::SymbolView* v : kept) {
+                const RecordSite& s = record_site(*v);
+                outside = outside || (s.known && s.depth == 0);
+            }
+            if (!kept.empty() && kept.size() != out.size() && !outside) {
+                ++wp70_kept_;
+                CML_LOG(Trace, "WP70-FILTER-KEPT '%s' of '%s': the filter would leave %zu record(s), all in inline sites: the %zu candidates are kept", base.c_str(),
+                        encl.c_str(), kept.size(), out.size());
+            } else if (!kept.empty() && kept.size() != out.size()) {
                 wp66_filtered_ += out.size() - kept.size();
                 out = std::move(kept);
             }
@@ -1611,6 +1654,13 @@ void Planner::judge_inlinees(std::uint32_t proc, const Result<pdb::PdbIndex::Pro
                 // ".?AV<lambda_1>@?0??f@@YAXXZ@" -> "<lambda_1>@?0??f@@YAXXZ@", how a static's decorated scope spells the closure.
                 if (e.class_unique.size() > 4 && e.class_unique.compare(0, 2, ".?") == 0) {
                     v.closure_tails.push_back(e.class_unique.substr(4));
+                    std::optional<std::string> key;
+                    if (e.class_unique_raw.size() > 4) {
+                        if (const std::optional<std::string> k = resolved_qualified_name(std::string_view(e.class_unique_raw).substr(4))) {
+                            key = pdb::without_tu_discriminator(*k);
+                        }
+                    }
+                    v.closure_keys.push_back(std::move(key));
                 }
             }
         } else if (what.find("<lambda_") != std::string::npos || e.class_unique.find("<lambda_") != std::string::npos ||
@@ -1668,7 +1718,7 @@ void Planner::judge_inlinees(std::uint32_t proc, const Result<pdb::PdbIndex::Pro
         // WP-55 (R-62): kept for the next plans against this image (only a verdict whose sites could be read).
         in_.inline_verdicts->store(pdb_.id(), ci_, proc,
                                    CachedInlineVerdict{p.rva, std::string(p.name), v.risk, v.wider, v.wider_kind, v.closure_tails, v.helpers, v.sites, v.inlinees, v.closures,
-                                                       v.unreadable});
+                                                       v.unreadable, v.closure_keys});
     }
     CML_LOG(Trace, "WP51-BATCH proc=%s sites=%u inlinees=%zu closures=%zu unreadable=%zu verdict=%s", where.c_str(), sites->sites, sites->inlinees.size(), v.closures,
             v.unreadable, v.risk.empty() ? "no-closure" : "risk");
@@ -1688,6 +1738,7 @@ bool Planner::cached_verdict(std::uint32_t proc) {
     v.wider = std::move(kept->wider);
     v.wider_kind = kept->wider_kind;
     v.closure_tails = std::move(kept->closure_tails);
+    v.closure_keys = std::move(kept->closure_keys);
     v.helpers = std::move(kept->helpers);
     v.sites = kept->sites;
     v.inlinees = kept->inlinees;
@@ -1760,6 +1811,15 @@ const Planner::InlineVerdict& Planner::inline_verdict(std::uint32_t proc, bool a
                 v.inlinees, v.closures, v.unreadable, v.risk.empty() ? "no-closure" : "risk");
     }
     return v;
+}
+
+std::optional<std::string> Planner::closure_tail_key(const InlineVerdict& v, std::size_t k) {
+    if (k < v.closure_keys.size() && v.closure_keys.size() == v.closure_tails.size()) {
+        return v.closure_keys[k];
+    }
+    // (A verdict without keys: resolved on the tail, as before WP-70.)
+    const std::optional<std::string> r = k < v.closure_tails.size() ? resolved_qualified_name(v.closure_tails[k]) : std::nullopt;
+    return r ? std::optional<std::string>(pdb::without_tu_discriminator(*r)) : std::nullopt;
 }
 
 std::string Planner::own_closure_scope(const Sym& sy) const {
@@ -1894,16 +1954,23 @@ namespace {
 // WP-66 (review): the compilers the probe read (cl 19.44 and 19.52): a cl front end of at least 19.44.
 bool probed_cl_front_end(std::uint32_t major, std::uint32_t minor) noexcept { return major > 19 || (major == 19 && minor >= 44); }
 
-// "/GL" or "-GL" as an option of a recorded command line ("/GL-" turns it off).
+// "/GL" or "-GL" as an option of a recorded command line. "/GL-" turns it off, and the last of them wins, as cl reads them
+// (WP-70, R-77 item 5: a later "/GL-" was not honoured).
 bool command_has_gl(std::string_view cmd) {
+    bool on = false;
     for (std::size_t at = cmd.find("GL"); at != std::string_view::npos; at = cmd.find("GL", at + 1)) {
         const bool opt = at >= 1 && (cmd[at - 1] == '/' || cmd[at - 1] == '-') && (at < 2 || cmd[at - 2] == ' ' || cmd[at - 2] == '\t' || cmd[at - 2] == '"');
-        const bool alone = at + 2 >= cmd.size() || cmd[at + 2] == ' ' || cmd[at + 2] == '\t' || cmd[at + 2] == '"';
-        if (opt && alone) {
-            return true;
+        if (!opt) {
+            continue;
+        }
+        const auto ends = [&](std::size_t k) { return k >= cmd.size() || cmd[k] == ' ' || cmd[k] == '\t' || cmd[k] == '"'; };
+        if (ends(at + 2)) {
+            on = true;
+        } else if (cmd[at + 2] == '-' && ends(at + 3)) {
+            on = false;
         }
     }
-    return false;
+    return on;
 }
 
 }  // namespace
@@ -1918,7 +1985,15 @@ bool Planner::cl_positions() {
             const pdb::Compiland& c = pdb_.compiland(ci_);
             old_version = std::string(c.compile.version);
             const bool old_cl = old_version.find("Microsoft") != std::string::npos && old_version.find("clang") == std::string::npos;
-            const std::optional<std::string_view> cmd = c.command();
+            // (WP-70, R-77 item 5) The command line from S_ENVBLOCK, else from S_BUILDINFO, which is where cl records it.
+            std::optional<std::string> cmd;
+            if (const std::optional<std::string_view> env_cmd = c.command()) {
+                cmd = std::string(*env_cmd);
+            } else if (old_cl) {
+                if (const Result<pdb::BuildEnv> env = pdb_.build_env(ci_); env && env->command()) {
+                    cmd = std::string(*env->command());
+                }
+            }
             if (!old_cl) {
                 why = "the old compiland is not cl's";
             } else if (!probed_cl_front_end(c.compile.frontend[0], c.compile.frontend[1])) {
@@ -1980,30 +2055,83 @@ const Planner::RecordSite& Planner::record_site(const pdb::SymbolView& record) {
         const pdb::SymbolView& v = comp_syms_[records[k]];
         agree = v.name == (*statics)[k].name && v.rva == (*statics)[k].rva;
     }
-    std::map<std::uint32_t, pdb::PdbIndex::Inlinee> resolved;
+    // WP-70 (R-77 item 1): a procedure that records no site at all is read as "inlined nothing" when its compiland records sites
+    // (cl wrote them, so /Zo was on for the whole compiland), not per procedure.
+    const bool none = agree && !statics->empty() && (*statics)[0].site_none;
+    const bool none_known = none && compiland_records_sites();
     std::size_t sites = 0;
     for (std::size_t k = 0; agree && k < records.size(); ++k) {
         const pdb::ProcStatic& s = (*statics)[k];
         RecordSite site;
-        site.known = s.site_known;
-        site.depth = s.site_depth;
+        site.known = s.site_known || (s.site_none && none_known);
+        site.depth = site.known ? s.site_depth : 0;
         if (site.known && site.depth != 0) {
             ++sites;
-            auto at = resolved.find(s.site_inlinee);
-            if (at == resolved.end()) {
-                pdb::PdbIndex::Inlinee e;
-                e.id = s.site_inlinee;
-                pdb::PdbIndex::resolve_inlinee(pdb_.types(), e);
-                at = resolved.emplace(s.site_inlinee, std::move(e)).first;
+            site.inlinee = resolved_inlinee(s.site_inlinee);
+            for (const std::uint32_t id : s.site_nest) {
+                site.nest.push_back(resolved_inlinee(id));
             }
-            site.inlinee = at->second;
+            if (site.nest.size() != site.depth) {
+                site = RecordSite();  // (never: the reader fills both from the same sites)
+            }
         }
         record_sites_.emplace(records[k], std::move(site));
     }
-    CML_LOG(Trace, "WP66-SITES proc='%s' rva=%s statics=%zu in-sites=%zu %s", std::string(proc.name).c_str(), hex(proc.rva).c_str(), statics->size(), sites,
-            !agree ? "records-disagree" : (!statics->empty() && !(*statics)[0].site_known ? "sites-unreadable" : "read"));
+    if (none_known) {
+        ++wp70_no_sites_;
+    }
+    // (R-77 item 6: "no-sites" for a procedure without any site, read when its compiland records sites, not read when it does not.)
+    const char* label = !agree                                                ? "records-disagree"
+                        : none                                                ? (none_known ? "no-sites" : "no-sites compiland-without-sites")
+                        : !statics->empty() && !(*statics)[0].site_known      ? "sites-unreadable"
+                                                                              : "read";
+    CML_LOG(Trace, "WP66-SITES proc='%s' rva=%s statics=%zu in-sites=%zu %s", std::string(proc.name).c_str(), hex(proc.rva).c_str(), statics->size(), sites, label);
     const auto it = record_sites_.find(record.index);
     return it == record_sites_.end() ? unknown : it->second;
+}
+
+const pdb::PdbIndex::Inlinee& Planner::resolved_inlinee(std::uint32_t id) {
+    auto at = resolved_inlinees_.find(id);
+    if (at == resolved_inlinees_.end()) {
+        pdb::PdbIndex::Inlinee e;
+        e.id = id;
+        pdb::PdbIndex::resolve_inlinee(pdb_.types(), e);
+        at = resolved_inlinees_.emplace(id, std::move(e)).first;
+    }
+    return at->second;
+}
+
+bool Planner::compiland_records_sites() {
+    if (compiland_sites_ < 0) {
+        compiland_sites_ = 0;
+        const Result<pdb::PdbIndex::CompilandSites> s = ci_ < pdb_.compiland_count() ? pdb_.compiland_inline_sites(ci_) : Result<pdb::PdbIndex::CompilandSites>(pdb::PdbIndex::CompilandSites());
+        if (!s) {
+            CML_LOG(Trace, "WP70-COMPILAND-SITES compiland=%u unreadable: %s", ci_, s.error().message.c_str());
+        } else {
+            compiland_sites_read_ = *s;
+            compiland_sites_ = s->readable && s->sites != 0 ? 1 : 0;
+            CML_LOG(Trace, "WP70-COMPILAND-SITES compiland=%u sites=%u inlinees=%zu %s", ci_, s->sites, s->inlinees.size(),
+                    !s->readable ? "unreadable" : s->sites == 0 ? "none (no /Zo, or nothing inlined): a procedure without sites proves nothing"
+                                                                : "recorded (/Zo): a procedure without sites inlined nothing");
+        }
+    }
+    return compiland_sites_ == 1;
+}
+
+const std::vector<Planner::ClosureId>& Planner::compiland_site_closures() {
+    if (!compiland_site_closures_) {
+        compiland_site_closures_.emplace();
+        compiland_site_closures_complete_ = compiland_records_sites();
+        for (std::size_t k = 0; compiland_site_closures_complete_ && k < compiland_sites_read_.inlinees.size(); ++k) {
+            const pdb::PdbIndex::Inlinee& e = resolved_inlinee(compiland_sites_read_.inlinees[k]);
+            if (!e.readable) {
+                compiland_site_closures_complete_ = false;  // (it may be a closure's: nothing is "nowhere" then)
+            } else if (std::optional<ClosureId> c = closure_of_inlinee(e)) {
+                compiland_site_closures_->push_back(std::move(*c));
+            }
+        }
+    }
+    return *compiland_site_closures_;
 }
 
 bool Planner::own_by_position(const pdb::SymbolView& record, const std::string& decorated, std::string& why) {
@@ -2042,14 +2170,44 @@ std::optional<Planner::ClosureId> Planner::site_closure(const pdb::SymbolView& r
         why = "the inline sites of its procedure cannot be read completely";
         return std::nullopt;
     }
-    if (s.depth != 1) {
-        why = s.depth == 0 ? "it lies outside every inline site" : "it lies in " + std::to_string(s.depth) + " nested inline sites";
+    if (s.depth == 0) {
+        why = "it lies outside every inline site";
         return std::nullopt;
     }
     const pdb::PdbIndex::Inlinee& e = s.inlinee;
     std::optional<ClosureId> id = closure_of_inlinee(e);
     if (!id) {
-        why = "the inlinee of its site is not the call operator of a closure (" + (e.readable ? e.class_name + "::" + e.name : "unreadable: " + e.why) + ")";
+        why = "the inlinee of its " + std::string(s.depth > 1 ? "innermost " : "") + "site is not the call operator of a closure (" +
+              (e.readable ? e.class_name + "::" + e.name : "unreadable: " + e.why) + ")";
+        return std::nullopt;
+    }
+    // WP-70 (R-78): a nested lambda inlined all the way lies in the site of its own call operator inside the site of the call
+    // operator around it (the probe's d5, n1, n2: f > site[outer] > site[inner]). The innermost site names the record's closure,
+    // as one site does; the nest is read only where every site of it is a closure's call operator and each closure is declared in
+    // the call operator of the one around it (its resolved unique name's scope is that operator: "<lambda_1>@?1???R" + the outer
+    // closure). Anything else (a helper or a template over a closure in between) is not read.
+    for (std::size_t k = 0; k + 1 < s.nest.size(); ++k) {
+        const std::optional<ClosureId> outer = closure_of_inlinee(s.nest[k]);
+        const std::optional<ClosureId> inner = closure_of_inlinee(s.nest[k + 1]);
+        if (!outer || !inner) {
+            const pdb::PdbIndex::Inlinee& o = outer ? s.nest[k + 1] : s.nest[k];
+            why = "it lies in " + std::to_string(s.depth) + " nested inline sites, and the site of '" + (o.readable ? o.class_name + "::" + o.name : "(unreadable)") +
+                  "' among them is not the call operator of a closure";
+            return std::nullopt;
+        }
+        bool declared_in = false;
+        if (outer->key && inner->key) {
+            const std::string& in = *inner->key;
+            const std::size_t first = in.find('@');
+            // "<lambda_1>@" "?1?" (the block) "??R<outer closure>..." (the scope: the outer call operator)
+            const std::size_t block_end = first != std::string::npos && first + 1 < in.size() && in[first + 1] == '?' ? in.find('?', first + 2) : std::string::npos;
+            declared_in = block_end != std::string::npos && in.compare(block_end + 1, 3 + outer->key->size(), "??R" + *outer->key) == 0;
+        }
+        if (!declared_in) {
+            why = "it lies in " + std::to_string(s.depth) + " nested inline sites, and the closure " + inner->tail + " is not shown to be declared in the call operator of " +
+                  outer->tail + " around it (" + (inner->key && outer->key ? "the resolved unique names say otherwise" : "a unique name cannot be resolved") + ")";
+            return std::nullopt;
+        }
     }
     return id;
 }
@@ -2251,6 +2409,27 @@ bool Planner::pair_by_inline_site(const std::string& base, const std::string& en
                 break;
             }
         }
+        // WP-70 (R-78): a nested closure's call operator and its static spell the outer closure with other back-reference digits
+        // (`??R0?1??f` against `??R1?1??f`): the call operator whose resolved name is that of the closure whose site holds the
+        // record (`??R` + the closure's resolved unique name), when the static's closure was tied to that site.
+        const ClosureId* tied = nullptr;
+        for (const std::size_t c : mine[m]) {
+            if (tied == nullptr && site[c] && site[c]->key) {
+                tied = &*site[c];
+            }
+        }
+        if (op == nullptr && tied != nullptr && own_scope[m] == scope[m]) {
+            const std::string want = "??R" + *tied->key;
+            for (const auto& [pos, text] : call_operators) {
+                const std::optional<std::string> resolved = resolved_decorated_name(syms_[pos].name);
+                if (resolved && resolved->size() > want.size() && resolved->compare(0, want.size(), want) == 0) {
+                    CML_LOG(Trace, "WP70-OPERATOR static='%s': the call operator %s of closure %s, by its resolved name", sy.name.c_str(), syms_[pos].name.c_str(),
+                            tied->tail.c_str());
+                    op = &syms_[pos];
+                    break;
+                }
+            }
+        }
         if (op == nullptr) {
             return give_up("the patch defines no call operator of the closure of " + sy.name + " to compare with the old one");
         }
@@ -2278,9 +2457,11 @@ bool Planner::pair_by_inline_site(const std::string& base, const std::string& en
             }
             const RecordSite& rs = record_site(v);
             if (!rs.known) {
-                for (const std::string& tail : inline_verdict(v.parent_proc).closure_tails) {
-                    const std::optional<std::string> k = resolved_qualified_name(tail);
-                    if (of_function(tail, k ? std::optional<std::string>(pdb::without_tu_discriminator(*k)) : std::nullopt)) {
+                const InlineVerdict& host = inline_verdict(v.parent_proc);
+                for (std::size_t k = 0; k < host.closure_tails.size(); ++k) {
+                    // (WP-70, R-77 item 3: the key resolved on the unique name as recorded, as closure_of_inlinee resolves it.)
+                    const std::string& tail = host.closure_tails[k];
+                    if (of_function(tail, closure_tail_key(host, k))) {
                         return give_up("'" + std::string(comp_syms_[v.parent_proc].name) + "' inlined the lambda " + tail + " of '" + enclosing +
                                        "' and records '" + base + "' at rva " + hex(v.rva) + ", but its inline sites cannot be read completely");
                     }
@@ -2352,6 +2533,11 @@ bool Planner::pair_by_inline_site(const std::string& base, const std::string& en
         }
         note_lambda(sy, base, own_scope[m], closure);
         ++wp66_site_;
+        if (const RecordSite& rs = record_site(*rec); rs.depth > 1) {
+            ++wp70_nested_;
+            CML_LOG(Trace, "WP70-NESTED static='%s' record rva=%s: the innermost of %u nested inline sites of call operators is its closure's", sy.dec.display.c_str(),
+                    hex(rec->rva).c_str(), rs.depth);
+        }
     }
     return true;
 }
@@ -2959,6 +3145,25 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
         learn_delta(sy, record->rva);
         return true;
     }
+    if (structural && !exact_name_only && cl_positions()) {
+        // WP-70 (R-79): under cl the helper's static lies in the helper's inline site in every caller (WP-66's probe: e1, h1, e3),
+        // and the patch, which inlines the helper too, records it in its site there. The record is the static's when every record
+        // of the name in each holder lies in a site whose innermost inlinee is the function, by name and scope and by one signature,
+        // and the patch's site of the static names an inlinee of that name and signature: an overload, or the helper with a changed
+        // signature, is another function. This needs no unchanged code: the caller may be the edited function.
+        const std::string site_why = helper_by_site(sy, function, identity, base, procs);
+        if (site_why.empty()) {
+            ++wp70_helper_;
+            CML_LOG(Trace, "WP70-HELPER-SITE static='%s' bound to the record '%s' at rva %s held by %s: in the inline site of '%s' there, with the signature the "
+                    "patch's site gives",
+                    sy.dec.display.c_str(), std::string(record->name).c_str(), hex(record->rva).c_str(), names.c_str(), function.c_str());
+            matched[pos] = {record, BindSource::CompilandHelper};
+            wp64_holders_[pos] = procs;
+            learn_delta(sy, record->rva);
+            return true;
+        }
+        CML_LOG(Trace, "WP70-HELPER-SITE static='%s' not proven by its site: %s", sy.dec.display.c_str(), site_why.c_str());
+    }
     if (structural && in_.prove_inlined_owners) {
         // (Scope addition of the review of 2779baf) WP-57's proof: the static is kept when every procedure that holds its record is
         // the old code under the plan and its patch refers to the static (prove_inlined_owner_statics, `inlinee_static`): what it
@@ -3003,6 +3208,105 @@ bool Planner::pair_kept_helper_static(std::uint32_t pos, const std::string& base
     sy.diagnosed = true;
     decide(sy, DecisionKind::PatchNewData, BindSource::None, sy.dec.type, {}, "static of an inlined helper whose record is not proven (CML3207)");
     return true;
+}
+
+std::string Planner::helper_by_site(const Sym& sy, const std::string& function, const std::string& identity, const std::string& base, const std::vector<std::uint32_t>& holders) {
+    const auto shown = [](const pdb::PdbIndex::Inlinee& e) {
+        return e.readable ? (e.class_name.empty() ? (e.scope.empty() ? e.name : e.scope + "::" + e.name) : e.class_name + "::" + e.name) : std::string("(unreadable)");
+    };
+    // The old side: every record of the name in every holder, in a site of the function (its innermost one), one signature.
+    std::optional<std::string> old_sig;
+    for (const std::uint32_t proc : holders) {
+        const std::string where = "'" + std::string(comp_syms_[proc].name) + "'";
+        for (const std::uint32_t i : records_named(base)) {
+            const pdb::SymbolView& v = comp_syms_[i];
+            if (!pdb::is_data_kind(v.kind) || v.parent_proc != proc) {
+                continue;
+            }
+            const RecordSite& s = record_site(v);
+            const std::string at = "the record at rva " + hex(v.rva) + " in " + where;
+            if (!s.known) {
+                return "the inline sites of " + where + " cannot be read completely";
+            }
+            if (s.depth == 0) {
+                return at + " lies outside every inline site (a static of " + where + " itself)";
+            }
+            const pdb::PdbIndex::Inlinee& e = s.inlinee;
+            if (!e.readable || (!e.member && !e.scope_known) || closure_of_inlinee(e) || !inlinee_is_function(e, function)) {  // (scope read: R-76 (1))
+                return at + " lies in the inline site of '" + shown(e) + "', not of '" + function + "'";
+            }
+            if (!e.signature_known) {
+                return "the signature of '" + shown(e) + "', inlined into " + where + ", cannot be read";
+            }
+            if (old_sig && *old_sig != e.signature) {
+                return "the sites of '" + function + "' that hold records '" + base + "' name inlinees of two signatures";
+            }
+            old_sig = e.signature;
+        }
+    }
+    if (!old_sig) {
+        return "no record of the name lies in a site of '" + function + "'";
+    }
+    // The patch side: every procedure of the patch that records the static. Where the record lies in an inline site (cl records an
+    // inlined function's statics in its site in the object too), the site's inlinee must be the function with the old signature;
+    // where it lies directly in a procedure, that procedure must be the function's own out-of-line copy (its decorated name is
+    // the static's scope, `identity`) with the old signature. At least one site of the function must say so.
+    ObjectSignatures& debug = object_debug();
+    if (sy.dec.section == 0) {
+        return "the static has no section in the patch";
+    }
+    const std::vector<std::uint64_t> owners = debug.functions_of_static(sy.dec.section, sy.s->value);
+    if (owners.empty()) {
+        return "the patch records the static in no procedure";
+    }
+    std::size_t by_sites = 0;
+    for (const std::uint64_t fn : owners) {
+        const std::uint32_t fn_section = static_cast<std::uint32_t>(fn >> 32);
+        const std::uint32_t fn_value = static_cast<std::uint32_t>(fn & 0xFFFFFFFFu);
+        const ObjectSignatures::ProcStatics* statics = debug.statics_of(fn_section, fn_value);
+        if (statics == nullptr || !statics->usable) {
+            return "the patch's records of a procedure that declares it cannot be read";
+        }
+        for (const ObjectSignatures::LocalStatic& ls : statics->statics) {
+            if (ls.section != sy.dec.section || ls.value != sy.s->value) {
+                continue;
+            }
+            if (ls.record.inlinee == 0) {
+                const auto own = identity.empty() ? patch_functions_by_identity_.end() : patch_functions_by_identity_.find(identity);
+                if (own == patch_functions_by_identity_.end() || syms_[own->second].dec.section != fn_section || syms_[own->second].s->value != fn_value) {
+                    return "the patch records the static outside every inline site of a procedure that is not '" + function + "' itself";
+                }
+                const pdb::FunctionSignature& sig = new_signature(syms_[own->second]);
+                if (!sig.known || sig.text != *old_sig) {
+                    return "the patch's own procedure of '" + function + "' has the signature " + (sig.known ? sig.text : std::string("(unreadable)")) + ", the old sites " +
+                           *old_sig;
+                }
+                continue;
+            }
+            const std::vector<pdb::PdbIndex::Inlinee>* inlinees = debug.inlinees_of(fn_section, fn_value);
+            const pdb::PdbIndex::Inlinee* pe = nullptr;
+            for (std::size_t k = 0; inlinees != nullptr && k < inlinees->size() && pe == nullptr; ++k) {
+                if ((*inlinees)[k].id == ls.record.inlinee) {
+                    pe = &(*inlinees)[k];
+                }
+            }
+            if (pe == nullptr) {
+                return "the inline sites of a procedure of the patch that declares it cannot be read";
+            }
+            if (!pe->readable || (!pe->member && !pe->scope_known) || closure_of_inlinee(*pe) || !inlinee_is_function(*pe, function)) {
+                return "the patch records the static in the inline site of '" + shown(*pe) + "', not of '" + function + "'";
+            }
+            if (!pe->signature_known || pe->signature != *old_sig) {
+                return "the patch's site of '" + function + "' names the signature " + (pe->signature_known ? pe->signature : std::string("(unreadable)")) + ", the old sites " +
+                       *old_sig;
+            }
+            ++by_sites;
+        }
+    }
+    if (by_sites == 0) {
+        return "the patch records the static in no inline site of '" + function + "' (its signature is not read from the patch's sites)";
+    }
+    return {};
 }
 
 void Planner::refuse_helper_conflicts(std::map<std::uint32_t, Match>& matched) {
@@ -5540,12 +5844,16 @@ void Planner::bridge_statics() {
         const std::string function = canonical.substr(0, canonical.size() - suffix.size());
         // The old compiland's call operators, by closure (tail and key).
         std::vector<ClosureId> operators;
+        bool operators_complete = true;  // (WP-70) every call operator's class read: a closure not among them has none
         for (const pdb::SymbolView& v : comp_syms_) {
             if (!pdb::is_proc_kind(v.kind) || comp_last(&v) != "operator()") {
                 continue;
             }
             const pdb::FunctionSignature& sig = old_signature(v);
             const std::string u = pdb::without_tu_discriminator(sig.class_unique_name);
+            if (!sig.known) {
+                operators_complete = false;
+            }
             if (!sig.known || !sig.member || u.size() <= 4 || u.compare(0, 3, ".?A") != 0) {
                 continue;
             }
@@ -5570,13 +5878,29 @@ void Planner::bridge_statics() {
                     if (visible || c->parent_proc == pdb::kNoSymbol || c->parent_proc >= comp_syms_.size()) {
                         continue;
                     }
-                    for (const std::string& tail : inline_verdict(c->parent_proc).closure_tails) {
-                        const std::optional<std::string> tk = resolved_qualified_name(tail);
-                        visible = visible || closure_begins(scope, key, tail, tk ? std::optional<std::string>(pdb::without_tu_discriminator(*tk)) : std::nullopt);
+                    const InlineVerdict& host = inline_verdict(c->parent_proc);
+                    for (std::size_t k = 0; k < host.closure_tails.size(); ++k) {
+                        visible = visible || closure_begins(scope, key, host.closure_tails[k], closure_tail_key(host, k));  // (WP-70, R-77 item 3)
                     }
                 }
                 for (const ClosureId& id : operators) {
                     visible = visible || closure_begins(scope, key, id.tail, id.key);
+                }
+                if (!visible && operators_complete) {
+                    // WP-70 (R-77 item 2): a lambda new to the edit. The old compiland records inline sites (/Zo) and reads them all,
+                    // and neither a call operator nor any site of any procedure is its closure's: the old image has no code of it,
+                    // so no old record is its static, and it says nothing about the candidates.
+                    const std::vector<ClosureId>& inlined = compiland_site_closures();
+                    bool anywhere = !compiland_site_closures_complete_;
+                    for (const ClosureId& id : inlined) {
+                        anywhere = anywhere || closure_begins(scope, key, id.tail, id.key);
+                    }
+                    if (!anywhere) {
+                        ++wp70_new_lambdas_;
+                        CML_LOG(Trace, "WP70-NEW-LAMBDA group='%s': the lambda of %s has no code in the old compiland (no call operator, no inline site): new to the edit, "
+                                "skipped", g.shown.c_str(), sy.name.c_str());
+                        continue;
+                    }
                 }
                 if (!visible) {
                     why = "the lambda of " + sy.name + " is neither inlined into the candidates' procedures nor a call operator of the old compiland";
@@ -6001,6 +6325,13 @@ void Planner::bridge_statics() {
     }
     if (wp66_site_ + wp66_own_ + wp66_filtered_ + wp66_reset_ != 0) {
         CML_LOG(Info, "WP66-POSITIONS object=%s by_site=%zu own=%zu filtered=%zu reset=%zu", in_.object_name.c_str(), wp66_site_, wp66_own_, wp66_filtered_, wp66_reset_);
+    }
+    if (wp70_no_sites_ + wp70_nested_ + wp70_helper_ + wp70_new_lambdas_ + wp70_kept_ != 0) {
+        // WP-70 (R-77..R-79): procedures without sites read in a compiland with sites, lambda statics paired by the innermost of
+        // nested sites (also counted in by_site), kept helpers' statics paired by their site, patch lambdas new to the edit, and
+        // candidate sets the WP-66 filter left whole.
+        CML_LOG(Info, "WP70-POSITIONS object=%s no_sites=%zu nested=%zu helper=%zu new_lambdas=%zu kept=%zu", in_.object_name.c_str(), wp70_no_sites_, wp70_nested_,
+                wp70_helper_, wp70_new_lambdas_, wp70_kept_);
     }
 }
 

@@ -33,6 +33,7 @@
 #include "cml/core/hook_narrowing.h"
 #include "cml/pdb/index.h"
 #include "cml/pe/pe.h"
+#include "cml/util/log.h"
 #include "doctest.h"
 
 using namespace cml;
@@ -52,6 +53,33 @@ std::vector<std::byte> read_file(const std::string& path) {
     std::vector<std::byte> out(raw.size());
     std::transform(raw.begin(), raw.end(), out.begin(), [](char c) { return static_cast<std::byte>(c); });
     return out;
+}
+
+// A rewritten copy of an input in the work directory, removed again when the test case is done, also when it fails (WP-70, R-77
+// item 7: the copies were left behind).
+struct Rewritten {
+    std::string path;
+    explicit Rewritten(std::string p) : path(std::move(p)) {}
+    Rewritten(Rewritten&& other) noexcept : path(std::move(other.path)) { other.path.clear(); }
+    Rewritten(const Rewritten&) = delete;
+    Rewritten& operator=(const Rewritten&) = delete;
+    Rewritten& operator=(Rewritten&&) = delete;
+    ~Rewritten() {
+        if (!path.empty()) {
+            std::remove(path.c_str());
+        }
+    }
+    operator const std::string&() const { return path; }  // NOLINT(google-explicit-constructor): passed where an input path is
+};
+
+// `bytes` written to the work directory as `name`.
+Rewritten written(const std::vector<std::byte>& bytes, const std::string& name) {
+    Rewritten file(std::string(CML_BIND_WP66_WORK) + "/" + name);
+    std::ofstream out(file.path, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.good());
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    return file;
 }
 
 // One case: the old image, the patch, the plan and both proofs, as the pipeline runs them (WP-57's harness). `stem` names the
@@ -317,12 +345,8 @@ TEST_CASE("WP-66: what the position does not prove stays refused") {
             CHECK(contains(c.errors(), "CML3207"));
         }
     }
-    SUBCASE("d5: a nested lambda's static lies in two nested sites, not in exactly one: refused as on main") {
-        const Case c("d5_nested_edit");
-        CHECK_FALSE(c.accepted());
-        CHECK(c.by_site() == 0);
-        CHECK(contains(c.errors(), "CML3207"));
-    }
+    // (d5, a nested lambda's static two sites deep, was refused here until WP-70 (R-78) read the innermost site of the nest: it is
+    // now bound, below.)
     SUBCASE("h1 (R-57): the helper's x lies in h's site; f's new x is not proven its own and the code of f refuses it") {
         const Case c("h1_r57");
         CHECK_FALSE(c.accepted());
@@ -336,19 +360,8 @@ TEST_CASE("WP-66: what the position does not prove stays refused") {
         CHECK(c.owner_listed("?x@?1??f@@YAXPEAHH@Z@4UObj@@A"));
         CHECK_FALSE(c.owner_proof.empty());
     }
-    SUBCASE("e1: the helper h kept, fully inlined; its x would be new while f's site of h records it: refused, not reset") {
-        const Case c("e1_helper_static_edit");
-        CAPTURE(c.errors());
-        CHECK_FALSE(c.accepted());
-        CHECK(contains(c.errors(), "CML3207 static data 'h::x'"));
-        // (Merge of WP-64, R-72) h has no procedure of its own and f holds a record `x`: WP-64 never decides h::x new. It is listed
-        // for f's code, which changed (the edit is in f), so the proof refuses it with CML3207: the same verdict as WP-66's reset
-        // refusal ("... the inline site of 'h' there"), reached by WP-64's path first.
-        CHECK(contains(c.errors(), "'f' (rva 0x1070) holds a record 'x' of the static's name"));
-        CHECK(contains(c.errors(), "the code of 'f' changed"));
-        // f's own y lies outside the site: proven f's own (not listed).
-        CHECK_FALSE(c.owner_listed("?y@?1??f@@YAXPEAHH@Z@4UObj@@A"));
-    }
+    // (e1, the kept helper h fully inlined with f edited, was refused here by WP-64's code proof until WP-70 (R-79) bound h::x by
+    // its site: below.)
 }
 
 TEST_CASE("WP-66: an inline site that does not close where it says leaves every record of its procedure unproven") {
@@ -368,14 +381,9 @@ TEST_CASE("WP-66: an inline site that does not close where it says leaves every 
     }
     REQUIRE(hits == 1);
     bytes[at + 6] = static_cast<std::byte>(0x28);  // pEnd 300 -> 296
-    const std::string path = std::string(CML_BIND_WP66_WORK) + "/c1_bad_site_end.pdb";
+    const Rewritten path = written(bytes, "c1_bad_site_end.pdb");
     {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        REQUIRE(out.good());
-        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    }
-    {
-        const auto pdb = pdb::PdbIndex::open_pdb(path);
+        const auto pdb = pdb::PdbIndex::open_pdb(path.path);
         REQUIRE(pdb.has_value());
         for (const pdb::ProcStatic& s : statics_of(**pdb, "c1_wp40_once.old.obj", "f")) {
             CHECK_FALSE(s.site_known);
@@ -387,7 +395,6 @@ TEST_CASE("WP-66: an inline site that does not close where it says leaves every 
         CHECK(c.by_site() == 0);
         CHECK(contains(c.errors(), "does not say which lambda each belongs to"));
     }
-    std::remove(path.c_str());
 }
 
 TEST_CASE("WP-66: clang-cl's records are never read by position (WP-53's c1, clang 18)") {
@@ -422,15 +429,11 @@ TEST_CASE("WP-66: clang-cl's records are never read by position (WP-53's c1, cla
 
 namespace {
 
-// A copy of an input with `mutate` applied, written to the work directory; returns its path.
-std::string rewritten(const std::string& input, const std::string& out_name, const std::function<void(std::vector<std::byte>&)>& mutate) {
+// A copy of an input with `mutate` applied, written to the work directory.
+Rewritten rewritten(const std::string& input, const std::string& out_name, const std::function<void(std::vector<std::byte>&)>& mutate) {
     std::vector<std::byte> bytes = read_file(path_of(input));
     mutate(bytes);
-    const std::string path = std::string(CML_BIND_WP66_WORK) + "/" + out_name;
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    REQUIRE(out.good());
-    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    return path;
+    return written(bytes, out_name);
 }
 
 // The offsets where `pattern` occurs (-1: any byte).
@@ -503,26 +506,26 @@ void replace_text(std::vector<std::byte>& b, const std::string& from, const std:
 TEST_CASE("WP-66 review (5): positions are read only for a cl front end of 19.44 or later and without /GL") {
     // c1 binds by site as it is (above); each rewrite takes the gate away and c1 is refused as on main.
     SUBCASE("the old compiland's front end 19.43") {
-        const std::string pdb = rewritten("c1_wp40_once.pdb", "c1_fe43.pdb", [](std::vector<std::byte>& b) { set_front_end_minor(b, 43); });
+        const Rewritten pdb = rewritten("c1_wp40_once.pdb", "c1_fe43.pdb", [](std::vector<std::byte>& b) { set_front_end_minor(b, 43); });
         const Case c("c1_wp40_once", std::string(), pdb);
         CHECK_FALSE(c.accepted());
         CHECK(c.by_site() == 0);
         CHECK(contains(c.errors(), "does not say which lambda each belongs to"));
     }
     SUBCASE("the patch's front end 19.43") {
-        const std::string obj = rewritten("c1_wp40_once.patch.obj", "c1_fe43.patch.obj", [](std::vector<std::byte>& b) { set_front_end_minor(b, 43); });
+        const Rewritten obj = rewritten("c1_wp40_once.patch.obj", "c1_fe43.patch.obj", [](std::vector<std::byte>& b) { set_front_end_minor(b, 43); });
         const Case c("c1_wp40_once", std::string(), std::string(), obj);
         CHECK_FALSE(c.accepted());
         CHECK(c.by_site() == 0);
     }
     SUBCASE("the old compiland compiled with /GL (S_COMPILE3's LTCG flag)") {
-        const std::string pdb = rewritten("c1_wp40_once.pdb", "c1_ltcg.pdb", [](std::vector<std::byte>& b) { set_ltcg(b); });
+        const Rewritten pdb = rewritten("c1_wp40_once.pdb", "c1_ltcg.pdb", [](std::vector<std::byte>& b) { set_ltcg(b); });
         const Case c("c1_wp40_once", std::string(), pdb);
         CHECK_FALSE(c.accepted());
         CHECK(c.by_site() == 0);
     }
     SUBCASE("the patch compiled with /GL") {
-        const std::string obj = rewritten("c1_wp40_once.patch.obj", "c1_ltcg.patch.obj", [](std::vector<std::byte>& b) { set_ltcg(b); });
+        const Rewritten obj = rewritten("c1_wp40_once.patch.obj", "c1_ltcg.patch.obj", [](std::vector<std::byte>& b) { set_ltcg(b); });
         const Case c("c1_wp40_once", std::string(), std::string(), obj);
         CHECK_FALSE(c.accepted());
         CHECK(c.by_site() == 0);
@@ -531,9 +534,9 @@ TEST_CASE("WP-66 review (5): positions are read only for a cl front end of 19.44
 
 TEST_CASE("WP-66 review (2): a procedure without any inline site proves nothing by position (cl without /Zo)") {
     SUBCASE("c1: f's site removed: the lambda's x is no longer paired by site") {
-        const std::string pdb = rewritten("c1_wp40_once.pdb", "c1_nosite.pdb", [](std::vector<std::byte>& b) { remove_site(b, 220, 176, 300); });
+        const Rewritten pdb = rewritten("c1_wp40_once.pdb", "c1_nosite.pdb", [](std::vector<std::byte>& b) { remove_site(b, 220, 176, 300); });
         {
-            const auto index = pdb::PdbIndex::open_pdb(pdb);
+            const auto index = pdb::PdbIndex::open_pdb(pdb.path);
             REQUIRE(index.has_value());
             const std::vector<pdb::ProcStatic> st = statics_of(**index, "c1_wp40_once.old.obj", "f");
             REQUIRE(st.size() == 2);
@@ -549,7 +552,7 @@ TEST_CASE("WP-66 review (2): a procedure without any inline site proves nothing 
     SUBCASE("d1: f's site removed: both records of x lie directly in f, and neither is proven f's own (the lambda's code is not seen)") {
         // Read as before the review, both records would be "outside every site" and WP-40's own-static risk cleared: f's own x
         // would be left to the place and layout steps with the lambda's record among its candidates. Now the risk stands.
-        const std::string pdb = rewritten("d1_both_edit.pdb", "d1_nosite.pdb", [](std::vector<std::byte>& b) { remove_site(b, 220, 176, 332); });
+        const Rewritten pdb = rewritten("d1_both_edit.pdb", "d1_nosite.pdb", [](std::vector<std::byte>& b) { remove_site(b, 220, 176, 332); });
         const Case c("d1_both_edit", std::string(), pdb);
         CAPTURE(c.errors());
         CHECK_FALSE(c.accepted());
@@ -564,7 +567,7 @@ TEST_CASE("WP-66 review (6): a record in an inlinee's site is dropped from the o
     // d2's patch with the guard of the lambda renamed to a closure that does not exist: the patch no longer shows that the
     // lambda's call operator defines a `$TSS0`, so f's two `$TSS0` records both stay candidates of f's own guard, which is then
     // ambiguous (CML3207), as on main.
-    const std::string obj = rewritten("d2_own_next_edit.patch.obj", "d2_guard9.patch.obj", [](std::vector<std::byte>& b) {
+    const Rewritten obj = rewritten("d2_own_next_edit.patch.obj", "d2_guard9.patch.obj", [](std::vector<std::byte>& b) {
         replace_text(b, "?$TSS0@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAUObj@@XZ@4HA", "?$TSS0@?1???R<lambda_9>@?1??f@@YAXXZ@QEBAAEAUObj@@XZ@4HA");
     });
     const Case c("d2_own_next_edit", std::string(), std::string(), obj);
@@ -693,4 +696,268 @@ TEST_CASE("WP-66 (round 3): an own static whose initialiser is inlined code lies
         CHECK(c.accepted());
         CHECK(c.decision("?y@?1??f@@YAXXZ@4UObj@@A").old_address.rva == 0x3010);
     }
+}
+
+// ---- WP-70 (R-77, R-78, R-79): real cl inputs of WP-70's probe (n1, n2, e4, e5, y1-y3; windows-2022, docs/wp/WP-70.md) -------
+
+namespace {
+
+// The planner's trace while a case is planned (WP66-SITES labels, WP70 lines).
+struct TraceLog {
+    std::vector<std::string> lines;
+    LogLevel old_level = log_level();
+    TraceLog() {
+        set_log_sink(&TraceLog::sink, this);
+        set_log_level(LogLevel::Trace);
+    }
+    TraceLog(const TraceLog&) = delete;
+    TraceLog& operator=(const TraceLog&) = delete;
+    ~TraceLog() {
+        set_log_level(old_level);
+        set_log_sink(nullptr, nullptr);
+    }
+    static void sink(void* user, LogLevel, const char*, int, const char* message) { static_cast<TraceLog*>(user)->lines.emplace_back(message); }
+    bool has(const std::string& a, const std::string& b = std::string()) const {
+        return std::any_of(lines.begin(), lines.end(), [&](const std::string& l) { return contains(l, a) && contains(l, b); });
+    }
+};
+
+const char* const kD5X = "?x@?1???R<lambda_1>@?1???R1?1??f@@YAXXZ@QEBAAEAUObj@@XZ@QEBAAEAU3@XZ@4U3@A";
+const char* const kD5Guard = "?$TSS0@?1???R<lambda_1>@?1???R1?1??f@@YAXXZ@QEBAAEAUObj@@XZ@QEBAAEAU3@XZ@4HA";
+const char* const kNested = "?nested@?1???R<lambda_1>@?1???R1?1??f@@YAXXZ@QEBA@XZ@QEBA@XZ@4UObj@@A";
+const char* const kNestedGuard = "?$TSS0@?1???R<lambda_1>@?1???R1?1??f@@YAXXZ@QEBA@XZ@QEBA@XZ@4HA";
+const char* const kHx = "?x@?1??h@@YAAEAUObj@@XZ@4U2@A";
+const char* const kHGuard = "?$TSS0@?1??h@@YAAEAUObj@@XZ@4HA";
+const char* const kFy = "?y@?1??f@@YAXPEAHH@Z@4UObj@@A";
+
+}  // namespace
+
+TEST_CASE("WP-70 (R-78): a nested lambda inlined all the way is paired by the innermost site of the nest (d5, n1, n2 with /OPT:REF)") {
+    SUBCASE("the reader: d5's x lies in the inner call operator's site inside the outer's") {
+        const auto pdb = pdb::PdbIndex::open_pdb(path_of("d5_nested_edit.pdb"));
+        REQUIRE(pdb.has_value());
+        const std::vector<pdb::ProcStatic> st = statics_of(**pdb, "d5_nested_edit.old.obj", "f");
+        REQUIRE(st.size() == 2);
+        for (const pdb::ProcStatic& s : st) {
+            CHECK(s.site_known);
+            CHECK(s.site_depth == 2);
+            REQUIRE(s.site_nest.size() == 2);
+            CHECK(s.site_nest.back() == s.site_inlinee);
+            pdb::PdbIndex::Inlinee outer;
+            outer.id = s.site_nest.front();
+            pdb::PdbIndex::resolve_inlinee((*pdb)->types(), outer);
+            pdb::PdbIndex::Inlinee inner;
+            inner.id = s.site_nest.back();
+            pdb::PdbIndex::resolve_inlinee((*pdb)->types(), inner);
+            CHECK(outer.name == "operator()");
+            CHECK(contains(outer.class_unique, ".?AV<lambda_1>@?1??f@@YAXXZ@"));
+            CHECK(inner.name == "operator()");
+            CHECK(contains(inner.class_unique, ".?AV<lambda_1>@?1???R0?1??f@@YAXXZ@"));
+        }
+    }
+    SUBCASE("d5 (f edited; refused on main: 'it lies in 2 nested inline sites')") {
+        const Case c("d5_nested_edit");
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        check_by_site(c, kD5X, 0x3010);
+        check_by_site(c, kD5Guard, 0x3018);
+        CHECK(c.plan.inlined_lambda_statics.empty());
+    }
+    for (const char* name : {"n1_r66_other", "n2_r66_edited"}) {
+        SUBCASE(name) {
+            // WP-56's nested lambdas under cl: n1 edits another function, n2 f itself. Refused on main with /OPT:REF.
+            const Case c(name);
+            CAPTURE(c.errors());
+            CHECK(c.accepted());
+            check_by_site(c, kNested, 0x3000);
+            check_by_site(c, kNestedGuard, 0x301C);
+            // With /OPT:NOREF the inner call operator is kept: its twin pairs them (WP-40), as on main.
+            const Case n(name, std::string(name) + ".noref");
+            CAPTURE(n.errors());
+            CHECK(n.accepted());
+            CHECK(n.decision(kNested).old_address.rva == 0x3000);
+            CHECK(n.decision(kNested).source == BindSource::CompilandClosure);
+        }
+    }
+    SUBCASE("a nest whose outer site is not the call operator the inner closure is declared in is not read") {
+        // d5's PDB with the outer site's inlinee (0x1018, the outer call operator) replaced by the inner one (0x1012): the inner
+        // closure is not declared in the call operator around it, so the nest is not read and d5 is refused as on main.
+        const Rewritten pdb = rewritten("d5_nested_edit.pdb", "d5_bad_nest.pdb", [](std::vector<std::byte>& b) {
+            // S_INLINESITE: kind, pParent = 176 (f), pEnd = 328, inlinee = 0x1018.
+            const std::vector<std::size_t> at = find_all(b, {0x4D, 0x11, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x01, 0x00, 0x00, 0x18, 0x10, 0x00, 0x00});
+            REQUIRE(at.size() == 1);
+            b[at[0] + 10] = static_cast<std::byte>(0x12);
+        });
+        const TraceLog logged;
+        const Case c("d5_nested_edit", std::string(), pdb);
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+        CHECK(contains(c.errors(), "CML3207"));
+        CHECK(logged.has("WP66-SITE-NO", "is not shown to be declared in the call operator of"));
+    }
+}
+
+TEST_CASE("WP-70 (R-79): a kept, fully inlined helper's static is bound by its site, its signature from the patch's site (e1, e4, e5)") {
+    SUBCASE("e4: f unchanged (WP-64's code proof kept it on main; now bound in the planner)") {
+        const TraceLog logged;
+        const Case c("e4_helper_same");
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(c.decision(kHx).decision == DecisionKind::BindOldData);
+        CHECK(c.decision(kHx).old_address.rva == 0x3018);
+        CHECK(c.decision(kHGuard).old_address.rva == 0x3020);
+        CHECK_FALSE(c.owner_listed(kHx));
+        CHECK(c.decision(kFy).old_address.rva == 0x3028);
+        CHECK(logged.has("WP70-HELPER-SITE static='h::x' bound"));
+    }
+    SUBCASE("e1: f edited (refused on main: listed for f's code, which changed)") {
+        const Case c("e1_helper_static_edit");
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(c.decision(kHx).decision == DecisionKind::BindOldData);
+        CHECK(c.decision(kHx).source == BindSource::CompilandHelper);
+        CHECK(c.decision(kHx).old_address.rva == 0x3018);
+        CHECK(c.decision(kHGuard).old_address.rva == 0x3020);  // WP-64's guard step, in the same site
+        CHECK_FALSE(c.owner_listed(kHx));
+        CHECK(c.decision(kFy).old_address.rva == 0x3028);
+        CHECK_FALSE(c.owner_listed(kFy));
+    }
+    SUBCASE("e5: h's signature changed (h(int)): another function; not bound by the site, listed and refused by f's code") {
+        const TraceLog logged;
+        const Case c("e5_helper_overload");
+        CHECK_FALSE(c.accepted());
+        CHECK(logged.has("WP70-HELPER-SITE static='h::x' not proven by its site", "names the signature"));
+        CHECK(c.owner_listed("?x@?1??h@@YAAEAUObj@@H@Z@4U2@A"));
+        CHECK(contains(c.errors(), "CML3207 static data 'h::x'"));
+        CHECK(contains(c.errors(), "the code of 'f' changed"));
+    }
+}
+
+TEST_CASE("WP-70 (R-77 item 1): a procedure without inline sites is read per compiland (y1)") {
+    // y1: f inlines nothing (no site in f; its lambda is kept as its own call operator), g inlines hs, so the compiland records
+    // sites. On main f's records were unknown ("sites-unreadable") and f's own x was refused by the lambda's static of the name.
+    {
+        const auto pdb = pdb::PdbIndex::open_pdb(path_of("y1_own_nosite.pdb"));
+        REQUIRE(pdb.has_value());
+        const std::vector<pdb::ProcStatic> st = statics_of(**pdb, "y1_own_nosite.old.obj", "f");
+        REQUIRE(st.size() == 2);
+        for (const pdb::ProcStatic& s : st) {
+            CHECK_FALSE(s.site_known);
+            CHECK(s.site_none);
+            CHECK(s.site_depth == 0);
+        }
+        std::vector<std::uint32_t> cis = (*pdb)->compilands_by_object_name("y1_own_nosite.old.obj");
+        if (cis.empty()) {
+            cis = (*pdb)->compilands_by_object_stem("y1_own_nosite.old.obj");
+        }
+        REQUIRE(cis.size() == 1);
+        const auto sites = (*pdb)->compiland_inline_sites(cis[0]);
+        REQUIRE(sites.has_value());
+        CHECK(sites->readable);
+        CHECK(sites->sites >= 1);
+    }
+    for (const char* stem : {"y1_own_nosite", "y1_own_nosite.noref"}) {
+        CAPTURE(stem);
+        const TraceLog logged;
+        const Case c("y1_own_nosite", stem);
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(c.decision(kOwnX).decision == DecisionKind::BindOldData);
+        CHECK(c.decision(kOwnX).old_address.rva == 0x3010);
+        CHECK(c.decision(kOwnGuard).old_address.rva == 0x3018);
+        CHECK(c.decision(kX).old_address.rva == 0x3020);
+        CHECK(c.decision(kGuard).old_address.rva == 0x3028);
+        // (R-77 item 6) the label of a procedure without any site in a compiland that records sites
+        CHECK(logged.has("WP66-SITES proc='f'", " no-sites"));
+    }
+    SUBCASE("a compiland without any site proves nothing by it (c1 with f's only site removed)") {
+        const Rewritten pdb = rewritten("c1_wp40_once.pdb", "c1_nosite70.pdb", [](std::vector<std::byte>& b) { remove_site(b, 220, 176, 300); });
+        const TraceLog logged;
+        const Case c("c1_wp40_once", std::string(), pdb);
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+        CHECK(logged.has("WP66-SITES proc='f'", "no-sites compiland-without-sites"));
+    }
+}
+
+TEST_CASE("WP-70 (R-77 item 2): a lambda new to the edit does not keep f's own static from its proof (y2)") {
+    // y2: f's own x next to an inlined lambda_1's x; the edit adds lambda_2 with an x. On main lambdas_visible refused f's x
+    // ("the lambda of ...lambda_2... is neither inlined into the candidates' procedures nor a call operator").
+    const TraceLog logged;
+    const Case c("y2_new_lambda");
+    CAPTURE(c.errors());
+    CHECK(c.decision(kOwnX).decision == DecisionKind::BindOldData);
+    CHECK(c.decision(kOwnX).old_address.rva == 0x3010);
+    CHECK(c.decision(kOwnGuard).old_address.rva == 0x3018);
+    CHECK_FALSE(contains(c.errors(), "static data 'f::x'"));
+    CHECK(logged.has("WP70-NEW-LAMBDA", "<lambda_2>"));
+    // The lambdas' statics stay WP-40's: a lambda added changes the set, refused as on main.
+    CHECK_FALSE(c.accepted());
+    CHECK(contains(c.errors(), "static data 'f::<lambda_1>::operator()::x'"));
+    CHECK_FALSE(bound(c, kX));
+}
+
+TEST_CASE("WP-70 (R-77 item 3): the cross-procedure check resolves the closures of a procedure whose sites cannot be read") {
+    // k1's PDB with the end of call<lambda_2>'s site moved: its records are unknown, so the check reads the closures it inlined
+    // (keys resolved on the unique names as recorded) and gives up on lambda_2 of f. k1 is refused, as it is with the sites read.
+    const Rewritten pdb = rewritten("k1_elsewhere.pdb", "k1_bad_call.pdb", [](std::vector<std::byte>& b) {
+        // S_INLINESITE: kind, pParent = 176 (call<lambda_2>), pEnd = 364.
+        const std::vector<std::size_t> at = find_all(b, {0x4D, 0x11, 0xB0, 0x00, 0x00, 0x00, 0x6C, 0x01, 0x00, 0x00});
+        REQUIRE(at.size() == 1);
+        b[at[0] + 6] = static_cast<std::byte>(0x68);  // pEnd 364 -> 360
+    });
+    const TraceLog logged;
+    const Case c("k1_elsewhere", std::string(), pdb);
+    CAPTURE(c.errors());
+    CHECK_FALSE(c.accepted());
+    CHECK(c.by_site() == 0);
+    CHECK_FALSE(bound(c, kX));
+    CHECK(logged.has("WP66-SITE-NO", "inlined the lambda <lambda_2>@?1??f@@YAXXZ@ of 'f'"));
+}
+
+TEST_CASE("WP-70 (R-77 item 4): the candidate filter never leaves only records in sites (y3)") {
+    // y3: lambda_1 and lambda_2 inlined with an x each, f has none; the edit deletes lambda_2 and gives f an own x. The filter
+    // drops lambda_1's record (the patch defines its x) and would leave lambda_2's alone, a record in a site: the whole set stays.
+    const TraceLog logged;
+    const Case c("y3_filter_sites");
+    CAPTURE(c.errors());
+    CHECK_FALSE(c.accepted());
+    CHECK_FALSE(bound(c, kOwnX));
+    CHECK(contains(c.errors(), "static data 'f::x' (?x@?1??f@@YAXXZ@4UObj@@A) in y3_filter_sites.patch.obj cannot be paired with the 2 record(s) named 'x'"));
+    CHECK(logged.has("WP70-FILTER-KEPT 'x' of 'f'"));
+}
+
+TEST_CASE("WP-70 (R-77 item 5): a later /GL- turns /GL off in the recorded command line") {
+    // c1's compile command line rewritten (same length): "-Ob2 -Z7" -> "-GL -GL-" reads positions (main did not: the first /GL
+    // won), "-GL- -GL" does not.
+    const std::string from = "-nologo -O2 -Ob2 -Z7 -std:c++20 -GS- -c -W0 -MT";
+    SUBCASE("/GL then /GL-: read") {
+        const Rewritten pdb = rewritten("c1_wp40_once.pdb", "c1_gl_off.pdb", [&](std::vector<std::byte>& b) {
+            replace_text(b, from, "-nologo -O2 -GL -GL- -std:c++20 -GS- -c -W0 -MT");
+        });
+        const Case c("c1_wp40_once", std::string(), pdb);
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(c.by_site() == 2);
+    }
+    SUBCASE("/GL- then /GL: not read") {
+        const Rewritten pdb = rewritten("c1_wp40_once.pdb", "c1_gl_on.pdb", [&](std::vector<std::byte>& b) {
+            replace_text(b, from, "-nologo -O2 -GL- -GL -std:c++20 -GS- -c -W0 -MT");
+        });
+        const TraceLog logged;
+        const Case c("c1_wp40_once", std::string(), pdb);
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+        CHECK(logged.has("WP66-CL", "why=the old compiland was compiled with /GL"));
+    }
+}
+
+TEST_CASE("WP-70 (R-77 item 7): the rewritten copies of the inputs are removed when the test is done") {
+    std::string path;
+    {
+        const Rewritten copy = rewritten("c1_wp40_once.pdb", "c1_copy70.pdb", [](std::vector<std::byte>&) {});
+        path = copy.path;
+        CHECK(std::ifstream(path, std::ios::binary).good());
+    }
+    CHECK_FALSE(std::ifstream(path, std::ios::binary).good());
 }
