@@ -1995,7 +1995,7 @@ bool Planner::cl_positions() {
                 } else if (env->source == pdb::EnvSource::None) {
                     cmd_why = "the compiland has no S_BUILDINFO";
                 } else if (!env->command()) {
-                    cmd_why = "its S_BUILDINFO names no command line";
+                    cmd_why = env->source == pdb::EnvSource::EnvBlock ? "the environment block records no command line" : "its S_BUILDINFO names no command line";
                 } else {
                     cmd = std::string(*env->command());
                 }
@@ -2353,6 +2353,11 @@ bool Planner::pair_by_inline_site(const std::string& base, const std::string& en
         if (!site[c]) {
             return give_up("the record at rva " + hex(free_cands[c]->rva) + " in '" + std::string(free_cands[c]->parent_name) + "': " + why);
         }
+        if (!site[c]->key) {
+            // (Review of d84159f, finding 3) A closure whose unique name cannot be resolved is not tied by its name as written.
+            return give_up("the closure " + site[c]->tail + " of the record at rva " + hex(free_cands[c]->rva) + " in '" + std::string(free_cands[c]->parent_name) +
+                           "' has a unique name that cannot be resolved");
+        }
     }
     // The patch's call operators, as the closure step compares their signatures (rule (d) needs a lambda's number to name the
     // same lambda on both sides: a call operator whose signature changed refuses that, as in WP-40).
@@ -2380,6 +2385,10 @@ bool Planner::pair_by_inline_site(const std::string& base, const std::string& en
             }
         }
         for (const std::size_t c : hits[m]) {
+            if (!ids[c].key) {
+                // (Review of d84159f, finding 3) as for a site's closure above
+                return give_up("the closure " + ids[c].tail + " of the call operator '" + std::string(free_cands[c]->parent_name) + "' has a unique name that cannot be resolved");
+            }
             // (Round-3 probe, k3: a record in the closure's own call operator that lies in the inline site of a helper there is
             // the helper's static, not the closure's.)
             const RecordSite& rs = record_site(*free_cands[c]);
@@ -2501,6 +2510,12 @@ bool Planner::pair_by_inline_site(const std::string& base, const std::string& en
                                " in an inline site whose inlinee cannot be read (" + rs.inlinee.why + ")");
             }
             const std::optional<ClosureId> id = closure_of_inlinee(rs.inlinee);
+            if (!id && rs.inlinee.member && is_closure_class(rs.inlinee.class_unique, rs.inlinee.class_name)) {
+                // (Review of d84159f, finding 2) A closure's member whose closure cannot be named (no `.?A` unique name), as the
+                // unknown-site branch above.
+                return give_up("'" + std::string(comp_syms_[v.parent_proc].name) + "' records '" + base + "' at rva " + hex(v.rva) + " in an inline site of '" +
+                               rs.inlinee.class_name + "::" + rs.inlinee.name + "', closure code whose closure cannot be named");
+            }
             if (!id || !of_function(id->key)) {
                 continue;
             }
@@ -4777,7 +4792,6 @@ void Planner::pair_statics_by_closure(const std::string& base, std::vector<std::
     std::vector<bool> by_closure_name(free_cands.size(), false);
     std::size_t old_by_name = 0;
     std::size_t old_by_closure_name = 0;
-    std::string unnamed_closure;
     for (std::size_t c = 0; c < free_cands.size(); ++c) {
         const std::uint32_t parent = free_cands[c]->parent_proc;
         by_name[c] = parent != pdb::kNoSymbol && parent < comp_syms_.size() && comp_norm(&comp_syms_[parent]).canonical == members_function;
@@ -4786,15 +4800,6 @@ void Planner::pair_statics_by_closure(const std::string& base, std::vector<std::
         // canonical name of a closure's call operator is kept per closure.)
         by_closure_name[c] = !ids[c].tail.empty() && closure_operator_name(ids[c].key ? *ids[c].key : ids[c].tail) == members_function;
         old_by_closure_name += by_closure_name[c] ? 1u : 0u;
-        // WP-70 (review of d789264, finding 4) A closure whose key cannot be resolved, or whose call operator's name cannot be read,
-        // may be a lambda of the function: its record cannot be identified, so nothing below pairs or places the statics.
-        if (!ids[c].tail.empty() && unnamed_closure.empty()) {
-            const std::string& name = closure_operator_name(ids[c].key ? *ids[c].key : ids[c].tail);
-            if (!ids[c].key || name.empty() || name[0] == '?') {
-                unnamed_closure = "the closure " + ids[c].tail + " of the old record at rva " + hex(free_cands[c]->rva) + " cannot be named (" +
-                                  (ids[c].key ? "its call operator's name cannot be read" : "its unique name cannot be resolved") + ")";
-            }
-        }
     }
     // Old records in a closure of the same enclosing function as a member (the decorated function: name, class and
     // parameter list; the lambdas of another overload are not among them), and which member each belongs to.
@@ -4900,7 +4905,7 @@ void Planner::pair_statics_by_closure(const std::string& base, std::vector<std::
                 by_site ? "paired=by-site" : "left=wp40");
     }
     if (old_inlined != 0 && !by_site) {
-        const bool same_count = old_of_function == scoped.size() + own_in_patch && unnamed_closure.empty();  // (WP-70: finding 4 of d789264)
+        const bool same_count = old_of_function == scoped.size() + own_in_patch;
         CML_LOG(Trace, "bind: closure statics '%s': %zu old record(s) are in the procedure of '%s' itself (inlined lambdas), %zu in all, %zu in the patch: %s", base.c_str(),
                 old_inlined, enclosing.c_str(), old_of_function, scoped.size(), same_count ? "left to the layout and the place in the function" : "not paired");
         // (The evidence tag of the harness: cmltest prints broker-log lines that carry "WP<nn>-<NAME>".)
@@ -4910,9 +4915,6 @@ void Planner::pair_statics_by_closure(const std::string& base, std::vector<std::
             if (same_count) {
                 why[unmatched[m]] = std::to_string(old_inlined) + " of the old records named '" + base + "' are in the procedure of '" + enclosing +
                                     "' itself (the compiler inlined the lambdas), which does not say which lambda each belongs to";
-            } else if (!unnamed_closure.empty()) {
-                why[unmatched[m]] = "the old records of the lambdas of '" + enclosing + "' cannot be identified: " + unnamed_closure;
-                no_layout.insert(unmatched[m]);
             } else {
                 why[unmatched[m]] = "the lambdas of '" + enclosing + "' that hold a static named '" + base + "' are not the same as in the old image (" + std::to_string(old_of_function) +
                                     " there, some of them inlined, " + std::to_string(scoped.size() + own_in_patch) + " in the patch" + (own_in_patch != 0 ? std::string(", " + std::to_string(own_in_patch) + " of them declared in the function itself") : std::string()) + ")";
@@ -4924,13 +4926,6 @@ void Planner::pair_statics_by_closure(const std::string& base, std::vector<std::
     // (After the inlined records: they need no types.)
     if (by_site) {
         // WP-66: every member was paired by the inline site of its closure (above).
-    } else if (!unnamed_closure.empty()) {
-        // WP-70 (review of d789264, finding 4): not paired by closure, number or layout.
-        CML_LOG(Trace, "bind: closure statics '%s': not paired: %s", base.c_str(), unnamed_closure.c_str());
-        for (const std::size_t m : scoped) {
-            why[unmatched[m]] = "the old records of the lambdas of '" + members_function + "' cannot be identified: " + unnamed_closure;
-            no_layout.insert(unmatched[m]);
-        }
     } else if (!unreadable.empty()) {
         // Degrade to what the planner did before it had types (the layout step may still place them).
         CML_LOG(Trace, "bind: closure statics '%s': not paired by closure: %s", base.c_str(), unreadable.c_str());

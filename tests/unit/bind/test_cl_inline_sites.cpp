@@ -1081,3 +1081,42 @@ TEST_CASE("WP-70 review of d789264 (finding 3): a record in a known site whose i
     CHECK_FALSE(bound(c, kX));
     CHECK(logged.has("WP66-SITE-NO", "in an inline site whose inlinee cannot be read"));
 }
+
+TEST_CASE("WP-70 review of d84159f (finding 2): a known site of closure code whose closure cannot be named makes the cross-procedure check give up") {
+    // k1 with lambda_2's unique name made `.?XV<lambda_2>...` (no `.?A`): call<lambda_2>'s site still reads as closure code, but its
+    // closure has no name. main and d84159f skipped it and bound the patch's lambda_1 (the old lambda_2) to the deleted lambda_1's
+    // record by site.
+    const Rewritten pdb = rewritten("k1_elsewhere.pdb", "k1_no_class.pdb", [](std::vector<std::byte>& b) {
+        replace_text(b, ".?AV<lambda_2>@?1??f@@YAXXZ@", ".?XV<lambda_2>@?1??f@@YAXXZ@");
+    });
+    const TraceLog logged;
+    const Case c("k1_elsewhere", std::string(), pdb);
+    CAPTURE(c.errors());
+    CHECK_FALSE(c.accepted());
+    CHECK(c.by_site() == 0);
+    CHECK_FALSE(bound(c, kX));
+    CHECK(logged.has("WP66-SITE-NO", "closure code whose closure cannot be named"));
+}
+
+TEST_CASE("WP-70 review of d84159f (finding 3): a closure whose unique name cannot be resolved is never tied by its written name") {
+    SUBCASE("k1, its sites read, lambda_2's unique name unreadable (`?1?@f`): refused; main bound it by site") {
+        const Rewritten pdb = rewritten("k1_elsewhere.pdb", "k1_bad_name_known.pdb", [](std::vector<std::byte>& b) {
+            replace_text(b, "<lambda_2>@?1??f@@YAXXZ@`781f3b47", "<lambda_2>@?1?@f@@YAXXZ@`781f3b47");
+        });
+        const Case c("k1_elsewhere", std::string(), pdb);
+        CAPTURE(c.errors());
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+        CHECK_FALSE(bound(c, kX));
+    }
+    SUBCASE("c1, the closure of f's own site unreadable: site pairing gives up for the function") {
+        const Rewritten pdb = rewritten("c1_wp40_once.pdb", "c1_bad_name.pdb", [](std::vector<std::byte>& b) {
+            replace_text(b, "<lambda_1>@?1??f@@YAXXZ@", "<lambda_1>@?1?@f@@YAXXZ@");
+        });
+        const TraceLog logged;
+        const Case c("c1_wp40_once", std::string(), pdb);
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+        CHECK(logged.has("WP66-SITE-NO", "has a unique name that cannot be resolved"));
+    }
+}
