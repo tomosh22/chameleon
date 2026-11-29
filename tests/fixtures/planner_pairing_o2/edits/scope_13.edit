@@ -1,0 +1,30 @@
+--- a/scope.cpp
++++ b/scope.cpp
+@@ -13,16 +13,16 @@
+ namespace o2sa {
+ __declspec(noinline) int scope_h(int v)
+ {
+-    return v;
++    static int sy = 940000;
++    sy += v;
++    return sy;
+ }
+ }  // namespace o2sa
+ 
+ namespace o2sb {
+ __declspec(noinline) int scope_h(int v)
+ {
+-    static int sy = 930000;
+-    sy += v;
+-    return sy;
++    return v;
+ }
+ }  // namespace o2sb
+ 
+@@ -44,5 +44,5 @@
+ 
+ int o2_scope_mark()
+ {
+-    return 1;
++    return 13;
+ }

@@ -22,8 +22,10 @@ $sets = @(
                'd1_both_edit', 'd2_own_next_edit', 'd5_nested_edit',
                # review of 3dcdbd3 (round 3): a lambda inlined into another procedure (k1), a call operator that inlined a helper
                # with a static of the name (k3), inner lambdas tied by resolved names (k4), own statics initialised by inlined code (z1, z2)
-               'k1_elsewhere', 'k3_op_helper', 'k4_resolved', 'z1_init_lambda', 'z2_init_helper');
-     noref = @('c9_own_and_lambda', 'k1_elsewhere', 'k3_op_helper', 'k4_resolved', 'z1_init_lambda', 'z2_init_helper') },
+               'k1_elsewhere', 'k3_op_helper', 'k4_resolved', 'z1_init_lambda', 'z2_init_helper',
+               # WP-68 (R-76 (3)): a lambda renumbered by the edit whose only record lies in its site in a kept `call<lambda_2>` (k5)
+               'k5_renumbered');
+     noref = @('c9_own_and_lambda', 'k1_elsewhere', 'k3_op_helper', 'k4_resolved', 'z1_init_lambda', 'z2_init_helper', 'k5_renumbered') },
   @{ name = 'wp57'; src = @("$bind\wp57\src"); std = 'c++17'; def = @(); cases = @('s12_r54_layout'); noref = @() },
   @{ name = 'wp60'; src = @("$bind\wp60\src", "$here\src\wp60"); std = 'c++17'; def = @();
      cases = @('h1_r57', 'h4_helper_edit', 'h13_external_global', 'e1_helper_static_edit'); noref = @() }
