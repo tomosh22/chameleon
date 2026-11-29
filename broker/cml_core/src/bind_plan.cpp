@@ -580,6 +580,12 @@ private:
     // record's live object, which a new static would reset. `top_function_of`: the outermost function of a static of the
     // patch, as a canonical display name ("o2_nest_step"); nullopt when it cannot be read (then any procedure counts).
     void refuse_reset_statics();
+    // WP-69 (R-80, ADR-0049): under cl, a lambda's static decided new (no record of it anywhere) while its closure's call
+    // operator was inlined into an old procedure of the compiland is refused (CML3207): cl with /OPT:REF records a
+    // constant-initialised static of inlined code nowhere (the probe of docs/wp/WP-69.md), so the running object may exist
+    // with no record, and a new static would reset it. A static truly new to the edit is refused with it (accepted).
+    void refuse_unrecorded_closure_statics();
+    std::size_t wp69_refused_ = 0;
     std::optional<std::string> top_function_of(std::uint32_t pos);
     bool old_scope_has_guard_record(const Sym& st);
     // [0]: the key of a static, or of a guard in clang 18's spelling (its own name not counted); [1]: a guard in cl's and
@@ -5998,6 +6004,7 @@ void Planner::bridge_statics() {
     {
         const StageTimer timer(plan_.stage_ms.reset);  // WP-58
         refuse_reset_statics();
+        refuse_unrecorded_closure_statics();
     }
     if (wp66_site_ + wp66_own_ + wp66_filtered_ + wp66_reset_ != 0) {
         CML_LOG(Info, "WP66-POSITIONS object=%s by_site=%zu own=%zu filtered=%zu reset=%zu", in_.object_name.c_str(), wp66_site_, wp66_own_, wp66_filtered_, wp66_reset_);
@@ -6127,6 +6134,130 @@ void Planner::refuse_reset_statics() {
             s.diagnosed = true;
             break;
         }
+    }
+}
+
+// WP-69 (R-80, ADR-0049). cl /O2 inlines a lambda's call operator into its caller and, with /OPT:REF, drops the out-of-line
+// operator with every record it held. A static of the lambda that needs no dynamic initialisation (constant or zero
+// initialiser, so no guard and no initialisation code) is then recorded nowhere in the old image: not in the caller, not in
+// the closure's inline site there, not among the publics (the probe, docs/wp/WP-69.md: WP-66's d6 and its variants, cl 19.44
+// and 19.52). Its object lives in the compiland's .data or .bss, and the caller's inlined code refers to it by an address no
+// record names. Nothing in the image says which static that address is (a renamed or replaced static leaves the same
+// traces), so it cannot be bound; as a new static the patch would reset it. So, under cl: a lambda's function-local static
+// that is new here, while its own closure's call operator has an inline site in an old procedure of the compiland, is refused
+// (CML3207). When the old compiland also keeps the closure's call operator as a procedure (/OPT:NOREF, or a call that was not
+// inlined), that procedure records every static of the lambda (the probe), so a static of a name it does not record is new.
+// Matched as the closure step matches closures (closure_begins, rule (d)'s pairing applied). A static truly new to the edit
+// in an existing, inlined lambda is refused with it: the accepted over-refusal. clang-cl records every static of inlined code
+// in the caller (WP-51, WP-53): nothing here runs for a compiland that is not cl's.
+void Planner::refuse_unrecorded_closure_statics() {
+    std::vector<std::uint32_t> candidates;
+    for (std::uint32_t pos = 0; pos < syms_.size(); ++pos) {
+        const Sym& s = syms_[pos];
+        if (!s.defined || s.dec.type != SymbolType::Data || !s.decided || s.dec.decision != DecisionKind::PatchNewData || s.diagnosed || s.name.size() < 2 ||
+            s.name[0] != '?' || s.name[1] == '?' || is_guard_variable(s.name)) {
+            continue;
+        }
+        if (s.dec.section != 0 && secs_[s.dec.section - 1].tls) {
+            continue;  // a new thread_local is WP-24's (CML3400)
+        }
+        if (call_operator_scope(s.name).empty()) {
+            continue;  // not a lambda's static
+        }
+        candidates.push_back(pos);
+    }
+    if (candidates.empty()) {
+        return;
+    }
+    if (ci_ >= pdb_.compiland_count() || !pdb_.compiland(ci_).has_compile3) {
+        return;  // (no S_COMPILE3: no compiler can be told; clang-cl and cl both write one)
+    }
+    const std::string version(pdb_.compiland(ci_).compile.version);
+    if (version.find("Microsoft") == std::string::npos || version.find("clang") != std::string::npos) {
+        return;  // not cl's
+    }
+    if (!ensure_compiland_symbols()) {
+        return;
+    }
+    // Every procedure of the compiland: the closure whose call operator it is, and the closures whose call operators it inlined
+    // (any depth), read in one walk.
+    std::vector<std::uint32_t> procs;
+    std::vector<pdb::SymbolView> views;
+    for (std::uint32_t i = 0; i < comp_syms_.size(); ++i) {
+        if (pdb::is_proc_kind(comp_syms_[i].kind)) {
+            procs.push_back(i);
+            views.push_back(comp_syms_[i]);
+        }
+    }
+    const Result<std::vector<pdb::PdbIndex::ProcInlinees>> sites = views.empty() ? Result<std::vector<pdb::PdbIndex::ProcInlinees>>(std::vector<pdb::PdbIndex::ProcInlinees>())
+                                                                                 : pdb_.procs_inlinees(views);
+    for (const std::uint32_t pos : candidates) {
+        Sym& s = syms_[pos];
+        const std::string scope = own_closure_scope(s);
+        const std::optional<std::string> key = own_closure_key(s);
+        std::string site_in;      // a procedure that inlined the static's closure
+        std::string own_proc;     // the closure's own call operator, kept as a procedure
+        std::string unreadable;   // a procedure whose inline sites or an inlinee cannot be read
+        for (std::size_t k = 0; k < procs.size(); ++k) {
+            const pdb::SymbolView& proc = comp_syms_[procs[k]];
+            pdb::SymbolView probe = proc;
+            probe.parent_proc = procs[k];
+            const ClosureId own = closure_of(probe);
+            if (own.known && last_component(proc.name) == "operator()" && closure_begins(scope, key, own.tail, own.key) && own_proc.empty()) {
+                own_proc = std::string(proc.name) + " (rva " + hex(proc.rva) + ")";
+            }
+            if (!sites) {
+                continue;
+            }
+            const pdb::PdbIndex::ProcInlinees& pi = (*sites)[k];
+            if (!pi.complete && unreadable.empty()) {
+                unreadable = std::string(proc.name) + " (more inlinees than are read)";
+            }
+            if (!pi.listed_readable && unreadable.empty()) {
+                unreadable = std::string(proc.name) + " (its S_INLINEES list cannot be read)";
+            }
+            // The inline sites, and the S_INLINEES list: cl writes no S_INLINESITE where the inlined call operator only returned
+            // its static's address (the probe's d6), but lists the call operator among the procedure's inlinees.
+            for (const std::vector<pdb::PdbIndex::Inlinee>* list : {&pi.inlinees, &pi.listed}) {
+                for (const pdb::PdbIndex::Inlinee& e : *list) {
+                    if (!e.readable) {
+                        if (unreadable.empty()) {
+                            unreadable = std::string(proc.name) + " (an inlinee cannot be read: " + e.why + ")";
+                        }
+                        continue;
+                    }
+                    const std::optional<ClosureId> closure = closure_of_inlinee(e);
+                    if (closure && closure_begins(scope, key, closure->tail, closure->key) && site_in.empty()) {
+                        site_in = std::string(proc.name) + " (rva " + hex(proc.rva) + (list == &pi.listed ? ", listed in its S_INLINEES" : ", an inline site") + ")";
+                    }
+                }
+            }
+        }
+        if (!sites && unreadable.empty()) {
+            unreadable = "the compiland's inline sites (" + sites.error().message + ")";
+        }
+        CML_LOG(Trace, "WP69-NORECORD static=%s closure=%s inlined-into='%s' own-proc='%s' unreadable='%s'", s.name.c_str(), scope.c_str(), site_in.c_str(), own_proc.c_str(),
+                unreadable.c_str());
+        if (!own_proc.empty()) {
+            continue;  // the kept call operator records every static of the lambda: one it does not record is new
+        }
+        if (site_in.empty() && unreadable.empty()) {
+            continue;  // the old compiland never inlined the closure: nothing can hold its static unrecorded
+        }
+        ++wp69_refused_;
+        const std::string where = !site_in.empty() ? "the call operator of its lambda was inlined into " + site_in + " in compiland " + std::to_string(ci_)
+                                                   : "whether the call operator of its lambda was inlined cannot be told: " + unreadable;
+        CML_LOG(Info, "WP69-NORECORD static=%s refused: %s, and no procedure of the call operator is kept", s.name.c_str(), where.c_str());
+        error(diag::kAmbiguousStatic,
+              "static data " + describe(s) + " in " + in_.object_name + " would be new in the patch, but " + where +
+                  ", and the call operator has no procedure of its own there: cl records a static of inlined code that needs no initialisation code "
+                  "(a constant or zero initialiser) nowhere once /OPT:REF drops the call operator, so the running object may exist without a record, and a new "
+                  "static would reset it",
+              "Link with /OPT:NOREF (the call operator keeps its records), hot-restart, or rename the static if it really is new.");
+        s.diagnosed = true;
+    }
+    if (wp69_refused_ != 0) {
+        CML_LOG(Info, "WP69-NORECORD-STATICS object=%s candidates=%zu refused=%zu", in_.object_name.c_str(), candidates.size(), wp69_refused_);
     }
 }
 

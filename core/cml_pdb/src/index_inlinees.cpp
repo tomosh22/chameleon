@@ -7,6 +7,7 @@
 // LF_MFUNC_ID (class, type, name) for a member function. Read on demand, for the procedures asked for in one walk of their
 // module stream (procs_inlinees); nothing is kept.
 
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -169,6 +170,36 @@ Result<std::vector<PdbIndex::ProcInlinees>> PdbIndex::procs_inlinees(const std::
                     found[s.owner] = Found::Done;
                     ++done;
                 }
+            }
+            continue;
+        }
+        if (k == cv::S_INLINEES && !scopes.empty() && scopes.back().owner != kNone && scopes.back().root) {
+            // WP-69: count u32, then `count` inlinee ids (an array of invocation counts may follow). Read where it lies
+            // directly in a wanted procedure.
+            ProcInlinees& pi = out[scopes.back().owner];
+            const std::uint32_t count = n >= 4 ? rd32(b) : 0;
+            if (n < 4 || count > (n - 4) / 4) {
+                pi.listed_readable = false;
+            }
+            const std::uint32_t have = n >= 4 ? std::min<std::uint32_t>(count, (n - 4) / 4) : 0;
+            for (std::uint32_t j = 0; j < have; ++j) {
+                const std::uint32_t id = rd32(b + 4 + 4 * j);
+                if (std::any_of(pi.listed.begin(), pi.listed.end(), [id](const Inlinee& e) { return e.id == id; })) {
+                    continue;
+                }
+                if (pi.listed.size() >= kMaxProcInlinees) {
+                    pi.listed_readable = false;
+                    break;
+                }
+                auto r = resolved.find(id);
+                if (r == resolved.end()) {
+                    Inlinee fresh;
+                    fresh.id = id;
+                    resolve_inlinee(types(), fresh);
+                    r = resolved.emplace(id, std::move(fresh)).first;
+                }
+                pi.listed.push_back(r->second);
+                pi.listed.back().id = id;
             }
             continue;
         }

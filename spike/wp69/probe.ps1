@@ -56,7 +56,7 @@ function Show-Positions([string[]]$lines, [string]$label) {
   }
 }
 
-$cases = Get-ChildItem "$dir\*.old.cpp" | ForEach-Object { $_.Name -replace '\.old\.cpp$', '' } | Sort-Object
+$cases = Get-ChildItem "$repo\spike\wp69\cases\*.old.cpp" | ForEach-Object { $_.Name -replace '\.old\.cpp$', '' } | Sort-Object
 foreach ($c in $cases) {
   Write-Host "=== $c"
   Write-Host "SRC old: $((Get-Content "$dir\$c.old.cpp") -join ' / ')"
@@ -93,8 +93,9 @@ foreach ($c in $cases) {
     $imod = -1
     foreach ($l in $dump) {
       if ($l -match '^\s*Mod (\d+) \|') {
+        $num = [int]$Matches[1]
         $in = $l -match [regex]::Escape("$c.old.obj")
-        if ($in) { $imod = [int]$Matches[1] }
+        if ($in) { $imod = $num }
       }
       if ($in) { $mod.Add($l) }
     }
