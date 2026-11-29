@@ -692,6 +692,12 @@ struct BackrefReader {
     bool ok = true;
     int depth = 0;
     std::vector<std::string> names;  // the back-reference table: each name with its closing '@'
+    // WP-69 (lambda_scope): with `frames` set, the symbols read while `on_chain` are recorded as frames (the static's function
+    // and the functions it is local to), and `extended` reads an operator template's name and `$E`, `$H`, `$I`, `$J`, `$M`.
+    // Without them (local_scope_key and the rest) nothing changes.
+    std::vector<LambdaScopeFrame>* frames = nullptr;
+    bool on_chain = false;
+    bool extended = false;
 
     char peek(std::size_t k = 0) const noexcept { return i + k < s.size() ? s[i + k] : '\0'; }
     bool fail() noexcept {
@@ -815,11 +821,24 @@ struct BackrefReader {
         }
         out += "?$";
         i += 2;
+        const bool chain_was = on_chain;
+        on_chain = false;  // (template arguments are no part of the chain)
         std::vector<std::string> outer;
         outer.swap(names);
         std::string name;
-        if (peek() == '?' || !identifier(name)) {
+        if (peek() == '?' && extended && peek(1) != '\0' && peek(1) != '$') {
+            // WP-69: an operator template ("?$?R...": a generic lambda's call operator); its name is the operator's code.
+            const std::size_t len = peek(1) == '_' ? 3 : 2;
+            if (i + len > s.size()) {
+                names.swap(outer);
+                on_chain = chain_was;
+                return fail();
+            }
+            name.assign(s.substr(i, len));
+            i += len;
+        } else if (peek() == '?' || !identifier(name)) {
             names.swap(outer);
+            on_chain = chain_was;
             return fail();  // an operator template ("??$?6...") is not read
         }
         memorize(name);
@@ -832,6 +851,7 @@ struct BackrefReader {
         }
         take('@', out);
         names.swap(outer);
+        on_chain = chain_was;
         --depth;
         return ok;
     }
@@ -839,6 +859,14 @@ struct BackrefReader {
     bool local_symbol(std::string& out) { return symbol(out); }
     // '?' <name> <scope pieces> '@' <encoding>
     bool symbol(std::string& out) {
+        // WP-69: a symbol read on the chain is a frame (recorded in reading order: the static's own function first).
+        const bool record = frames != nullptr && on_chain;
+        const std::size_t pos = out.size();
+        const std::size_t frame = record ? frames->size() : 0;
+        if (record) {
+            frames->push_back(LambdaScopeFrame{LambdaScopeFrame::Kind::Other, pos});
+        }
+        std::size_t class_at = std::string::npos;  // where the class of a call operator (template) starts in `out`
         if (++depth > 64 || !take('?', out)) {
             return fail();
         }
@@ -846,6 +874,9 @@ struct BackrefReader {
             if (peek(1) == '$') {
                 if (!template_name(out)) {  // a function template's own name is not memorised
                     return false;
+                }
+                if (record && out.compare(pos, 5, "??$?R") == 0) {
+                    class_at = out.size();
                 }
             } else {
                 take_any(out);  // the '?' of an operator, constructor or destructor
@@ -859,6 +890,9 @@ struct BackrefReader {
                     return fail();
                 }
                 take_any(out);
+                if (record && out.compare(pos, 3, "??R") == 0) {
+                    class_at = out.size();
+                }
             }
         } else {
             std::string t;
@@ -868,7 +902,17 @@ struct BackrefReader {
             memorize(t);
             out += t;
         }
-        if (!chain(out) || !encoding(out)) {
+        if (!chain(out)) {
+            return false;
+        }
+        if (record && class_at != std::string::npos && out.compare(class_at, 8, "<lambda_") == 0) {
+            (*frames)[frame].kind = out.compare(pos, 3, "??R") == 0 ? LambdaScopeFrame::Kind::LambdaOp : LambdaScopeFrame::Kind::GenericLambdaOp;
+        }
+        const bool chain_was = on_chain;
+        on_chain = false;  // (the encoding's types are no part of the chain)
+        const bool encoded = encoding(out);
+        on_chain = chain_was;
+        if (!encoded) {
             return false;
         }
         --depth;
@@ -1062,6 +1106,36 @@ struct BackrefReader {
             i += 2;
             return symbol(out);
         }
+        if (extended) {
+            // WP-69 (review of 9ad84e7): a reference to an object (`$E?x@@3HA`), a pointer to member function with its
+            // adjustments (`$H`, `$I`, `$J`: a symbol, then one, two or three numbers), an `auto` template parameter's argument
+            // (`$M<type><argument>`).
+            const char c = peek(1);
+            if (c == 'E' && peek(2) == '?') {
+                out += s.substr(i, 2);
+                i += 2;
+                return symbol(out);
+            }
+            if ((c == 'H' || c == 'I' || c == 'J') && peek(2) == '?') {
+                out += s.substr(i, 2);
+                i += 2;
+                if (!symbol(out)) {
+                    return false;
+                }
+                const int numbers = c == 'H' ? 1 : c == 'I' ? 2 : 3;
+                for (int k = 0; k < numbers; ++k) {
+                    if (!number(out)) {
+                        return false;
+                    }
+                }
+                return ok;
+            }
+            if (c == 'M') {
+                out += "$M";
+                i += 2;
+                return type(out) && type(out);
+            }
+        }
         return fail();
     }
 };
@@ -1121,6 +1195,47 @@ std::optional<LocalScopeKey> local_scope_key(std::string_view d, bool guard_name
         return std::nullopt;
     }
     return key;
+}
+
+std::optional<LambdaScope> lambda_scope(std::string_view d) {
+    if (d.size() < 4 || d[0] != '?' || d[1] == '?' || is_guard_variable(d)) {
+        return std::nullopt;
+    }
+    BackrefReader r;
+    r.s = d;
+    r.i = 1;
+    r.extended = true;
+    LambdaScope scope;
+    r.frames = &scope.frames;
+    std::string name;
+    if (!r.identifier(name)) {
+        return std::nullopt;
+    }
+    r.memorize(name);
+    const std::size_t len = function_scope_length(d, r.i);
+    if (len == 0) {
+        return std::nullopt;
+    }
+    std::string block(d.substr(r.i, len));
+    r.i += len;
+    if (!r.take('?', block)) {
+        return std::nullopt;
+    }
+    r.on_chain = true;
+    const bool read = r.local_symbol(scope.rest);
+    r.on_chain = false;
+    if (!read) {
+        return std::nullopt;
+    }
+    while (r.ok && r.peek() != '@') {
+        if (r.i >= d.size() || !r.piece(scope.rest)) {
+            return std::nullopt;
+        }
+    }
+    if (!r.take('@', scope.rest) || !is_digit(r.peek()) || !r.take_any(scope.rest) || !r.ok) {
+        return std::nullopt;
+    }
+    return scope;
 }
 
 std::optional<std::string> resolved_qualified_name(std::string_view qualified) {

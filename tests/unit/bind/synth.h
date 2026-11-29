@@ -208,6 +208,15 @@ public:
     tp::Spec spec;
 
     tp::Module& tu() { return spec.modules[0]; }
+    // WP-69 (review of 9ad84e7, item 2): an S_BUILDINFO for the TU, as clang-cl writes it: an LF_BUILDINFO whose CommandLine
+    // argument is no record (id 0) when `cmd` is empty. `cmd_id`, when not 0, is written as the CommandLine id as it is.
+    void tu_buildinfo(const std::string& cmd = "", std::uint32_t cmd_id = 0) {
+        const std::uint32_t cwd = spec.ipi.string_id("C:\\proj");
+        const std::uint32_t tool = spec.ipi.string_id("C:\\llvm\\bin\\clang-cl.exe");
+        const std::uint32_t src = spec.ipi.string_id("C:\\proj\\src\\logic.cpp");
+        const std::uint32_t c = cmd_id != 0 ? cmd_id : cmd.empty() ? 0 : spec.ipi.string_id(cmd);
+        tu().symbols.buildinfo(spec.ipi.buildinfo({cwd, tool, src, 0, c}));
+    }
     tp::Module& main_obj() { return spec.modules[1]; }
 
     // S_PUB32: code|function flags for functions.

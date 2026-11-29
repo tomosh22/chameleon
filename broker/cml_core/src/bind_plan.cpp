@@ -6160,316 +6160,9 @@ void Planner::refuse_reset_statics() {
 // the old image (a lambda new to the edit, a generic lambda, one whose call operator /OPT:REF dropped).
 namespace {
 
-// WP-69 (review of e7a8a47, item 4): the chain of functions a function-local static's scope is nested in, read from the scope
-// (local_scope_key's `rest`, or the decorated name as written when that cannot be read): the static's own function first, then
-// the function its class or scope is local to, and so on. Only the functions of that chain count; a closure that appears in a
-// template argument or a parameter type (`Run::operator()<<lambda_1>>`, `call<<lambda_1>>`) is part of a type, not of the chain.
-// The reader knows the forms of the Microsoft mangling these scopes are made of (names, back-references, blocks, nested
-// functions, template arguments, the common types and function types); anything else makes it give up (`ok` false).
-struct ScopeFrame {
-    enum class Kind : std::uint8_t { LambdaOp, GenericLambdaOp, UnknownOp, Other };
-    Kind kind = Kind::Other;
-    std::size_t pos = 0;  // where the function's decorated name starts in the scope
-};
-
-class ScopeChainReader {
-public:
-    explicit ScopeChainReader(std::string_view s) : s_(s) {}
-
-    // Reads the function whose decorated name starts at 0; false when the scope is in a form that is not read.
-    bool read(std::vector<ScopeFrame>& chain) {
-        std::size_t i = 0;
-        return function(i, &chain);
-    }
-
-private:
-    std::string_view s_;
-    int depth_ = 0;
-
-    bool at(std::size_t i, std::string_view lit) const { return i <= s_.size() && s_.compare(i, lit.size(), lit) == 0; }
-    static bool is_digit(char c) { return c >= '0' && c <= '9'; }
-
-    // An identifier and its '@' ("f@", "<lambda_1>@", "Run@").
-    bool identifier(std::size_t& i) {
-        const std::size_t e = s_.find('@', i);
-        if (e == std::string_view::npos || e == i) {
-            return false;
-        }
-        for (std::size_t k = i; k < e; ++k) {
-            const char c = s_[k];
-            if (c == '?' || c == '$') {
-                return false;
-            }
-        }
-        i = e + 1;
-        return true;
-    }
-
-    // An encoded number of a template argument ("0".."9", or letters 'A'..'P' up to '@'), with an optional leading '?'.
-    bool number(std::size_t& i) {
-        if (at(i, "?")) {
-            ++i;
-        }
-        if (i < s_.size() && is_digit(s_[i])) {
-            ++i;
-            return true;
-        }
-        const std::size_t start = i;
-        while (i < s_.size() && s_[i] >= 'A' && s_[i] <= 'P') {
-            ++i;
-        }
-        if (i == start || !at(i, "@")) {
-            return false;
-        }
-        ++i;
-        return true;
-    }
-
-    // The template arguments up to and with their closing '@'.
-    bool template_args(std::size_t& i) {
-        while (i < s_.size() && s_[i] != '@') {
-            if (at(i, "$0")) {
-                i += 2;
-                if (!number(i)) {
-                    return false;
-                }
-            } else if (at(i, "$1")) {
-                i += 2;
-                if (!function(i, nullptr)) {
-                    return false;
-                }
-            } else if (!type(i)) {
-                return false;
-            }
-        }
-        if (i >= s_.size()) {
-            return false;
-        }
-        ++i;
-        return true;
-    }
-
-    // The rest of a qualified name, fragment by fragment, up to and with the '@' that closes it. A block ("?1?") is followed by
-    // the function the name is local to: on the chain (`chain` set), that function is the next frame.
-    bool qualified(std::size_t& i, std::vector<ScopeFrame>* chain) {
-        while (true) {
-            if (i >= s_.size()) {
-                return false;
-            }
-            const char c = s_[i];
-            if (c == '@') {
-                ++i;
-                return true;
-            }
-            if (is_digit(c)) {
-                ++i;  // a name back-reference
-                continue;
-            }
-            if (at(i, "?$")) {
-                i += 2;
-                if (!identifier(i) || !template_args(i)) {
-                    return false;
-                }
-                continue;
-            }
-            if (c == '?') {
-                const std::size_t blen = block_prefix_length(s_.substr(i));
-                if (blen != 0) {
-                    i += blen + 1;  // (block_prefix_length ends in front of the block's closing '?')
-                    if (!function(i, chain)) {
-                        return false;
-                    }
-                    chain = nullptr;  // (one local scope per name)
-                    continue;
-                }
-                if (at(i, "?A0x")) {  // an anonymous namespace
-                    ++i;
-                    if (!identifier(i)) {
-                        return false;
-                    }
-                    continue;
-                }
-                return false;
-            }
-            if (!identifier(i)) {
-                return false;
-            }
-        }
-    }
-
-    bool cv(std::size_t& i) {
-        while (i < s_.size() && (s_[i] == 'E' || s_[i] == 'F' || s_[i] == 'I')) {
-            ++i;  // __ptr64, __unaligned, __restrict
-        }
-        if (i < s_.size() && s_[i] >= 'A' && s_[i] <= 'D') {
-            ++i;
-            return true;
-        }
-        return false;
-    }
-
-    bool type(std::size_t& i) {
-        if (++depth_ > 64) {
-            return false;
-        }
-        const bool ok = type_inner(i);
-        --depth_;
-        return ok;
-    }
-
-    bool type_inner(std::size_t& i) {
-        if (i >= s_.size()) {
-            return false;
-        }
-        const char c = s_[i];
-        if (is_digit(c) || c == 'X' || (c >= 'C' && c <= 'K') || c == 'M' || c == 'N' || c == 'O') {
-            ++i;  // a type back-reference, void, a built-in type
-            return true;
-        }
-        if (c == '_') {
-            if (i + 1 >= s_.size()) {
-                return false;
-            }
-            i += 2;
-            return true;
-        }
-        if (at(i, "$$Q") || at(i, "$$R")) {
-            i += 3;
-            return cv(i) && type(i);
-        }
-        if (c == 'P' || c == 'Q' || c == 'R' || c == 'S' || c == 'A' || c == 'B') {
-            ++i;
-            return cv(i) && type(i);
-        }
-        if (c == 'V' || c == 'U' || c == 'T') {
-            ++i;
-            return qualified_type(i);
-        }
-        if (at(i, "W4")) {
-            i += 2;
-            return qualified_type(i);
-        }
-        if (c == '?') {  // a deduced type, "?<auto>@@" (as written) or "?4@" (resolved)
-            ++i;
-            return qualified_type(i);
-        }
-        return false;
-    }
-
-    // A class's qualified name in a type: the first fragment, then the rest of the name.
-    bool qualified_type(std::size_t& i) {
-        if (at(i, "?$")) {
-            i += 2;
-            if (!identifier(i) || !template_args(i)) {
-                return false;
-            }
-        } else if (i < s_.size() && is_digit(s_[i])) {
-            ++i;
-        } else if (!identifier(i)) {
-            return false;
-        }
-        return qualified(i, nullptr);
-    }
-
-    // A function's type: the access and storage code, `this` qualifiers, the calling convention, the return type, the parameters
-    // and the throw specification.
-    bool function_type(std::size_t& i) {
-        if (i >= s_.size()) {
-            return false;
-        }
-        const char code = s_[i++];
-        const bool has_this = std::string_view("ABEFIJMNQRUV").find(code) != std::string_view::npos;
-        const bool plain = std::string_view("CDKLSTYZ").find(code) != std::string_view::npos;
-        if (!has_this && !plain) {
-            return false;
-        }
-        if (has_this && !cv(i)) {
-            return false;
-        }
-        if (i >= s_.size() || s_[i] < 'A' || s_[i] > 'Q') {
-            return false;  // the calling convention
-        }
-        ++i;
-        if (at(i, "@")) {
-            ++i;  // no return type (a constructor or destructor)
-        } else {
-            if (at(i, "?A") || at(i, "?B")) {
-                i += 2;
-            }
-            if (!type(i)) {
-                return false;
-            }
-        }
-        if (at(i, "X")) {
-            ++i;
-        } else {
-            while (i < s_.size() && s_[i] != '@' && s_[i] != 'Z') {
-                if (!type(i)) {
-                    return false;
-                }
-            }
-            if (at(i, "@")) {
-                ++i;
-            }
-        }
-        if (!at(i, "Z")) {
-            return false;
-        }
-        ++i;
-        return true;
-    }
-
-    // A decorated function name at `i` (its leading '?'), with its type. On the chain, it is recorded as a frame.
-    bool function(std::size_t& i, std::vector<ScopeFrame>* chain) {
-        if (++depth_ > 64 || !at(i, "?")) {
-            --depth_;
-            return false;
-        }
-        ScopeFrame frame;
-        frame.pos = i;
-        bool ok = true;
-        if (at(i, "??$?R")) {  // a call operator template: its template arguments, then its class
-            i += 5;
-            ok = template_args(i);
-            if (ok) {
-                frame.kind = at(i, "<lambda_") ? ScopeFrame::Kind::GenericLambdaOp
-                             : (i < s_.size() && is_digit(s_[i])) ? ScopeFrame::Kind::UnknownOp
-                                                                  : ScopeFrame::Kind::Other;
-            }
-        } else if (at(i, "??R")) {
-            i += 3;
-            frame.kind = at(i, "<lambda_") ? ScopeFrame::Kind::LambdaOp
-                         : (i < s_.size() && is_digit(s_[i])) ? ScopeFrame::Kind::UnknownOp
-                                                              : ScopeFrame::Kind::Other;
-        } else if (at(i, "??$")) {  // a function template: its name and arguments
-            i += 3;
-            ok = identifier(i) && template_args(i);
-        } else if (at(i, "??")) {  // another operator, a constructor or destructor (one code letter, or '_' and one)
-            i += 2;
-            if (at(i, "_")) {
-                ++i;
-            }
-            if (i >= s_.size()) {
-                ok = false;
-            } else {
-                ++i;
-            }
-        } else {
-            ++i;
-            ok = identifier(i);
-        }
-        if (ok && chain != nullptr) {
-            chain->push_back(frame);
-        }
-        ok = ok && qualified(i, chain) && function_type(i);
-        --depth_;
-        return ok;
-    }
-};
-
 // WP-69 (exemption (d), ruling on 6cc3c9d; review of e7a8a47, items 1 and 2): whether a recorded cl command line provably
 // compiled without inlining. Fails (with `why`) on a line with a `\"` or a quote left open, a response file (@file), a back-end
-// switch (/d1..., /d2...), a /GL in effect (the last of /GL and /GL- wins), or an /O option the reader does not know. Otherwise
+// switch (/d1..., /d2...), a /B option other than /Bt and /Bv, a /GL in effect (the last of /GL and /GL- wins), or an /O option the reader does not know. Otherwise
 // inlining is provably off when
 //   (i)  /Od appears and no /O option other than /Od and /Ob0 appears anywhere; or
 //   (ii) the last /Ob option is /Ob0, and it comes after every /O1, /O2, /Ox, /Og, /Ot and /Os.
@@ -6525,6 +6218,10 @@ bool command_without_inlining(std::string_view cmd, std::string& why) {
             why = "it has the back-end switch " + t;
             return false;
         }
+        if (o[0] == 'B' && o != "Bt" && o != "Bt+" && o != "Bv") {
+            why = "it names another compiler pass (" + t + ")";  // (review of 9ad84e7, item 6: /B1, /B2, /Bx ...)
+            return false;
+        }
         if (o == "GL") {
             gl = true;
             continue;
@@ -6567,37 +6264,60 @@ bool command_without_inlining(std::string_view cmd, std::string& why) {
     return false;
 }
 
-// WP-69 (review of e7a8a47, item 5): whether a recorded clang command line asks for link-time optimisation (-flto, -flto=thin,
-// /GL; fails closed on a quote or response file it cannot read).
+// WP-69 (review of e7a8a47, item 5; review of 9ad84e7, items 3 and 4): whether a recorded clang command line may ask for
+// link-time optimisation. Tokens are read as the Windows command line rules split them (a double quote toggles quoting; 2n
+// backslashes in front of a quote are n backslashes and the quote counts, 2n+1 are n and a literal quote). A token that starts
+// with '@' is a response file, which is not read: true. So is any token that contains "flto" (-flto, -flto=thin,
+// /clang:-flto..., the argument after -Xclang), and /GL or -GL.
 bool command_has_lto(std::string_view cmd) {
-    if (cmd.find("\\\"") != std::string_view::npos || cmd.find('@') != std::string_view::npos) {
-        return true;
-    }
-    std::size_t i = 0;
-    bool gl = false;
-    bool lto = false;
-    while (i < cmd.size()) {
-        while (i < cmd.size() && (cmd[i] == ' ' || cmd[i] == '\t' || cmd[i] == '"')) {
-            ++i;
-        }
-        std::size_t e = i;
-        while (e < cmd.size() && cmd[e] != ' ' && cmd[e] != '\t' && cmd[e] != '"') {
-            ++e;
-        }
-        const std::string_view t = cmd.substr(i, e - i);
-        if (t.size() >= 2 && (t[0] == '/' || t[0] == '-')) {
-            const std::string_view o = t.substr(1);
-            if (o.compare(0, 4, "flto") == 0 || o.compare(0, 5, "-flto") == 0) {
-                lto = true;
-            } else if (o == "GL") {
-                gl = true;
-            } else if (o == "GL-") {
-                gl = false;
+    std::vector<std::string> tokens;
+    std::string cur;
+    bool quoted = false;
+    bool any = false;
+    for (std::size_t i = 0; i < cmd.size();) {
+        const char ch = cmd[i];
+        if (ch == '\\') {
+            std::size_t n = 0;
+            while (i < cmd.size() && cmd[i] == '\\') {
+                ++n;
+                ++i;
             }
+            if (i < cmd.size() && cmd[i] == '"') {
+                cur.append(n / 2, '\\');
+                if (n % 2 == 1) {
+                    cur += '"';
+                    ++i;
+                }
+            } else {
+                cur.append(n, '\\');
+            }
+            any = true;
+            continue;
         }
-        i = e;
+        if (ch == '"') {
+            quoted = !quoted;
+            any = true;
+        } else if (!quoted && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')) {
+            if (any) {
+                tokens.push_back(cur);
+            }
+            cur.clear();
+            any = false;
+        } else {
+            cur += ch;
+            any = true;
+        }
+        ++i;
     }
-    return lto || gl;
+    if (any) {
+        tokens.push_back(cur);
+    }
+    for (const std::string& t : tokens) {
+        if ((!t.empty() && t[0] == '@') || t.find("flto") != std::string::npos || t == "/GL" || t == "-GL") {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -6605,9 +6325,10 @@ bool command_has_lto(std::string_view cmd) {
 void Planner::refuse_unrecorded_closure_statics() {
     struct Candidate {
         std::uint32_t pos = 0;
-        std::string scope;                 // the scope chain read (local_scope_key's `rest`, or the name as written)
-        bool read = false;                 // the chain was read
-        std::vector<ScopeFrame> chain;     // the static's function first, then the functions it is local to
+        std::string scope;                    // the scope chain read (local_scope_key's `rest`)
+        bool read = false;                    // the chain was read (lambda_scope)
+        bool resolved = false;                // not read, but local_scope_key reads the scope
+        std::vector<LambdaScopeFrame> chain;  // the static's function first, then the functions it is local to
     };
     std::vector<Candidate> candidates;
     for (std::uint32_t pos = 0; pos < syms_.size(); ++pos) {
@@ -6626,18 +6347,17 @@ void Planner::refuse_unrecorded_closure_statics() {
         }
         Candidate c;
         c.pos = pos;
-        if (const std::optional<LocalScopeKey> key = local_scope_key(s.name, false)) {
-            c.scope = key->rest;
-        } else {
-            c.scope = s.name.substr(at + 2 + blen);  // (as written: name back-references stay digits; past the block's closing '?')
-        }
-        c.read = ScopeChainReader(c.scope).read(c.chain);
-        if (c.read) {
-            if (std::none_of(c.chain.begin(), c.chain.end(), [](const ScopeFrame& f) { return f.kind != ScopeFrame::Kind::Other; })) {
+        if (std::optional<LambdaScope> scope = lambda_scope(s.name)) {
+            c.read = true;
+            c.scope = std::move(scope->rest);
+            c.chain = std::move(scope->frames);
+            if (std::none_of(c.chain.begin(), c.chain.end(), [](const LambdaScopeFrame& f) { return f.kind != LambdaScopeFrame::Kind::Other; })) {
                 continue;  // no closure's call operator on its chain: not a lambda's static
             }
         } else if (s.name.find("<lambda_") == std::string::npos) {
             continue;  // (a scope that is not read, with no lambda written in it)
+        } else {
+            c.resolved = local_scope_key(s.name, false).has_value();
         }
         candidates.push_back(std::move(c));
     }
@@ -6651,6 +6371,7 @@ void Planner::refuse_unrecorded_closure_statics() {
     // with no command line, and an empty one are no proof of anything).
     std::optional<std::string> cmd;
     std::string cmd_why;
+    bool cmd_empty = false;  // recorded, and empty (clang-cl's S_BUILDINFO: an LF_BUILDINFO whose CommandLine is no record)
     if (has_compile3) {
         if (const std::optional<std::string_view> env_cmd = pdb_.compiland(ci_).command()) {
             cmd = std::string(*env_cmd);
@@ -6660,12 +6381,15 @@ void Planner::refuse_unrecorded_closure_statics() {
                 cmd_why = "its recorded command line cannot be read (" + env.error().message + ")";
             } else if (!env->command()) {
                 cmd_why = "its recorded command line cannot be read (no S_ENVBLOCK or S_BUILDINFO names one)";
+            } else if (std::find(env->missing.begin(), env->missing.end(), "cmd") != env->missing.end()) {
+                cmd_why = "its recorded command line cannot be read (its LF_BUILDINFO names an IPI record that is not there)";
             } else {
                 cmd = std::string(*env->command());
             }
         }
         if (cmd && cmd->find_first_not_of(" \t") == std::string::npos) {
             cmd_why = "its recorded command line is empty";
+            cmd_empty = true;
             cmd.reset();
         }
     } else {
@@ -6674,14 +6398,14 @@ void Planner::refuse_unrecorded_closure_statics() {
     // (a) clang-cl, provably, and without link-time optimisation (review of e7a8a47, item 5): clang records every static of
     // inlined code in the caller (WP-51, WP-53), and nothing changes there.
     if (has_compile3 && version.find("clang") != std::string::npos) {
-        // (A clang compiland whose command line is not recorded counts as without -flto: the LTCG flag is the record, an LTO
-        // object is LLVM bitcode the planner does not read as the patch, and the audit fails a module none of whose compilands
-        // record a command line (CML1102).)
-        if (!pdb_.compiland(ci_).compile.ltcg && (!cmd || !command_has_lto(*cmd))) {
+        // (Review of 9ad84e7, item 2: an empty command line is clang-cl's normal shape and counts as without -flto; one that
+        // cannot be read (a build_env error, a missing or truncated LF_BUILDINFO, an IPI record that is not there) does not.
+        // Whether lld's LTO back end writes empty command lines, and sets the LTCG flag, is R-86.)
+        if (!pdb_.compiland(ci_).compile.ltcg && (cmd_empty || (cmd && !command_has_lto(*cmd)))) {
             return;
         }
         CML_LOG(Trace, "WP69-CLANG object=%s compiland=%u: clang-cl's, but not provably without link-time optimisation (%s)", in_.object_name.c_str(), ci_,
-                pdb_.compiland(ci_).compile.ltcg ? "the LTCG flag" : "-flto or /GL on its command line");
+                pdb_.compiland(ci_).compile.ltcg ? "the LTCG flag" : cmd ? "-flto, /GL or a response file on its command line" : cmd_why.c_str());
     }
     // (d) (ruling on 6cc3c9d) cl without inlining: every lambda that was called kept its call operator, whose procedure records
     // its statics (/OPT:REF drops only what nothing calls), so a lambda without a kept call operator never ran and its static
@@ -6734,15 +6458,13 @@ void Planner::refuse_unrecorded_closure_statics() {
     for (const Candidate& c : candidates) {
         Sym& s = syms_[c.pos];
         std::string why;
-        const auto generic = std::find_if(c.chain.begin(), c.chain.end(), [](const ScopeFrame& f) { return f.kind == ScopeFrame::Kind::GenericLambdaOp; });
-        const auto unknown = std::find_if(c.chain.begin(), c.chain.end(), [](const ScopeFrame& f) { return f.kind == ScopeFrame::Kind::UnknownOp; });
+        const auto generic =
+            std::find_if(c.chain.begin(), c.chain.end(), [](const LambdaScopeFrame& f) { return f.kind == LambdaScopeFrame::Kind::GenericLambdaOp; });
         if (!c.read) {
-            why = "its scope cannot be read";
+            why = c.resolved ? "its scope uses a form the lambda check does not read" : "its scope cannot be read";
         } else if (generic != c.chain.end()) {
             why = "a lambda's call operator on its scope is a template (a generic lambda), for which no kept procedure is read";
-        } else if (unknown != c.chain.end()) {
-            why = "a call operator on its scope names its class by a back-reference that is not read";
-        } else if (c.chain.front().kind != ScopeFrame::Kind::LambdaOp) {
+        } else if (c.chain.front().kind != LambdaScopeFrame::Kind::LambdaOp) {
             why = "its function, nested in a lambda, is not a lambda's call operator";
         } else {
             // Its own closure (rule (d)'s pairing applied, as the closure step compares them), then every enclosing one.
@@ -6753,7 +6475,7 @@ void Planner::refuse_unrecorded_closure_statics() {
                 why = "the old compiland keeps no procedure of its lambda's call operator (" + scope.substr(0, scope.find('@')) + ")";
             }
             for (std::size_t j = 1; why.empty() && j < c.chain.size(); ++j) {
-                if (c.chain[j].kind != ScopeFrame::Kind::LambdaOp) {
+                if (c.chain[j].kind != LambdaScopeFrame::Kind::LambdaOp) {
                     continue;
                 }
                 const std::string_view at = std::string_view(c.scope).substr(c.chain[j].pos + 3);
