@@ -46,6 +46,18 @@ TEST_CASE("quote_argument / join_command_line round-trip") {
     CHECK(quote_argument("") == R"("")");
 }
 
+TEST_CASE("WP-71: an argument that holds a separator of the tokeniser is quoted (CR, LF, tab, space)") {
+    // fuzz_toolchain found it: a quoted argument with a lone CR ("-fexternc\rnounwind", from a cc1 record) was joined unquoted,
+    // and the CR split it in two when the command line was read back.
+    for (const char* arg : {"a\rb", "a\nb", "a\tb", "a b", "\r", "trailing\r", "\rleading"}) {
+        CAPTURE(arg);
+        const Tokens line = {"first", arg, "last"};
+        CHECK(split_command_line(join_command_line(line)) == line);
+        CHECK(split_command_line(join_command_line(line), QuoteMode::ShellArgv) == line);
+        CHECK(quote_argument(arg).front() == '"');
+    }
+}
+
 TEST_CASE("split_command_line_posix: clang's CodeView quoting") {
     CHECK(split_command_line_posix(R"("-cc1" "-triple" "x86_64-pc-windows-msvc19.44.0")") ==
           Tokens{"-cc1", "-triple", "x86_64-pc-windows-msvc19.44.0"});

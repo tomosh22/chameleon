@@ -140,7 +140,9 @@ std::vector<std::string> split_command_line_posix(std::string_view s) {
 }
 
 std::string quote_argument(std::string_view arg) {
-    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string_view::npos) {
+    // Every character split_command_line separates arguments at (is_space) is quoted. (WP-71, found by fuzz_toolchain: '\r' was
+    // not, so an argument holding one came back as two.)
+    if (!arg.empty() && arg.find_first_of(" \t\n\r\v\"") == std::string_view::npos) {
         return std::string(arg);
     }
     std::string out;
