@@ -1,6 +1,5 @@
 #include "cml/core/bind_types.h"
 
-#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <span>
@@ -213,10 +212,6 @@ void ObjectSignatures::load() {
                             if (!first && owner->second != key) {
                                 owner->second = kSeveralFunctions;
                             }
-                            std::vector<std::uint64_t>& all = static_owners_[data_key];  // WP-70
-                            if (std::find(all.begin(), all.end(), key) == all.end()) {
-                                all.push_back(key);
-                            }
                         }
                     }
                     statics.statics.push_back(std::move(local));
@@ -282,14 +277,6 @@ std::optional<std::uint64_t> ObjectSignatures::function_of_static(std::uint32_t 
         return std::nullopt;
     }
     return it->second;
-}
-
-std::vector<std::uint64_t> ObjectSignatures::functions_of_static(std::uint32_t section, std::uint32_t value) {
-    if (!loaded_) {
-        load();
-    }
-    const auto it = static_owners_.find((static_cast<std::uint64_t>(section) << 32) | value);
-    return it == static_owners_.end() ? std::vector<std::uint64_t>() : it->second;
 }
 
 std::vector<std::uint64_t> ObjectSignatures::functions_with_local(const std::string& unique) {

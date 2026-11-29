@@ -360,8 +360,8 @@ TEST_CASE("WP-66: what the position does not prove stays refused") {
         CHECK(c.owner_listed("?x@?1??f@@YAXPEAHH@Z@4UObj@@A"));
         CHECK_FALSE(c.owner_proof.empty());
     }
-    // (e1, the kept helper h fully inlined with f edited, was refused here by WP-64's code proof until WP-70 (R-79) bound h::x by
-    // its site: below.)
+    // (e1, the kept helper h fully inlined with f edited, is refused by WP-64's code proof as on main: in the WP-70 R-79 case
+    // below.)
 }
 
 TEST_CASE("WP-66: an inline site that does not close where it says leaves every record of its procedure unproven") {
@@ -797,36 +797,32 @@ TEST_CASE("WP-70 (R-78): a nested lambda inlined all the way is paired by the in
     }
 }
 
-TEST_CASE("WP-70 (R-79): a kept, fully inlined helper's static is bound by its site, its signature from the patch's site (e1, e4, e5)") {
-    SUBCASE("e4: f unchanged (WP-64's code proof kept it on main; now bound in the planner)") {
-        const TraceLog logged;
+TEST_CASE("WP-70 (R-79, deferred): a kept, fully inlined helper's static is left to WP-64's proof by the callers' code (e1, e4, e5)") {
+    // R-79's binding by the site was removed (review of d789264, ruling: subtract): cl names a template instance's inlinee plainly
+    // (h<1> -> `h`), so nothing in the site proves the inlinee is not a template instance of another function of the name.
+    SUBCASE("e4: f unchanged: listed, kept by f's code (the shape R-79 asked to test)") {
         const Case c("e4_helper_same");
         CAPTURE(c.errors());
         CHECK(c.accepted());
+        CHECK(c.owner_listed(kHx));
         CHECK(c.decision(kHx).decision == DecisionKind::BindOldData);
         CHECK(c.decision(kHx).old_address.rva == 0x3018);
         CHECK(c.decision(kHGuard).old_address.rva == 0x3020);
-        CHECK_FALSE(c.owner_listed(kHx));
-        CHECK(c.decision(kFy).old_address.rva == 0x3028);
-        CHECK(logged.has("WP70-HELPER-SITE static='h::x' bound"));
-    }
-    SUBCASE("e1: f edited (refused on main: listed for f's code, which changed)") {
-        const Case c("e1_helper_static_edit");
-        CAPTURE(c.errors());
-        CHECK(c.accepted());
-        CHECK(c.decision(kHx).decision == DecisionKind::BindOldData);
-        CHECK(c.decision(kHx).source == BindSource::CompilandHelper);
-        CHECK(c.decision(kHx).old_address.rva == 0x3018);
-        CHECK(c.decision(kHGuard).old_address.rva == 0x3020);  // WP-64's guard step, in the same site
-        CHECK_FALSE(c.owner_listed(kHx));
         CHECK(c.decision(kFy).old_address.rva == 0x3028);
         CHECK_FALSE(c.owner_listed(kFy));
     }
-    SUBCASE("e5: h's signature changed (h(int)): another function; not bound by the site, listed and refused by f's code") {
-        const TraceLog logged;
+    SUBCASE("e1: f edited: listed and refused by f's code, as on main") {
+        const Case c("e1_helper_static_edit");
+        CHECK_FALSE(c.accepted());
+        CHECK(c.owner_listed(kHx));
+        CHECK(contains(c.errors(), "CML3207 static data 'h::x'"));
+        CHECK(contains(c.errors(), "'f' (rva 0x1070) holds a record 'x' of the static's name"));
+        CHECK(contains(c.errors(), "the code of 'f' changed"));
+        CHECK_FALSE(c.owner_listed(kFy));  // f's own y lies outside the site: proven f's own
+    }
+    SUBCASE("e5: h's signature changed (h(int)): listed and refused by f's code, as on main") {
         const Case c("e5_helper_overload");
         CHECK_FALSE(c.accepted());
-        CHECK(logged.has("WP70-HELPER-SITE static='h::x' not proven by its site", "names the signature"));
         CHECK(c.owner_listed("?x@?1??h@@YAAEAUObj@@H@Z@4U2@A"));
         CHECK(contains(c.errors(), "CML3207 static data 'h::x'"));
         CHECK(contains(c.errors(), "the code of 'f' changed"));
@@ -999,11 +995,14 @@ TEST_CASE("WP-70 review (finding 3): a recorded command line that cannot be read
     CHECK(logged.has("WP66-CL", "why=the recorded command line cannot be read"));
 }
 
-TEST_CASE("WP-70 review (finding 1): a function template's static is never bound by a site that names the template without its arguments") {
-    // e6: `template <int N> static Obj& ctr()` with `static Obj c`, ctr<1> fully inlined into f; the edit switches f to ctr<2>
-    // (same signature). cl names the inlinee `ctr` (LF_FUNC_ID drops the template arguments), so the site cannot tell ctr<1> from
-    // ctr<2>. In 2f03ca1 helper_by_site bound ctr<2>::c to ctr<1>::c's live object; now it is listed and refused by f's code, as
-    // on main. e7 (the control: ctr<1> kept, f edited) is refused the same way: the names cannot be compared exactly.
+TEST_CASE("WP-70 reviews (round 1, finding 1; round 2): a function template's static is never bound by its site (e6, e7, e8, e9)") {
+    // cl names the inlinee of a template instance plainly (LF_FUNC_ID: ctr<1> -> `ctr`), so a site cannot tell ctr<1> from ctr<2>,
+    // nor h<1> from a plain h. 2f03ca1 bound e6's ctr<2>::c to ctr<1>::c's live object; d789264's exact comparison still bound e9's
+    // plain h::s to h<1>::s's. R-79's site binding is removed: every case is listed for f's code and decided by it, as on main.
+    //   e6: f switches from ctr<1> to ctr<2> (one signature);
+    //   e7: ctr<1> kept, f edited (the control);
+    //   e8: the template instance h<1> replaced by a non-template h (both internal, one signature), f's code the same;
+    //   e9: e8 with f edited too (d789264 bound it).
     {
         const auto pdb = pdb::PdbIndex::open_pdb(path_of("e6_template_switch.pdb"));
         REQUIRE(pdb.has_value());
@@ -1015,15 +1014,70 @@ TEST_CASE("WP-70 review (finding 1): a function template's static is never bound
         pdb::PdbIndex::resolve_inlinee((*pdb)->types(), e);
         CHECK(e.name == "ctr");  // the template arguments are not recorded
     }
-    for (const char* name : {"e6_template_switch", "e7_template_same"}) {
+    for (const char* name : {"e6_template_switch", "e7_template_same", "e9_template_to_plain_edit"}) {
         CAPTURE(name);
-        const TraceLog logged;
         const Case c(name);
         CAPTURE(c.errors());
         CHECK_FALSE(c.accepted());
-        CHECK(logged.has("WP70-HELPER-SITE", "not proven by its site"));
-        CHECK(logged.has("WP70-HELPER-SITE", "exactly (name, template arguments and scope)"));
-        CHECK_FALSE(logged.has("WP70-HELPER-SITE", " bound to the record"));
+        CHECK(contains(c.errors(), "CML3207"));
         CHECK(contains(c.errors(), "the code of 'f' changed"));
     }
+    {
+        // e8 (f's code is the same: h<1>() and the plain h() compile alike): WP-64 lists the plain h::s, and only f's unchanged
+        // code keeps it (WP-57's rule), as on main. Nothing pairs it in the planner.
+        const Case c("e8_template_to_plain");
+        CAPTURE(c.errors());
+        CHECK(c.owner_listed("?s@?1??h@@YAAEAUObj@@XZ@4U2@A"));
+        CHECK(c.accepted());
+    }
+}
+
+TEST_CASE("WP-70 review of d789264 (finding 2): the /GL check fails closed on an empty command line or no S_BUILDINFO") {
+    SUBCASE("an empty command line (LF_BUILDINFO's CommandLine id 0)") {
+        const Rewritten pdb = rewritten("c1_wp40_once.pdb", "c1_empty_cmd.pdb", [](std::vector<std::byte>& b) {
+            // LF_BUILDINFO 0x1010: cwd 0x1000, tool 0x1001, source 0x1008, pdb 0x1003, command 0x100F (every copy of the page)
+            const std::vector<std::size_t> at = find_all(b, {0x1A, 0x00, 0x03, 0x16, 0x05, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x08, 0x10, 0x00, 0x00,
+                                                             0x03, 0x10, 0x00, 0x00, 0x0F, 0x10, 0x00, 0x00});
+            REQUIRE(!at.empty());
+            for (const std::size_t k : at) {
+                b[k + 22] = static_cast<std::byte>(0x00);
+                b[k + 23] = static_cast<std::byte>(0x00);
+            }
+        });
+        const TraceLog logged;
+        const Case c("c1_wp40_once", std::string(), pdb);
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+        CHECK(logged.has("WP66-CL", "why=the recorded command line cannot be read (the command line is empty)"));
+    }
+    SUBCASE("no S_BUILDINFO (the compiland's record turned into S_SKIP)") {
+        const Rewritten pdb = rewritten("c1_wp40_once.pdb", "c1_no_buildinfo.pdb", [](std::vector<std::byte>& b) {
+            const std::vector<std::size_t> at = find_all(b, {0x06, 0x00, 0x4C, 0x11, 0x10, 0x10, 0x00, 0x00});
+            REQUIRE(at.size() == 1);
+            b[at[0] + 2] = static_cast<std::byte>(0x07);
+            b[at[0] + 3] = static_cast<std::byte>(0x00);
+        });
+        const TraceLog logged;
+        const Case c("c1_wp40_once", std::string(), pdb);
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+        CHECK(logged.has("WP66-CL", "why=the recorded command line cannot be read (the compiland has no S_BUILDINFO)"));
+    }
+}
+
+TEST_CASE("WP-70 review of d789264 (finding 3): a record in a known site whose inlinee cannot be read makes the cross-procedure check give up") {
+    // k1 with the inlinee of call<lambda_2>'s site (0x1019, lambda_2's call operator) pointed at an id the IPI does not hold.
+    const Rewritten pdb = rewritten("k1_elsewhere.pdb", "k1_bad_inlinee.pdb", [](std::vector<std::byte>& b) {
+        const std::vector<std::size_t> at = find_all(b, {0x4D, 0x11, 0xB0, 0x00, 0x00, 0x00, 0x6C, 0x01, 0x00, 0x00, 0x19, 0x10, 0x00, 0x00});
+        REQUIRE(at.size() == 1);
+        b[at[0] + 10] = static_cast<std::byte>(0xFF);
+        b[at[0] + 11] = static_cast<std::byte>(0x7F);
+    });
+    const TraceLog logged;
+    const Case c("k1_elsewhere", std::string(), pdb);
+    CAPTURE(c.errors());
+    CHECK_FALSE(c.accepted());
+    CHECK(c.by_site() == 0);
+    CHECK_FALSE(bound(c, kX));
+    CHECK(logged.has("WP66-SITE-NO", "in an inline site whose inlinee cannot be read"));
 }
