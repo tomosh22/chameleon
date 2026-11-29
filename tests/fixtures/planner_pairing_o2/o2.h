@@ -59,3 +59,9 @@ void o2_ksame_step();
 int o2_ksame_value();  // 990000 + n
 int o2_ksame_made();   // stays 1
 int o2_ksame_mark();
+// WP-68 (R-76 (1)): scope.cpp, two out-of-line functions `o2sa::scope_h` and `o2sb::scope_h` (one last name component); the edit
+// scope_13 moves the static `sy` from o2sb's to o2sa's, which must be new (never the other function's running object).
+void o2_scope_step();
+int o2_scope_a();     // 1; after scope_13 940000 + the ticks since the reload
+int o2_scope_b();     // 930000 + n; after scope_13 1
+int o2_scope_mark();  // 1; after scope_13 13
