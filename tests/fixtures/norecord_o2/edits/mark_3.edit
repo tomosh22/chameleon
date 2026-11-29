@@ -1,0 +1,9 @@
+--- a/norecord.cpp
++++ b/norecord.cpp
+@@ -39,5 +39,5 @@
+ 
+ int nr_mark()
+ {
+-    return 1;
++    return 3;
+ }

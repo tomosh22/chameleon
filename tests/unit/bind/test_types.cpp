@@ -498,6 +498,9 @@ std::string call_operator_symbol(int n, const std::string& function = "?1??f@@YA
 }
 
 struct LambdaWorld {
+    // (WP-69: `compiler`, the S_COMPILE3 version of the old compiland; a lambda's new static is refused unless it is clang's or
+    // its call operator has an old procedure.)
+    explicit LambdaWorld(const std::string& compiler = "Test Compiler 19.44", std::uint16_t frontend_minor = 29) : w(compiler, 19, frontend_minor) {}
     SynthWorld w;
     Types types;
     // An old lambda of `function` whose operator() holds `sname` at data offset `at` and its guard right after.
@@ -630,7 +633,9 @@ TEST_CASE("lambda statics: a changed set of lambdas is ambiguous (CML3207), not 
 }
 
 TEST_CASE("lambda statics: lambdas of a function that had no such static are new; other functions' statics are not touched") {
-    LambdaWorld lw;
+    // The old compiland is clang-cl's (WP-69: under any other compiler the new lambdas' statics are refused, below).
+    LambdaWorld lw("clang version 18.1.3");
+    lw.w.tu_buildinfo();  // clang-cl's S_BUILDINFO: an empty command line
     lw.lambda(1, 0x60, 0x20);
     lw.lambda(2, 0x70, 0x30);
     lw.open();
@@ -657,6 +662,280 @@ TEST_CASE("lambda statics: lambdas of a function that had no such static are new
         CHECK(contains(s.reason, "no lambda of that function"));
     }
     CHECK(r->new_globals.size() == 2);
+}
+
+TEST_CASE("WP-69: the same plan with an old compiland that is not provably clang-cl's: g's new lambdas' statics are refused") {
+    // g's lambdas have no call operator in the old compiland, so nothing proves that their statics have no unrecorded live
+    // object there (cl with /OPT:REF records them nowhere); f's lambdas, whose call operators are kept, are paired as before.
+    LambdaWorld lw;
+    lw.lambda(1, 0x60, 0x20);
+    lw.lambda(2, 0x70, 0x30);
+    lw.open();
+    const std::string in_g = "?1??g@@YAXXZ@";
+    SynthObj o;
+    const std::uint32_t d = o.section(".data", kData, 0x60);
+    o.symbol(static_in_lambda("sname", 1), 0x20, static_cast<std::int32_t>(d), false, false);
+    o.symbol(static_in_lambda("$TSS0", 1), 0x28, static_cast<std::int32_t>(d), false, false);
+    o.symbol(static_in_lambda("sname", 2), 0x30, static_cast<std::int32_t>(d), false, false);
+    o.symbol(static_in_lambda("$TSS0", 2), 0x38, static_cast<std::int32_t>(d), false, false);
+    o.symbol(static_in_lambda("sname", 1, in_g), 0x40, static_cast<std::int32_t>(d), false, false);
+    o.symbol(static_in_lambda("sname", 2, in_g), 0x50, static_cast<std::int32_t>(d), false, false);
+    Built b = o.build();
+    std::vector<cml::Diag> errors;
+    BindPlan partial;
+    auto r = plan_bind(lw.w.input(b), &errors, &partial);
+    REQUIRE_FALSE(r.has_value());
+    REQUIRE(errors.size() == 2);
+    for (const cml::Diag& e : errors) {
+        CHECK(e.id() == "CML3207");
+        CHECK(contains(e.message, "g::<lambda_"));
+        CHECK(contains(e.message, "keeps no procedure of its lambda's call operator"));
+    }
+    CHECK(decision(partial, static_in_lambda("sname", 1)).old_address.rva == 0x3020);
+    CHECK(decision(partial, static_in_lambda("sname", 2)).old_address.rva == 0x3030);
+}
+
+TEST_CASE("WP-69 (review of 9ad84e7, item 1): a lambda's static in a scope with a function pointer, std::function or $M is read") {
+    // New statics of lambdas of functions whose parameters use the forms local_scope_key's grammar reads (P6, $$A6, $M, $H): the
+    // check reads their chain, so a cl compiland refuses them for the reason the rule gives (no kept call operator), and clang-cl's
+    // (an empty command line) lets them be new.
+    const char* const names[] = {
+        "?s@?1???R<lambda_0>@?0??f_fp@@YAPEAXP6AXXZ@Z@QEBA?A?<auto>@@XZ@4HA",
+        "?s@?1???R<lambda_1>@?0??f_fn@@YAPEAXV?$function@$$A6AXXZ@std@@@Z@QEBA?A?<auto>@@XZ@4HA",
+        "?s@?1???R<lambda_12>@?0??f_m@@YAPEAXU?$Val@$MH02@@@Z@QEBA?A?<auto>@@XZ@4HA",
+        "?s@?1???R<lambda_1>@?0??f_mi@@YAPEAXU?$MemMI@$H?c@MI@@QEAAXXZA@@@@Z@QEBA?A?<auto>@@XZ@4HA",
+    };
+    for (const bool clang : {false, true}) {
+        CAPTURE(clang);
+        LambdaWorld lw(clang ? "clang version 18.1.3" : "Microsoft (R) Optimizing Compiler", 44);
+        if (clang) {
+            lw.w.tu_buildinfo();
+        }
+        lw.lambda(1, 0x60, 0x20);
+        lw.open();
+        SynthObj o;
+        const std::uint32_t d = o.section(".data", kData, 0x60);
+        o.symbol(static_in_lambda("sname", 1), 0x20, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("$TSS0", 1), 0x28, static_cast<std::int32_t>(d), false, false);
+        std::uint32_t at = 0x30;
+        for (const char* n : names) {
+            o.symbol(n, at, static_cast<std::int32_t>(d), false, false);
+            at += 8;
+        }
+        Built b = o.build();
+        std::vector<cml::Diag> errors;
+        auto r = plan_bind(lw.w.input(b), &errors);
+        if (clang) {
+            REQUIRE_MESSAGE(r.has_value(), err(r));
+            for (const char* n : names) {
+                CHECK(decision(*r, n).decision == DecisionKind::PatchNewData);
+            }
+        } else {
+            REQUIRE_FALSE(r.has_value());
+            CHECK(errors.size() == 4);
+            for (const cml::Diag& e : errors) {
+                CAPTURE(e.message);
+                CHECK(e.id() == "CML3207");
+                CHECK(contains(e.message, "keeps no procedure of its lambda's call operator"));
+                CHECK_FALSE(contains(e.message, "cannot be read"));
+            }
+        }
+    }
+}
+
+TEST_CASE("WP-69 (d): a cl compiland whose recorded command line proves inlining off lets a new lambda's static be new") {
+    // The plan above (g's two new lambdas) against a cl compiland with this S_ENVBLOCK command line ("" = no S_ENVBLOCK and no
+    // S_BUILDINFO). New with inlining provably off; refused (CML3207) otherwise, the last of conflicting options winning.
+    struct Row {
+        const char* cmd;
+        bool is_new;
+    };
+    const Row rows[] = {
+        {"/c /Zi /Od /Gy logic.cpp", true},                     // (i)
+        {"-c -Zi -Od logic.cpp", true},                          // (i), '-' options
+        {"/c /Od /Ob0 logic.cpp", true},                         // (i)
+        {"/c /Od /GL /GL- logic.cpp", true},                     // (i), the last of /GL and /GL- wins
+        {"/c \"/Fo C:\\o dir\\x.obj\" /Od logic.cpp", true},   // (i), a quoted option
+        {"/c /Zi /O2 /Ob0 logic.cpp", true},                     // (ii)
+        {"/c /O2 /Ob2 /Ob0 logic.cpp", true},                    // (ii): the last /Ob is /Ob0
+        {"/c /O2 /Ob0 /Oi logic.cpp", true},                     // (ii): /Oi is no optimisation level
+        {"/c /O2 /Od logic.cpp", false},                         // (i) needs /Od alone, (ii) an /Ob0
+        {"/c /Od /Oi /Oy- logic.cpp", false},
+        {"/c /Ob0 /O2 logic.cpp", false},
+        {"/c /O2 /Ob0 /Ot logic.cpp", false},
+        {"/c /Ob0 /Og logic.cpp", false},
+        {"/c /O2 logic.cpp", false},
+        {"/c /O1 logic.cpp", false},
+        {"/c /Ox logic.cpp", false},
+        {"/c /Od /Ob2 logic.cpp", false},
+        {"/c /Ob1 /Od logic.cpp", false},
+        {"/c /Od /GL logic.cpp", false},
+        {"/c /Oxs /Od logic.cpp", false},                        // an /O form that is not read
+        {"/c /Od /d2SSAOptimizer- logic.cpp", false},            // a back-end switch
+        {"/c /Od /d1reportTime logic.cpp", false},
+        {"/c /Od \"/DX=\\\"y\\\"\" logic.cpp", false},          // an escaped quote
+        {"/c /Od \"/Fo unclosed logic.cpp", false},              // a quote left open
+        {"/c @flags.rsp /Od logic.cpp", false},
+        {"/c /Od /Bt logic.cpp", true},                          // (review of 9ad84e7, item 6) timing: allowed
+        {"/c /Od /Bt+ logic.cpp", true},
+        {"/c /Od /Bv logic.cpp", true},
+        {"/c /Od /B2C:\\tools\\c2x.dll logic.cpp", false},   // another back end
+        {"/c /Od /B1C:\\tools\\c1x.dll logic.cpp", false},
+        {"/c /Od /Bxc1xx.exe logic.cpp", false},
+        {"/c logic.cpp", false},
+        {"   ", false},
+        {"", false},
+    };
+    for (const Row& row : rows) {
+        CAPTURE(row.cmd);
+        LambdaWorld lw("Microsoft (R) Optimizing Compiler", 44);
+        if (row.cmd[0] != '\0') {
+            lw.w.tu().symbols.envblock({{"cwd", "C:\\proj"}, {"cl", "C:\\tools\\cl.exe"}, {"cmd", row.cmd}, {"src", "C:\\proj\\src\\logic.cpp"}});
+        }
+        lw.lambda(1, 0x60, 0x20);
+        lw.lambda(2, 0x70, 0x30);
+        lw.open();
+        const std::string in_g = "?1??g@@YAXXZ@";
+        SynthObj o;
+        const std::uint32_t d = o.section(".data", kData, 0x60);
+        o.symbol(static_in_lambda("sname", 1), 0x20, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("$TSS0", 1), 0x28, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("sname", 2), 0x30, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("$TSS0", 2), 0x38, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("sname", 1, in_g), 0x40, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("sname", 2, in_g), 0x50, static_cast<std::int32_t>(d), false, false);
+        Built b = o.build();
+        std::vector<cml::Diag> errors;
+        BindPlan partial;
+        auto r = plan_bind(lw.w.input(b), &errors, &partial);
+        CAPTURE(errors.empty() ? std::string() : errors.front().message);
+        if (row.is_new) {
+            REQUIRE(r.has_value());
+            for (int n = 1; n <= 2; ++n) {
+                CHECK(decision(*r, static_in_lambda("sname", n, in_g)).decision == DecisionKind::PatchNewData);
+            }
+        } else {
+            CHECK_FALSE(r.has_value());
+            CHECK(errors.size() == 2);
+            for (const cml::Diag& e : errors) {
+                CHECK(e.id() == "CML3207");
+                CHECK(contains(e.message, "keeps no procedure of its lambda's call operator"));
+            }
+        }
+        CHECK(decision(r ? *r : partial, static_in_lambda("sname", 1)).old_address.rva == 0x3020);
+    }
+}
+
+TEST_CASE("WP-69 (review of e7a8a47, items 5 and 6; review of 9ad84e7, items 2 to 4): the clang exemption needs no LTO, (d) a probed cl front end") {
+    // g's two new lambdas, as above, against an old compiland of this compiler, front end and command line: one recorded in an
+    // S_ENVBLOCK, or in clang-cl's S_BUILDINFO (`info`).
+    enum class Info : std::uint8_t {
+        EnvBlock,      // `cmd` in an S_ENVBLOCK
+        Empty,         // an S_BUILDINFO whose LF_BUILDINFO's CommandLine is no record (clang-cl's shape)
+        BuildInfo,     // `cmd` as the CommandLine of an S_BUILDINFO
+        None,          // neither record
+        MissingId,     // the CommandLine names an IPI record that is not there
+        FourArgs,      // an LF_BUILDINFO with four arguments (no CommandLine)
+        Truncated,     // an LF_BUILDINFO that claims five arguments and holds two
+        NotBuildInfo,  // the S_BUILDINFO names a record that is not an LF_BUILDINFO
+    };
+    struct Row {
+        const char* compiler;
+        std::uint16_t minor;
+        Info info;
+        const char* cmd;
+        bool is_new;
+    };
+    const char* const clang = "clang version 18.1.3";
+    const char* const msvc = "Microsoft (R) Optimizing Compiler";
+    const Row rows[] = {
+        {clang, 29, Info::Empty, "", true},                                         // (a): clang-cl's normal shape
+        {clang, 29, Info::None, "", false},                                         // nothing recorded: not provably without LTO
+        {clang, 29, Info::MissingId, "", false},
+        {clang, 29, Info::FourArgs, "", false},
+        {clang, 29, Info::Truncated, "", false},
+        {clang, 29, Info::NotBuildInfo, "", false},
+        {clang, 29, Info::EnvBlock, "-cc1 -O2 -emit-obj logic.cpp", true},          // (a)
+        {clang, 29, Info::BuildInfo, "-cc1 -O2 -emit-obj logic.cpp", true},         // (a)
+        {clang, 29, Info::EnvBlock, "-cc1 -O2 -flto=thin -emit-obj logic.cpp", false},
+        {clang, 29, Info::EnvBlock, "-cc1 -O2 -flto -emit-obj logic.cpp", false},
+        {clang, 29, Info::EnvBlock, "/c /O2 /GL logic.cpp", false},
+        {clang, 29, Info::EnvBlock, "/c /O2 -GL logic.cpp", false},
+        // (review of 9ad84e7, items 3 and 4)
+        {clang, 29, Info::EnvBlock, "/c /O2 /clang:-flto logic.cpp", false},
+        {clang, 29, Info::EnvBlock, "/c /O2 -Xclang -flto-unit logic.cpp", false},
+        {clang, 29, Info::EnvBlock, "/c /O2 \"-flto=full\" logic.cpp", false},     // quoted
+        {clang, 29, Info::EnvBlock, "/c /O2 @args.rsp logic.cpp", false},           // a response file
+        {clang, 29, Info::EnvBlock, "/c /O2 \"@args.rsp\" logic.cpp", false},
+        {clang, 29, Info::EnvBlock, "/c /O2 -DMAIL=a@b logic.cpp", true},           // an '@' inside a token
+        {clang, 29, Info::EnvBlock, "/c /O2 \"-DX=\\\"a b\\\"\" logic.cpp", true},  // an escaped quote: one token
+        {clang, 29, Info::EnvBlock, "/c /O2 \"-DX=\\\" -flto\" logic.cpp", false},  // ... whose text holds "-flto"
+        {clang, 29, Info::EnvBlock, "/c /O2 -DP=C:\\dir\\ logic.cpp", true},        // backslashes before no quote
+        {msvc, 44, Info::EnvBlock, "/c /Od logic.cpp", true},                       // (d)
+        {msvc, 43, Info::EnvBlock, "/c /Od logic.cpp", false},                      // a front end the probe did not read
+        {msvc, 44, Info::Empty, "", false},                                         // (a) is clang's only
+    };
+    for (const Row& row : rows) {
+        CAPTURE(row.compiler);
+        CAPTURE(row.minor);
+        CAPTURE(static_cast<int>(row.info));
+        CAPTURE(row.cmd);
+        LambdaWorld lw(row.compiler, row.minor);
+        tp::Ipi& ipi = lw.w.spec.ipi;
+        switch (row.info) {
+            case Info::EnvBlock:
+                lw.w.tu().symbols.envblock({{"cwd", "C:\\proj"}, {"cl", "C:\\tools\\cl.exe"}, {"cmd", row.cmd}, {"src", "C:\\proj\\src\\logic.cpp"}});
+                break;
+            case Info::Empty:
+            case Info::BuildInfo:
+                lw.w.tu_buildinfo(row.cmd);
+                break;
+            case Info::None:
+                break;
+            case Info::MissingId:
+                lw.w.tu_buildinfo("", 0x7FFF);
+                break;
+            case Info::FourArgs: {
+                const std::uint32_t cwd = ipi.string_id("C:\\proj");
+                lw.w.tu().symbols.buildinfo(ipi.buildinfo({cwd, 0, 0, 0}));
+                break;
+            }
+            case Info::Truncated: {
+                tp::Bytes body;
+                tp::put16(body, 5);
+                tp::put32(body, ipi.string_id("C:\\proj"));
+                tp::put32(body, 0);
+                lw.w.tu().symbols.buildinfo(ipi.record(0x1603, body));
+                break;
+            }
+            case Info::NotBuildInfo:
+                lw.w.tu().symbols.buildinfo(ipi.string_id("C:\\proj"));
+                break;
+        }
+        lw.lambda(1, 0x60, 0x20);
+        lw.lambda(2, 0x70, 0x30);
+        lw.open();
+        const std::string in_g = "?1??g@@YAXXZ@";
+        SynthObj o;
+        const std::uint32_t d = o.section(".data", kData, 0x60);
+        o.symbol(static_in_lambda("sname", 1), 0x20, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("$TSS0", 1), 0x28, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("sname", 2), 0x30, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("$TSS0", 2), 0x38, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("sname", 1, in_g), 0x40, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("sname", 2, in_g), 0x50, static_cast<std::int32_t>(d), false, false);
+        Built b = o.build();
+        std::vector<cml::Diag> errors;
+        auto r = plan_bind(lw.w.input(b), &errors);
+        CAPTURE(errors.empty() ? std::string() : errors.front().message);
+        CHECK(r.has_value() == row.is_new);
+        if (!row.is_new) {
+            CHECK(errors.size() == 2);
+            for (const cml::Diag& e : errors) {
+                CHECK(e.id() == "CML3207");
+            }
+        }
+    }
 }
 
 TEST_CASE("lambda statics: without type records the planner does what it did before WP-37") {

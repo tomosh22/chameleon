@@ -723,6 +723,37 @@ TEST_CASE("build_env: crafted IPI string lists are rejected, not expanded") {
         REQUIRE(env);
         CHECK(env->command().value() == "abc");
     }
+    SUBCASE("WP-69: an argument naming an IPI record that is not there reads as empty, and is listed in `missing`") {
+        Ipi ipi;
+        const std::uint32_t cwd = ipi.string_id("C:\\x");
+        const std::uint32_t bi = ipi.buildinfo({cwd, 0, 0, 0, 0x7FFF});
+        auto [spec, m] = make(std::move(ipi));
+        m.symbols.buildinfo(bi);
+        spec.modules.push_back(std::move(m));
+        write_file(dir.file("missing.pdb"), build(spec));
+        auto r = PdbIndex::open_pdb(dir.file("missing.pdb"), opts);
+        REQUIRE(r);
+        auto env = (*r)->build_env(0);
+        REQUIRE(env);
+        CHECK(env->command().value().empty());
+        REQUIRE(env->missing.size() == 1);
+        CHECK(env->missing[0] == "cmd");
+    }
+    SUBCASE("WP-69: an argument that is no record (id 0, clang-cl's command line) is empty and not missing") {
+        Ipi ipi;
+        const std::uint32_t cwd = ipi.string_id("C:\\x");
+        const std::uint32_t bi = ipi.buildinfo({cwd, 0, 0, 0, 0});
+        auto [spec, m] = make(std::move(ipi));
+        m.symbols.buildinfo(bi);
+        spec.modules.push_back(std::move(m));
+        write_file(dir.file("empty.pdb"), build(spec));
+        auto r = PdbIndex::open_pdb(dir.file("empty.pdb"), opts);
+        REQUIRE(r);
+        auto env = (*r)->build_env(0);
+        REQUIRE(env);
+        CHECK(env->command().value().empty());
+        CHECK(env->missing.empty());
+    }
 }
 
 TEST_CASE("file_count matches compiland_files(), also for modules the source-info table does not cover") {
