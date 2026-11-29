@@ -10,9 +10,14 @@
 int g_scope_a = 0;
 int g_scope_b = 0;
 
+namespace {
+int s_scope_calls = 0;  // (each scope_h refers to it, so that no linker folds one with another function)
+}  // namespace
+
 namespace o2sa {
 __declspec(noinline) int scope_h(int v)
 {
+    ++s_scope_calls;
     return v;
 }
 }  // namespace o2sa
@@ -21,6 +26,7 @@ namespace o2sb {
 __declspec(noinline) int scope_h(int v)
 {
     static int sy = 930000;
+    ++s_scope_calls;
     sy += v;
     return sy;
 }
@@ -44,5 +50,5 @@ int o2_scope_b()
 
 int o2_scope_mark()
 {
-    return 1;
+    return s_scope_calls > 0 ? 1 : 0;
 }

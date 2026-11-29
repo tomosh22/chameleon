@@ -4,6 +4,7 @@
 #    Visual Studio LLVM is installed, clang-cl, both /O2 /Ob2 /Z7 as the fixture's cells, each old image linked without a CRT.
 # For each it prints the POS lines (every data record of the module with the scopes around it), the module dump and this
 # commit's plan (plan.exe).
+# Round 2: this commit's planner (R-76's rules) and the final scope.cpp / scope_13.edit.
 param(
   [Parameter(Mandatory = $true)][string]$Work,
   [Parameter(Mandatory = $true)][string]$Plan,
@@ -107,4 +108,25 @@ foreach ($cc in $compilers) {
   Copy-Item "$d\fx_scope.exe" "$out\fx_scope.$n.exe"
   Copy-Item "$d\fx_scope.pdb" "$out\fx_scope.$n.pdb"
   Copy-Item "$d\fx_scope.new.obj" "$out\fx_scope.$n.patch.obj"
+}
+
+# Round 2: WP-68's clang cases of tests/unit/bind/wp64 (k11..k16) built with cl, to read what cl records of them.
+$k = Join-Path $Work 'wp64cl'
+New-Item -ItemType Directory -Force -Path $k | Out-Null
+Copy-Item "$repo\tests\unit\bind\wp64\src\*" $k
+$kflags = @('/nologo', '/O2', '/Ob2', '/Z7', '/std:c++17', '/GS-', '/c', '/W0')
+& cl @kflags /Oi- "$k\support.cpp" "/Fo$k\support.obj"
+if ($LASTEXITCODE -ne 0) { throw 'wp64 support.cpp' }
+foreach ($c in @('k11_functor', 'k12_cross_scope', 'k13_overload', 'k14_template_args', 'k15_functor_edited', 'k16_functor_outofline')) {
+  & cl @kflags "$k\$c.old.cpp" "/Fo$k\$c.old.obj"
+  if ($LASTEXITCODE -ne 0) { Write-Host "ERROR cl $c.old"; continue }
+  & cl @kflags "$k\$c.new.cpp" "/Fo$k\$c.new.obj"
+  if ($LASTEXITCODE -ne 0) { Write-Host "ERROR cl $c.new"; continue }
+  & link /nologo /DEBUG:FULL /OPT:REF /OPT:ICF /NODEFAULTLIB /ENTRY:main /SUBSYSTEM:CONSOLE /INCREMENTAL:NO "/OUT:$k\$c.exe" "/PDB:$k\$c.pdb" "$k\support.obj" "$k\$c.old.obj" "$Work\crt_stubs.obj"
+  if ($LASTEXITCODE -ne 0) { Write-Host "ERROR link $c"; continue }
+  Write-Host "=== wp64 $c / cl"
+  Show-Case "$k\$c.pdb" "$k\$c.new.obj" "$k\$c.exe" "$c.old.obj" "$c/cl"
+  Copy-Item "$k\$c.exe" "$out\$c.cl.exe"
+  Copy-Item "$k\$c.pdb" "$out\$c.cl.pdb"
+  Copy-Item "$k\$c.new.obj" "$out\$c.cl.patch.obj"
 }

@@ -843,30 +843,170 @@ TEST_CASE("WP-64 (R-72, review of e62324d, nit 4; check of 5e75711): a record an
     }
 }
 
-// ---- R-76 (known defects, not WP-64's: filed for the next wave) ------------------------------------------------------------
-// These assert TODAY's behaviour, so that R-76 starts from them; each is a silent reset or a wrong pairing to be fixed there.
+// ---- WP-68 (R-76, ADR-0049): the pairing defects WP-64's reviews found, on real clang 18 inputs -------------------------------
+// k11 and k12 were WP-64's known-defect tests (k11: decided new, a silent reset; k12: a::h's new static took b::h's live object).
+// They now assert the correct verdicts. k13..k16 are WP-68's.
 
-TEST_CASE("R-76 known defect: a functor's inlined operator() static is decided new (excluded from WP-64's search)") {
+namespace {
+
+const char* const kFunctorY11 = "?y@?1???RF@?A0x76C01D42@@QEAAAEAUObj@@XZ@4U2@A";
+
+// Never bound to a record of `proc` (another function's object).
+void check_not_from(const Case& c, const std::string& symbol, const std::string& proc) {
+    const SymbolDecision& d = c.decision(symbol);
+    CHECK_FALSE((d.decision == DecisionKind::BindOldData && d.old_address.rva == c.record_rva(proc)));
+}
+
+}  // namespace
+
+TEST_CASE("WP-68 (R-76 (2)): a functor's inlined operator() static is kept by its caller's code (k11, was decided new)") {
     // `namespace { struct F { Obj& operator()() { static Obj y = make(1); return y; } }; }` inlined into f, g edited. The static's
-    // function is named `operator()`, which WP-64's search leaves to WP-40/56 (lambdas); they find no lambda, and the static is
-    // decided new: the patched f constructs y again (a silent reset). R-76 must bind it or refuse it.
+    // function is a functor's `operator()`, not a closure's: WP-64's search finds the record `y` in f and WP-57's proof keeps it
+    // (f is the old code and refers to the static). On main it was decided new: the patched f constructed y again.
     const Case c("k11_functor");
-    const std::string all = c.errors();
-    CAPTURE(all);
-    CHECK(c.planned);
-    const SymbolDecision& y = c.decision("?y@?1???RF@?A0x76C01D42@@QEAAAEAUObj@@XZ@4U2@A");
-    CHECK(y.decision == DecisionKind::PatchNewData);  // KNOWN DEFECT (R-76): should be bound or refused
-    CHECK(contains(y.reason, "has no record in compiland"));
+    check_by_code(c, kFunctorY11, {"f"}, true);
+    CHECK(contains(c.plan.inlined_owner_statics.front().risk, "'(anonymous namespace)::F::operator()' could not be shown to have a procedure of its own there"));
 }
 
-TEST_CASE("R-76 known defect: static_candidates pairs a new a::h::y with b::h's record by the last name component") {
-    // a::h and b::h are out-of-line procedures; only b::h had `static int y`. The patch moves it: b::h loses its `y`, a::h gains
-    // one. The record `y` of b::h matches a::h's static by the procedure's last component (`h`), and a::h's new static takes
-    // b::h's live object (a wrong pairing). R-76 must compare the whole scope.
-    const Case c("k12_cross_scope");
-    const std::string all = c.errors();
-    CAPTURE(all);
-    const SymbolDecision& ay = c.decision("?y@?1??h@a@@YAHH@Z@4HA");
-    CHECK(ay.decision == DecisionKind::BindOldData);  // KNOWN DEFECT (R-76): a::h's new static should be new
-    CHECK(ay.old_address.rva == c.record_rva("b::h"));
+TEST_CASE("WP-68 (R-76 (2)): a functor's inlined operator() static is refused when its caller is edited (k15)") {
+    const Case c("k15_functor_edited");
+    CHECK(c.decision("?y@?1???RF@?A0xD08907F0@@QEAAAEAUObj@@XZ@4U2@A").decision == DecisionKind::BindOldData);
+    check_by_code(c, "?y@?1???RF@?A0xD08907F0@@QEAAAEAUObj@@XZ@4U2@A", {"f"}, false, "the code of 'f' changed");
 }
+
+TEST_CASE("WP-68 (R-76 (1)): a functor's out-of-line operator() keeps its static by its full name (k16)") {
+    // `__declspec(noinline) Obj& operator()()`: the record `y` lies in the procedure `(anonymous namespace)::F::operator()`, which is
+    // the static's function by its full name. Paired as before, not listed.
+    const Case c("k16_functor_outofline");
+    CAPTURE(c.errors());
+    REQUIRE(c.planned);
+    const SymbolDecision& d = c.decision("?y@?1???RF@?A0xE722771B@@QEAAAEAUObj@@XZ@4U2@A");
+    CHECK(d.decision == DecisionKind::BindOldData);
+    CHECK(d.source == BindSource::CompilandStatic);
+    CHECK(d.old_address.rva == c.record_rva("`anonymous namespace'::F::operator()"));
+    CHECK(c.plan.inlined_owner_statics.empty());
+}
+
+TEST_CASE("WP-68 (R-76 (1)): a new a::h::y never takes b::h's record by the last name component (k12, was paired with it)") {
+    // a::h and b::h are out-of-line procedures; only b::h had `static int y`. The patch moves it: b::h loses its `y`, a::h gains one.
+    // b::h's record is no candidate of a::h's static (its full name is b::h), and a::h has a procedure of its own (its public name),
+    // which holds no `y`: the static is new.
+    const Case c("k12_cross_scope");
+    CAPTURE(c.errors());
+    CHECK(c.planned);
+    const SymbolDecision& ay = c.decision("?y@?1??h@a@@YAHH@Z@4HA");
+    CHECK(ay.decision == DecisionKind::PatchNewData);
+    CHECK(contains(ay.reason, "has no record in compiland"));
+    check_not_from(c, "?y@?1??h@a@@YAHH@Z@4HA", "b::h");
+}
+
+TEST_CASE("WP-68 (R-76 (1)): an overload's static never takes another overload's record (k13: h(int) gains y, h(long long) loses it)") {
+    // Two internal overloads `h`, each out of line. The record of h(long long) is no candidate of h(int)'s static (its signature is
+    // another's); h(int) has a procedure of its own (its name and the patch's signature), so the static would be new, and WP-52's
+    // reset rule then refuses it: the record lies in a procedure of a function of its name (overloads collapse there).
+    const Case c("k13_overload");
+    CAPTURE(c.errors());
+    CHECK_FALSE(c.planned);
+    check_not_from(c, "?y@?1??h@@YAHH@Z@4HA", "h");
+    CHECK(contains(c.errors(), "CML3207: static data 'h::y' ('?y@?1??h@@YAHH@Z@4HA') in k13_overload.patch.obj would be new in the patch"));
+}
+
+TEST_CASE("WP-68 (R-76 (1)): another instantiation's static never takes the old one's record (k14: kt<1> -> kt<2>, out of line)") {
+    // `template <int N> static __declspec(noinline) int kt(int)`; the old f calls kt<1>, the patch's kt<2>. kt<1>'s record matched
+    // kt<2>'s static by the last component `kt` (template arguments stripped). It is no candidate now (kt<1> is not kt<2>); kt<2>
+    // has no procedure of its own in the old image, so WP-64's fail-closed path takes it: listed for kt<1>'s code, which the patch
+    // no longer has, and refused.
+    const Case c("k14_template_args");
+    CAPTURE(c.errors());
+    const char* const y2 = "?y@?1???$kt@$01@@YAHH@Z@4HA";
+    REQUIRE(c.plan.inlined_owner_statics.size() == 1);
+    CHECK(c.plan.inlined_owner_statics.front().proc == "kt<1>");
+    REQUIRE(c.owner_proof.size() >= 1);
+    CHECK(c.owner_proof.front().id() == "CML3207");
+    CHECK(contains(c.owner_proof.front().message, y2));
+}
+
+TEST_CASE("WP-68 (R-76 (1)): the fixture's step scope_13 makes o2sa::scope_h's static new, never o2sb::scope_h's object (clang 18)") {
+    // tests/fixtures/planner_pairing_o2's scope.cpp before and after scope_13, compiled as the fixture's clang-cl cells compile it.
+    const Case c("fx_scope_13", "fxs");
+    CAPTURE(c.errors());
+    REQUIRE(c.planned);
+    const char* const sa = "?sy@?1??scope_h@o2sa@@YAHH@Z@4HA";
+    CHECK(c.decision(sa).decision == DecisionKind::PatchNewData);
+    CHECK(contains(c.decision(sa).reason, "has no record in compiland"));
+    CHECK(c.record_rva("o2sb::scope_h", "sy") != kNoRva);
+}
+
+TEST_CASE("WP-68 (R-76 (3), cl's shape): a new lambda static next to a site of an unclaimed closure of its function is refused") {
+    // A synthetic cl compiland (front end 20) as k5_renumbered's (test_cl_inline_sites.cpp) with one more procedure: the old
+    // `call<lambda_2>` inlined f's lambda_2, whose `x` lies in that site; the patch's lambda_1 has an `x` and no record of its own
+    // (an edit deleted the lambda in front of it). The closure's number is not compared: lambda_2 is a closure of f, so the record
+    // may be x's running object and x is refused (CML3207). `claimed`: the old call operator of lambda_2 is also a procedure, with
+    // a `z` that the patch's lambda_1::z is bound to; lambda_2 is then that static's closure, and x is new (the rule asks only of
+    // closures that no bound static claims).
+    for (const bool claimed : {false, true}) {
+        CAPTURE(claimed);
+        SynthWorld w = basic_world(false, "Microsoft (R) Optimizing Compiler", 20);
+        tp::TypeSet tpi;
+        const std::uint32_t args = tpi.add(tp::kLfArgList, tp::lf_arglist({}));
+        const std::uint32_t fn_void = tpi.add(tp::kLfProcedure, tp::lf_procedure(tp::kTVoid, args, 0));
+        const std::uint32_t cls = tpi.add(tp::kLfClass, tp::lf_udt("`f'::`2'::<lambda_2>", ".?AV<lambda_2>@?1??f@@YAXXZ@", true));
+        const std::uint32_t this_ptr = tpi.add(tp::kLfPointer, tp::lf_pointer(cls, tp::kPtr64 | 0x400));
+        const std::uint32_t op_type = tpi.add(tp::kLfMFunction, tp::lf_mfunction(tp::kTInt, cls, this_ptr, args, 0));
+        const std::uint32_t op_id = w.spec.ipi.record(tp::kLfMFuncId, tp::lf_mfunc_id(cls, op_type, "operator()"));
+        tp::Records& r = w.tu().symbols;
+        r.proc(0x1110, "f", SynthWorld::kTextSec, 0x60, 0x20, 0, fn_void);
+        r.end();
+        if (claimed) {
+            r.proc(0x110F, "`f'::`2'::<lambda_2>::operator()", SynthWorld::kTextSec, 0x80, 0x10, 0, op_type);
+            r.data(0x110C, "z", SynthWorld::kDataSec, 0x20);
+            r.end();
+        }
+        r.proc(0x110F, "call<`f'::`2'::<lambda_2> >", SynthWorld::kTextSec, 0x90, 0x30, 0, fn_void);
+        // The site of lambda_2's call operator, closed where it says (its S_INLINESITE_END's offset in the module stream).
+        tp::Records inner;
+        inner.data(0x110C, "x", SynthWorld::kDataSec, 0x10);
+        const std::uint32_t site_at = static_cast<std::uint32_t>(4 + r.bytes().size());
+        tp::Bytes b;
+        tp::put32(b, 0);
+        tp::put32(b, site_at + 20 + static_cast<std::uint32_t>(inner.bytes().size()));  // 20: this record, padded
+        tp::put32(b, op_id);
+        b.push_back(0x0B);
+        b.push_back(0x04);
+        r.add(0x114D, b);
+        r.raw(inner.bytes());
+        r.add(0x114E, tp::Bytes());
+        r.end();
+        tpi.add_to(w.spec.tpi);
+        w.open();
+        SynthObj o;
+        o.compile3("Microsoft (R) Optimizing Compiler", 20, 0);
+        const std::int32_t bss = static_cast<std::int32_t>(o.section(".bss", kData, 0x40));
+        const std::string x = "?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@4HA";
+        const std::string z = "?z@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@4HA";
+        o.symbol(x, 0x10, bss, false, false);
+        if (claimed) {
+            o.symbol(z, 0x20, bss, false, false);
+        }
+        Built built = o.build();
+        std::vector<Diag> errors;
+        BindPlan partial;
+        auto res = plan_bind(w.input(built), &errors, &partial);
+        const BindPlan& p = res.has_value() ? *res : partial;
+        const std::string all = all_of(errors);
+        CAPTURE(all);
+        REQUIRE(p.find_decision(x) != nullptr);
+        CHECK(p.find_decision(x)->decision == DecisionKind::PatchNewData);
+        if (claimed) {
+            REQUIRE(p.find_decision(z) != nullptr);
+            CHECK(p.find_decision(z)->decision == DecisionKind::BindOldData);
+            CHECK(p.find_decision(z)->old_address.rva == 0x3020);
+            CHECK_FALSE(contains(all, x));
+        } else {
+            CHECK_FALSE(res.has_value());
+            CHECK(contains(all, "CML3207: static data 'f::<lambda_1>::operator()::x' ('" + x + "') in logic.cpp.obj would be new in the patch"));
+            CHECK(contains(all, "in 'call<`f'::`2'::<lambda_2> >', the inline site of '"));
+        }
+    }
+}
+

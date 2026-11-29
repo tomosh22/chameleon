@@ -236,6 +236,39 @@ min_samples = 20
 since_reload = 10
 within_s = 20
 
+# WP-68 (R-76 (1), ADR-0049): scope_13 recompiles scope.cpp, whose out-of-line o2sa::scope_h and o2sb::scope_h share their last
+# name component. The edit moves `static int sy` from o2sb::scope_h (930000 + n) to o2sa::scope_h (initialiser 940000). Until
+# WP-68 the patch's o2sa::scope_h::sy was paired with o2sb::scope_h's record by the procedure's last component (`scope_h`): the
+# probe's plans of this file on main (run 46204622620, cl and clang-cl alike) bound it to o2sb's running object, so sa would have
+# continued from 93xxxx. Now that record is no candidate (R76-FOREIGN; its procedure is o2sb::scope_h), o2sa::scope_h has a
+# procedure of its own (its public name) without a `sy`, and the static is new: applied in every cell, sa = 940000 + the ticks
+# since the reload (94xxxx, never 93xxxx), sb = 1, smark = 13. (Placed right after keep_9, whose reload applied in every cell, so
+# that this reload compiles no other file.)
+[[step]]
+kind = "edit"
+patch = "edits/scope_13.edit"
+
+[[step]]
+kind = "reload"
+within_s = 120
+
+[[step]]
+kind = "expect_reload_result"
+key = "patched"
+value = 1
+
+[[step]]
+kind = "expect_stdout"
+regex = "TICK n=\\d+ mark=[12] a=10\\d{4} b=20\\d{4} c=30\\d{4} parts=50\\d{4} pm=1 made=3 nest=7\\d{5} nmade=1 nmark=4 bits=80\\d{4} bsec=90\\d{4} bmade=2 bmark=1 nest2=60\\d{4} n2made=1 help=95\\d{4} hmade=1 hmark=6 r57=9[67]\\d{4} rmade=[12] rmark=[17] keep=98\\d{4} kmade=1 kmark=9 ksame=99\\d{4} ksmade=1 ksmark=1 sa=94\\d{4} sb=1 smark=13\\b"
+within_s = 10
+
+[[step]]
+kind = "expect_monotonic"
+key = "sa"
+min_samples = 20
+since_reload = 10
+within_s = 20
+
 # WP-64 (R-72; scope of the review of 2779baf): ksame_10 recompiles keepsame.cpp, WP-60's spike case h9_keep_helper as written:
 # ksame_name(), a `static` helper with `static O2Name ks` (__forceinline), in the edited file itself; the edit changes
 # o2_ksame_mark() only. Under clang-cl the helper has no procedure: the planner finds the record in o2_ksame_step(); WP-60's patch

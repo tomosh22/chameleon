@@ -694,3 +694,38 @@ TEST_CASE("WP-66 (round 3): an own static whose initialiser is inlined code lies
         CHECK(c.decision("?y@?1??f@@YAXXZ@4UObj@@A").old_address.rva == 0x3010);
     }
 }
+
+// ---- WP-68 (R-76 (3), ADR-0049): a renumbered lambda's only record in a site of its closure elsewhere (k5, probe run 46204622620) -------
+
+TEST_CASE("WP-68 (R-76 (3)): a lambda renumbered by the edit whose only record lies in a kept call<lambda_2> is not made new (k5)") {
+    // Old f: lambda_1 (no static) inlined into f, lambda_2 with `static Obj x` inlined into the kept `call<lambda_2>`. The edit
+    // deletes lambda_1, so the old lambda_2 is the patch's lambda_1. With /OPT:REF lambda_2's call operator is gone and its x (and
+    // $TSS0) lie only in its site in `call<lambda_2>`. On main (the probe's plan) x had no candidate and was made new: WP66-RESET
+    // compared the closure's number (lambda_2 against lambda_1). Now the site of any closure of f that no bound static claims
+    // refuses it (CML3207).
+    const char* const x = "?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAUObj@@XZ@4U3@A";
+    const auto pdb = pdb::PdbIndex::open_pdb(path_of("k5_renumbered.pdb"));
+    REQUIRE(pdb.has_value());
+    const std::vector<pdb::ProcStatic> elsewhere = statics_of_prefix(**pdb, "k5_renumbered.old.obj", "call<");
+    REQUIRE(elsewhere.size() == 2);
+    CHECK(elsewhere[0].name == "x");
+    CHECK(elsewhere[0].site_known);
+    CHECK(elsewhere[0].site_depth == 1);
+    const Case c("k5_renumbered");
+    CAPTURE(c.errors());
+    CHECK_FALSE(c.accepted());
+    CHECK(contains(c.errors(), std::string("CML3207 static data 'f::<lambda_1>::operator()::x' ('") + x + "') in k5_renumbered.patch.obj would be new in the patch"));
+    CHECK(contains(c.errors(), "the inline site of '"));
+    CHECK_FALSE(bound(c, x));
+}
+
+TEST_CASE("WP-68 (R-76 (3)): with /OPT:NOREF the renumbered lambda's call operator holds x, and x is bound to it (k5.noref)") {
+    // The old call operator of lambda_2 is a procedure with x: the patch's lambda_1::x pairs with it (one record, one static); the
+    // reload is still refused, for the call operator itself (CML3214: its signature is neither old operator()'s), as on main.
+    const char* const x = "?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAUObj@@XZ@4U3@A";
+    const Case c("k5_renumbered", "k5_renumbered.noref");
+    CAPTURE(c.errors());
+    CHECK(bound(c, x));
+    CHECK(c.decision(x).old_address.rva == 0x3010);
+    CHECK_FALSE(contains(c.errors(), std::string("('") + x + "') in k5_renumbered.patch.obj would be new in the patch"));
+}
