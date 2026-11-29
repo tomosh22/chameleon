@@ -414,6 +414,7 @@ struct CachedInlineVerdict {
     std::size_t inlinees = 0;
     std::size_t closures = 0;
     std::size_t unreadable = 0;
+    std::vector<std::optional<std::string>> closure_keys;  // WP-70: each closure tail's resolved key (the planner's InlineVerdict)
 };
 class InlineVerdictCache {
 public:

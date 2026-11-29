@@ -185,6 +185,17 @@ public:
     // procedure's scope) is a scope of its own: its inline sites are its own, not the enclosing procedure's. CML1417 when
     // the procedures are not of one compiland of this index, CML1413 when one is not found or has no end record.
     Result<std::vector<ProcInlinees>> procs_inlinees(const std::vector<SymbolView>& procs) const;
+    // WP-70 (R-77): every S_INLINESITE / S_INLINESITE2 of a compiland, in one walk of its module stream. cl writes the sites of the
+    // code it inlined only with /Zo (on by default with /Z7 or /Zi when optimising), a property of the compiland: a compiland that
+    // records sites was compiled with it, and a procedure there without any site inlined nothing. `readable` is false when a site
+    // is too short to name its inlinee. `inlinees`: the distinct inlinee ids (IPI indices), in the order of first appearance.
+    // CML1413-style errors when the stream cannot be read.
+    struct CompilandSites {
+        std::uint32_t sites = 0;
+        bool readable = true;
+        std::vector<std::uint32_t> inlinees;
+    };
+    Result<CompilandSites> compiland_inline_sites(std::uint32_t ci) const;
     // WP-60: what procs_inlinees reads for one inlinee: `e.id` resolved through `types` (a PDB's, an object's .debug$T, or a
     // type server's: LF_FUNC_ID / LF_MFUNC_ID, its class, its scope, its signature).
     static void resolve_inlinee(const TypeSource& types, Inlinee& e);
