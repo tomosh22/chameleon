@@ -6174,6 +6174,77 @@ std::vector<std::size_t> closure_operators(std::string_view rest, bool& generic)
     return out;
 }
 
+// WP-69 (ruling on 6cc3c9d, exemption (d)): whether a recorded cl command line provably compiled without inlining. The
+// options are read in order, the last of conflicting ones winning, as cl reads them: /Od and /Ob0 turn inlining off, /O1, /O2
+// and /Ox turn it on; any /Ob1, /Ob2 or /Ob3 anywhere, an /O option of another form (combined letters), a response file
+// (@file) or a /GL in effect (the last of /GL and /GL- wins) means no (with `why`). So does a line with no /Od or /Ob0 at all
+// (cl's default is not relied on). Tokens are separated by blanks, a double-quoted part belonging to its token.
+bool command_without_inlining(std::string_view cmd, std::string& why) {
+    std::vector<std::string> tokens;
+    std::string cur;
+    bool quoted = false;
+    bool any = false;
+    for (const char ch : cmd) {
+        if (ch == '"') {
+            quoted = !quoted;
+            any = true;
+        } else if (!quoted && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')) {
+            if (any) {
+                tokens.push_back(cur);
+            }
+            cur.clear();
+            any = false;
+        } else {
+            cur += ch;
+            any = true;
+        }
+    }
+    if (any) {
+        tokens.push_back(cur);
+    }
+    int inlining = -1;  // -1 not set, 0 off, 1 on
+    bool gl = false;
+    std::string last;
+    for (const std::string& t : tokens) {
+        if (!t.empty() && t[0] == '@') {
+            why = "it names a response file (" + t + ")";
+            return false;
+        }
+        if (t.size() < 2 || (t[0] != '/' && t[0] != '-')) {
+            continue;
+        }
+        const std::string o = t.substr(1);
+        if (o == "GL") {
+            gl = true;
+        } else if (o == "GL-") {
+            gl = false;
+        } else if (o == "Od" || o == "Ob0") {
+            inlining = 0;
+            last = t;
+        } else if (o == "O1" || o == "O2" || o == "Ox") {
+            inlining = 1;
+            last = t;
+        } else if (o == "Ob1" || o == "Ob2" || o == "Ob3") {
+            why = "it has " + t;
+            return false;
+        } else if (o == "Os" || o == "Ot" || o == "Oi" || o == "Oi-" || o == "Oy" || o == "Oy-" || o == "Og") {
+            continue;  // (no inlining level)
+        } else if (o[0] == 'O') {
+            why = "it has the option " + t + ", which is not read";
+            return false;
+        }
+    }
+    if (gl) {
+        why = "it compiles with /GL";
+        return false;
+    }
+    if (inlining != 0) {
+        why = inlining == 1 ? "inlining is on (" + last + ")" : "it names neither /Od nor /Ob0";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 void Planner::refuse_unrecorded_closure_statics() {
@@ -6225,6 +6296,44 @@ void Planner::refuse_unrecorded_closure_statics() {
         return;
     }
     const std::string compiler = !has_compile3 ? "a compiland without an S_COMPILE3 record" : "'" + version + "'";
+    // (d) (ruling on 6cc3c9d) cl without inlining: every lambda that was called kept its call operator, whose procedure records
+    // its statics (/OPT:REF drops only what nothing calls), so a lambda without a kept call operator never ran and its static
+    // never held a live object. The command line is read from S_ENVBLOCK, else from S_BUILDINFO (WP-70's reading: a build
+    // environment that cannot be read, or one with no command line, is no proof).
+    std::string no_inline_why;
+    {
+        const bool cl = has_compile3 && version.find("Microsoft") != std::string::npos;
+        std::optional<std::string> cmd;
+        if (!cl) {
+            no_inline_why = "the old compiland is not cl's";
+        } else if (pdb_.compiland(ci_).compile.ltcg) {
+            no_inline_why = "the old compiland was compiled with /GL";
+        } else if (const std::optional<std::string_view> env_cmd = pdb_.compiland(ci_).command()) {
+            cmd = std::string(*env_cmd);
+        } else {
+            const Result<pdb::BuildEnv> env = pdb_.build_env(ci_);
+            if (!env) {
+                no_inline_why = "its recorded command line cannot be read (" + env.error().message + ")";
+            } else if (!env->command()) {
+                no_inline_why = "its recorded command line cannot be read (no S_ENVBLOCK or S_BUILDINFO names one)";
+            } else {
+                cmd = std::string(*env->command());
+            }
+        }
+        if (cmd && cmd->find_first_not_of(" \t") == std::string::npos) {
+            no_inline_why = "its recorded command line is empty";
+            cmd.reset();
+        }
+        std::string why;
+        if (cmd && !command_without_inlining(*cmd, why)) {
+            no_inline_why = "its recorded command line does not prove inlining off: " + why;
+        } else if (cmd) {
+            CML_LOG(Info, "WP69-NO-INLINING object=%s compiland=%u: the old compiland was compiled without inlining: %zu new lambda static(s) are new",
+                    in_.object_name.c_str(), ci_, candidates.size());
+            return;
+        }
+        CML_LOG(Trace, "WP69-NO-INLINING object=%s compiland=%u: not proven: %s", in_.object_name.c_str(), ci_, no_inline_why.c_str());
+    }
     if (!ensure_compiland_symbols()) {
         return;  // (fatal: the plan fails)
     }
@@ -6286,7 +6395,7 @@ void Planner::refuse_unrecorded_closure_statics() {
                   ", not clang-cl) holds no record of it and " + why +
                   ": cl records the static of an inlined lambda that needs no initialisation code (a constant or zero initialiser) only in the call operator's own "
                   "procedure, which /OPT:REF drops, so the running object may exist without a record, and a new static would reset it",
-              "Link with /OPT:NOREF (chameleon_enable does; a kept call operator records its statics), hot-restart, or rename the static if it really is new.");
+              "Compile this file without inlining (/Od, or /Ob0 as chameleon_enable does outside Debug), or link with /OPT:NOREF (a kept call operator records its statics), or hot-restart.");
         s.diagnosed = true;
     }
     if (wp69_refused_ != 0) {

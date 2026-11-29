@@ -20,8 +20,12 @@ $cases = @('d6_const_edit', 's1_const_same', 'z1_zero_edit', 'o1_obj_const_edit'
            't1_two_and_own_edit', 'h1_helper_const_edit', 'q1_nested_const_edit', 'q2_kept_by_pointer_edit', 'q3_in_call_edit', 'n2_new_static_site',
            # review of 14a7e81 (round 3 of the probe): a generic lambda, a lambda in a dropped get(), call<L> inlined and dropped,
            # d6 compiled with /Zo-, a lambda new to the edit
-           'w1_generic_edit', 'p1_get_wrapper_edit', 'p2_call_inlined_edit', 'd6_zo', 'k1_new_lambda')
-$noref = @('d6_const_edit', 'n1_new_static', 'q1_nested_const_edit', 'p1_get_wrapper_edit', 'w1_generic_edit', 'k1_new_lambda')
+           'w1_generic_edit', 'p1_get_wrapper_edit', 'p2_call_inlined_edit', 'd6_zo', 'k1_new_lambda',
+           # exemption (d) (ruling on 6cc3c9d): *_od built with /Od, *_ob0 with /O2 /Ob0, *_o2 as the rest (/O2 /Ob2)
+           'k2_new_lambda_sig_od', 'k2_new_lambda_sig_ob0', 'k2_new_lambda_sig_o2', 'k1_new_lambda_od', 'd6_od',
+           'k3_first_lambda_od', 'k3_first_lambda_ob0', 'k3_first_lambda_o2')
+$noref = @('d6_const_edit', 'n1_new_static', 'q1_nested_const_edit', 'p1_get_wrapper_edit', 'w1_generic_edit', 'k1_new_lambda',
+           'k2_new_lambda_sig_od', 'k2_new_lambda_sig_ob0', 'd6_od', 'k3_first_lambda_od', 'k3_first_lambda_ob0', 'k3_first_lambda_o2')
 $dir = Join-Path $Work 'wp69'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 foreach ($d in @("$bind\wp53\src", "$here\src")) { Copy-Item "$d\*" $dir -Recurse -Force }
@@ -30,7 +34,8 @@ $flags = @('/nologo', '/O2', '/Ob2', '/Z7', '/std:c++20', '/GS-', '/c', '/W0')
 if ($LASTEXITCODE -ne 0) { throw 'support.cpp' }
 foreach ($c in $cases) {
   foreach ($side in @('old', 'new')) {
-    $cf = if ($c -match '_zo$') { $flags + @('/Zo-') } else { $flags }  # d6_zo: /Zo- on both sides
+    # d6_zo: /Zo- on both sides; *_od: /Od instead of /O2 /Ob2; *_ob0: /O2 /Ob0
+    $cf = if ($c -match '_zo$') { $flags + @('/Zo-') } elseif ($c -match '_od$') { @($flags | Where-Object { $_ -ne '/O2' -and $_ -ne '/Ob2' }) + @('/Od') } elseif ($c -match '_ob0$') { @($flags | Where-Object { $_ -ne '/Ob2' }) + @('/Ob0') } else { $flags }
     & cl @cf "$dir\$c.$side.cpp" "/Fo$dir\$c.$side.obj"
     if ($LASTEXITCODE -ne 0) { throw "$c.$side.cpp" }
   }

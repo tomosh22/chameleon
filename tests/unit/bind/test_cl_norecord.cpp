@@ -8,11 +8,13 @@
 // new and the reload reset the running object. Since review round 1 the rule fails closed: a lambda's static (generic lambdas
 // included) that would be new is refused (CML3207) unless the old compiland is provably clang-cl's, or keeps a procedure of the
 // static's own call operator and of every call operator it is nested in (a kept call operator records every static of its
-// lambda, so a name it does not record is new). Statics new to a lambda whose call operator was dropped, and those of a lambda
-// new to the edit, are refused with the rest: the accepted over-refusal.
+// lambda, so a name it does not record is new), or (d, ruling on 6cc3c9d) the old compiland is cl's and its recorded command
+// line proves inlining off (/Od, or /Ob0 last): then a lambda without a kept call operator never ran. With inlining on, statics
+// new to a lambda whose call operator was dropped, and those of a lambda new to the edit, are refused with the rest: the
+// accepted over-refusal.
 //
 // The inputs are real: tests/unit/bind/wp69/<case>.{exe,pdb} (cl /O2 /Ob2 /Z7 and link /DEBUG:FULL /OPT:REF /OPT:ICF without a
-// CRT; <case>.noref.* with /OPT:NOREF; d6_zo with /Zo-) and <case>.patch.obj, built on windows-2022 by
+// CRT; <case>.noref.* with /OPT:NOREF; d6_zo with /Zo-; *_od with /Od and *_ob0 with /O2 /Ob0 instead of /O2 /Ob2) and <case>.patch.obj, built on windows-2022 by
 // tests/unit/bind/wp69/build.ps1.
 #include <algorithm>
 #include <cstdio>
@@ -215,6 +217,7 @@ void check_refused(const Case& c, const std::string& symbol, const std::string& 
     REQUIRE(it != c.plan_errors.end());
     CHECK(contains(it->message, why));
     CHECK(contains(it->what_to_do, "/OPT:NOREF"));
+    CHECK(contains(it->what_to_do, "/Ob0"));
     check_new(c, symbol);
 }
 
@@ -464,5 +467,97 @@ TEST_CASE("WP-69: only a compiland that is provably clang-cl's is left alone") {
         const Case c("d6_const_edit", std::string(), pdb);
         CAPTURE(c.errors());
         check_refused(c, kX, "without an S_COMPILE3 record");
+    }
+}
+
+TEST_CASE("WP-69 (d): cl without inlining (/Od, /O2 /Ob0): a lambda new to the edit has a new static") {
+    // k2: f gains a second lambda (another signature than the first) with `static int y`. Without inlining every lambda that
+    // was called kept its call operator, so a lambda with none never ran.
+    const char* const y = "?y@?1???R<lambda_2>@?1??f@@YAXXZ@QEBAAEAHH@Z@4HA";
+    for (const char* name : {"k2_new_lambda_sig_od", "k2_new_lambda_sig_ob0"}) {
+        for (const bool noref : {false, true}) {
+            const std::string stem = std::string(name) + (noref ? ".noref" : "");
+            SUBCASE(stem.c_str()) {
+                const Case c(name, stem);
+                CAPTURE(c.errors());
+                // (The plan is refused by WP-37's CML3214 for the second call operator, as on main: a new lambda next to an old
+                // one; WP-69 refuses nothing.)
+                CHECK(c.norecord_refusals() == 0);
+                CHECK(std::all_of(c.plan_errors.begin(), c.plan_errors.end(), [](const Diag& d) { return d.code == 3214; }));
+                check_new(c, y);
+                CHECK(c.decision(kX).decision == DecisionKind::BindOldData);  // the called old lambda kept its call operator and record
+            }
+        }
+    }
+    // k3: f had no lambda and gains one with `static int y` (so WP-37 has no old call operator to pair it with): the whole plan
+    // is accepted without inlining, under /OPT:REF and /OPT:NOREF, and refused at /O2.
+    const char* const y3 = "?y@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAHXZ@4HA";
+    for (const char* name : {"k3_first_lambda_od", "k3_first_lambda_ob0"}) {
+        for (const bool noref : {false, true}) {
+            const std::string stem = std::string(name) + (noref ? ".noref" : "");
+            SUBCASE(stem.c_str()) {
+                const Case c(name, stem);
+                CAPTURE(c.errors());
+                CHECK(c.accepted());
+                check_new(c, y3);
+            }
+        }
+    }
+    for (const char* stem : {"k3_first_lambda_o2", "k3_first_lambda_o2.noref"}) {
+        SUBCASE(stem) {
+            const Case c("k3_first_lambda_o2", stem);
+            CAPTURE(c.errors());
+            check_refused(c, y3);
+        }
+    }
+    SUBCASE("d6 built with /Od: the called lambda's call operator is kept also with /OPT:REF, and records x") {
+        for (const char* stem : {"d6_od", "d6_od.noref"}) {
+            CAPTURE(stem);
+            const Case c("d6_od", stem);
+            CAPTURE(c.errors());
+            CHECK(c.accepted());
+            CHECK(c.decision(kX).decision == DecisionKind::BindOldData);
+        }
+    }
+    SUBCASE("k2 built with /O2 (/Ob2): refused, as k1") {
+        const Case c("k2_new_lambda_sig_o2");
+        CAPTURE(c.errors());
+        CHECK(c.norecord_refusals(y) == 1);
+    }
+    SUBCASE("k1 built with /Od: WP-69 lets the new lambda's y be new (the plan is refused by WP-37's CML3214, as on main)") {
+        const Case c("k1_new_lambda_od", "k1_new_lambda_od");
+        CAPTURE(c.errors());
+        CHECK(c.norecord_refusals() == 0);
+        check_new(c, "?y@?1???R<lambda_2>@?1??f@@YAXXZ@QEBAAEAHXZ@4HA");
+    }
+    // The recorded command line cannot be read: the S_BUILDINFO records turned into S_SKIP (no command line anywhere), or naming
+    // an id the IPI stream does not hold.
+    SUBCASE("k2 /Od without an S_BUILDINFO: refused") {
+        const std::string pdb = rewritten("k2_new_lambda_sig_od.pdb", "wp69_k2_nobuildinfo.pdb", [](std::vector<std::byte>& b) {
+            const std::vector<std::size_t> at = find_all(b, {0x06, 0x00, 0x4C, 0x11});
+            REQUIRE(!at.empty());
+            for (const std::size_t k : at) {
+                b[k + 2] = static_cast<std::byte>(0x07);  // S_SKIP
+                b[k + 3] = static_cast<std::byte>(0x00);
+            }
+        });
+        const Case c("k2_new_lambda_sig_od", std::string(), pdb);
+        CAPTURE(c.errors());
+        check_refused(c, y);
+    }
+    SUBCASE("k2 /Od with an S_BUILDINFO naming no IPI record: refused") {
+        const std::string pdb = rewritten("k2_new_lambda_sig_od.pdb", "wp69_k2_badbuildinfo.pdb", [](std::vector<std::byte>& b) {
+            const std::vector<std::size_t> at = find_all(b, {0x06, 0x00, 0x4C, 0x11});
+            REQUIRE(!at.empty());
+            for (const std::size_t k : at) {
+                b[k + 4] = static_cast<std::byte>(0xF0);  // the id: 0x7FF0
+                b[k + 5] = static_cast<std::byte>(0x7F);
+                b[k + 6] = static_cast<std::byte>(0x00);
+                b[k + 7] = static_cast<std::byte>(0x00);
+            }
+        });
+        const Case c("k2_new_lambda_sig_od", std::string(), pdb);
+        CAPTURE(c.errors());
+        check_refused(c, y);
     }
 }

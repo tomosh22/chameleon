@@ -694,6 +694,74 @@ TEST_CASE("WP-69: the same plan with an old compiland that is not provably clang
     CHECK(decision(partial, static_in_lambda("sname", 2)).old_address.rva == 0x3030);
 }
 
+TEST_CASE("WP-69 (d): a cl compiland whose recorded command line proves inlining off lets a new lambda's static be new") {
+    // The plan above (g's two new lambdas) against a cl compiland with this S_ENVBLOCK command line ("" = no S_ENVBLOCK and no
+    // S_BUILDINFO). New with inlining provably off; refused (CML3207) otherwise, the last of conflicting options winning.
+    struct Row {
+        const char* cmd;
+        bool is_new;
+    };
+    const Row rows[] = {
+        {"/c /Zi /Od /Gy logic.cpp", true},
+        {"/c /Zi /O2 /Ob0 logic.cpp", true},
+        {"-c -Zi -Od logic.cpp", true},
+        {"/c /O2 /Od logic.cpp", true},
+        {"/c /Od /GL /GL- logic.cpp", true},
+        {"/c /Od /Oi /Oy- logic.cpp", true},
+        {"/c \"/Fo C:\\o dir\\x.obj\" /Od logic.cpp", true},
+        {"/c /Ob0 /O2 logic.cpp", false},
+        {"/c /O2 logic.cpp", false},
+        {"/c /O1 logic.cpp", false},
+        {"/c /Ox logic.cpp", false},
+        {"/c /Od /Ob2 logic.cpp", false},
+        {"/c /Ob1 /Od logic.cpp", false},
+        {"/c /Od /GL logic.cpp", false},
+        {"/c /Oxs /Od logic.cpp", false},
+        {"/c @flags.rsp /Od logic.cpp", false},
+        {"/c logic.cpp", false},
+        {"   ", false},
+        {"", false},
+    };
+    for (const Row& row : rows) {
+        CAPTURE(row.cmd);
+        LambdaWorld lw("Microsoft (R) Optimizing Compiler");
+        if (row.cmd[0] != '\0') {
+            lw.w.tu().symbols.envblock({{"cwd", "C:\\proj"}, {"cl", "C:\\tools\\cl.exe"}, {"cmd", row.cmd}, {"src", "C:\\proj\\src\\logic.cpp"}});
+        }
+        lw.lambda(1, 0x60, 0x20);
+        lw.lambda(2, 0x70, 0x30);
+        lw.open();
+        const std::string in_g = "?1??g@@YAXXZ@";
+        SynthObj o;
+        const std::uint32_t d = o.section(".data", kData, 0x60);
+        o.symbol(static_in_lambda("sname", 1), 0x20, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("$TSS0", 1), 0x28, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("sname", 2), 0x30, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("$TSS0", 2), 0x38, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("sname", 1, in_g), 0x40, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("sname", 2, in_g), 0x50, static_cast<std::int32_t>(d), false, false);
+        Built b = o.build();
+        std::vector<cml::Diag> errors;
+        BindPlan partial;
+        auto r = plan_bind(lw.w.input(b), &errors, &partial);
+        CAPTURE(errors.empty() ? std::string() : errors.front().message);
+        if (row.is_new) {
+            REQUIRE(r.has_value());
+            for (int n = 1; n <= 2; ++n) {
+                CHECK(decision(*r, static_in_lambda("sname", n, in_g)).decision == DecisionKind::PatchNewData);
+            }
+        } else {
+            CHECK_FALSE(r.has_value());
+            CHECK(errors.size() == 2);
+            for (const cml::Diag& e : errors) {
+                CHECK(e.id() == "CML3207");
+                CHECK(contains(e.message, "keeps no procedure of its lambda's call operator"));
+            }
+        }
+        CHECK(decision(r ? *r : partial, static_in_lambda("sname", 1)).old_address.rva == 0x3020);
+    }
+}
+
 TEST_CASE("lambda statics: without type records the planner does what it did before WP-37") {
     SUBCASE("no layout known: CML3207, with the reason") {
         LambdaWorld lw;
