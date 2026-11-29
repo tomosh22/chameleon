@@ -1886,3 +1886,35 @@ cl only. Review: high.
 
 WP-68, WP-69 and WP-70 share `bind_plan.cpp`: whoever merges second merges main and re-runs CI. R-64 (the build tree's `.obj` as identity
 evidence) waits until R-76/R-80 show which over-refusals remain. Rules as in ADR-0043.
+
+### Wave-17 review rulings, round 1 (WP-68, WP-69, WP-70)
+
+- **WP-70 (#103, 2f03ca1). Review high: 2 important, 2 nits.**
+  - **Important:**
+    - `helper_by_site` compares inlinees without template arguments, so `ctr<2>::c` binds to `ctr<1>::c` (a wrong pairing).
+    - The cross-procedure closure key lost main's fallback.
+  - **Nits:**
+    - An unreadable S_BUILDINFO command line counts as "no /GL".
+    - `operators_complete` misses an unreadable class.
+  - Ruling: fix all four, each failing closed.
+- **WP-68 (#105, 98c9cfe). Review high: 2 important, 1 pre-existing (exposed by the reordering), 2 nits.**
+  - **Important:**
+    - The claimed-closure exemption still resets a renumbered lambda's static; the WP's own synthetic test asserts the reset.
+    - `resolve_name` now binds by name where dropping a foreign record leaves one candidate.
+  - **Pre-existing:** WP-66's inlinee filter is skipped after the drop.
+  - **Nits:**
+    - The "only subtracts bindings" claim is false: functor statics are now bound by WP-64's proofs. The doc must list and justify each new binding.
+    - A new functor static is over-refused.
+  - Ruling: fix all five.
+  - Confirmed sound by the review: `k12_cross_scope` new, and the skip of pass A's one-to-one pairing.
+- **WP-69 (#104, 14a7e81). Review high: 7 important, 2 nits.**
+  - **Important:** the refusal triggers on positive evidence of inlining and misses it through a dropped wrapper, `/GL`, `/Zo-` or an unprobed
+    version, generic lambdas, a missing S_COMPILE3, a nested S_INLINEES record, and mismatched name normalisation.
+  - Ruling, as for WP-64: invert to fail closed. Under cl or an unknown compiler, a lambda's would-be-new static is refused unless:
+    - (a) the old compiland is provably clang's; or
+    - (b) it keeps the static's call operator and every enclosing lambda's. The probe shows the record is then present; the review found no
+      ICF counterexample.
+
+    An optional (c), "f had no lambdas at all", is allowed only if it is sound by construction.
+  - Accepted over-refusal: a truly new static of a lambda whose call operator /OPT:REF dropped.
+  - The helper shape (h1, h2) is filed as R-81.
