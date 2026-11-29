@@ -631,8 +631,8 @@ void bind_seeds(const fs::path& dir) {
     o.symbols.push_back(sym("?s@?A0x1234abcd@@3HA", 2, 0, 3));
     const Bytes obj = build_object(o).bytes;
     namespace fb = cml::fuzz::bind;
-    write_seed(dir, "synthetic_statics.bin", fb::make_container(fb::kFlagProveOwners, pdb, obj, {}, "logic.old.obj"));
-    write_seed(dir, "synthetic_statics_trace.bin", fb::make_container(fb::kFlagProveOwners | fb::kFlagTrace, pdb, obj, {}, "logic.old.obj"));
+    write_seed(dir, "synthetic_statics.bin", fb::make_container(fb::kFlagProveOwners, pdb, obj, {}, "logic.old.obj", "synthetic/statics"));
+    write_seed(dir, "synthetic_statics_trace.bin", fb::make_container(fb::kFlagProveOwners | fb::kFlagTrace, pdb, obj, {}, "logic.old.obj", "synthetic/statics_trace"));
     write_seed(dir, "object_only.bin", obj);
 }
 

@@ -195,7 +195,17 @@ foreach(_t IN LISTS CML_FUZZ_TARGETS)
     else()
         add_test(NAME fuzz.replay.${_t} COMMAND ${_exe} "${CMAKE_CURRENT_SOURCE_DIR}/corpus/${_t}")
     endif()
+    # TIMEOUT: the slowest replay, `bind` (108 inputs, about 6 plans each), takes 0.3 s in RelWithDebInfo, 1.7 s under GCC's
+    # ThreadSanitizer and 7 s in a Debug ASan build on a 4-core Linux host (WP-71), far inside the limit.
     set_tests_properties(fuzz.replay.${_t} PROPERTIES TIMEOUT 300)
+    # WP-71: a replay of these targets must also reach what tests/fuzz/expect/<target>.txt says (fuzz_expect.h), so that it cannot
+    # pass while exercising nothing: the test passes on the target's `WP71-EXPECT ... result=pass` line only (a crash prints none).
+    if(_t STREQUAL "bind" OR _t STREQUAL "toolchain" OR _t STREQUAL "userhooks")
+        set_tests_properties(fuzz.replay.${_t} PROPERTIES
+            ENVIRONMENT "CML_FUZZ_EXPECT=${CMAKE_CURRENT_SOURCE_DIR}/expect/${_t}.txt"
+            PASS_REGULAR_EXPRESSION "WP71-EXPECT target=${_t} result=pass"
+            FAIL_REGULAR_EXPRESSION "WP71-EXPECT target=${_t} result=fail")
+    endif()
 endforeach()
 
 # WP-71: the user-hook scanner's sources and headers live in the agent's tree.

@@ -17,27 +17,35 @@
 //             a compiland step (BindSource::Compiland*) never have different names, unless the patch defines both at the same
 //             place (one object of the patch under two names: counted as `aliases`), or each has a record of its own at that
 //             address (two records of the old image at one RVA, as identical constants the linker folded: `shared_address`);
-//   scope     no static is paired with a record of another scope unless the plan names the proof that bound it: the old
-//             record at the bound RVA (a data record of the compiland) is function-local exactly when the patch's static is,
-//             and lies in the same function (qualified names, spelling normalised: blanks, anonymous namespaces, lambda
-//             numbers). A static whose decorated name the name reader reads only in part is not judged. Exempt: a static the plan lists for a proof (inlined_lambda_statics, inlined_owner_statics,
-//             lambda_sets, hashed_lambdas, bitmask_guards) or bound by the closure or the inline-site step
-//             (CompilandClosure, CompilandInlineSite). A static bound where the compiland has no data record (a guard
-//             placed by the section layout) has no record to compare and is counted as such;
+//   scope     no static is paired with a record of another scope unless the plan names the proof that bound it. The record
+//             judged is the one the planner paired: of the compiland's data records at the bound RVA, the one named like the
+//             static (else every record there). It must be function-local exactly when the patch's static is, and lie in the
+//             same function (qualified names, spelling normalised: blanks, anonymous namespaces, cl's scope numbers, lambda
+//             numbers). Where the compiland has no record at the RVA, every other compiland and the global symbols are
+//             searched: a record there is a pairing with another compiland's object (shape other-compiland); a compiland whose
+//             records cannot be read is a violation too (record-lookup-failed), never "no record". Only an RVA without any
+//             record in the whole PDB (a guard the section layout placed) is counted as `scope_no_record`. A static whose
+//             decorated name the name reader reads only in part is not judged. Exempt: a static the plan lists for a proof
+//             (inlined_lambda_statics, inlined_owner_statics, lambda_sets, hashed_lambdas, bitmask_guards) or bound by the
+//             closure or the inline-site step (CompilandClosure, CompilandInlineSite);
 //   determinism  the same input plans the same way twice: the plan (its JSON with addresses, every list, the warnings and
 //             the errors) is the same from a PDB opened again, and with an inline-verdict cache (WP-55) empty and filled.
-// A violation prints `WP71-INVARIANT <kind> ...` with the symbols and addresses. One that bind_known_findings.h lists (a
-// finding filed as a roadmap item, not fixed yet) is counted as known and the run goes on. Any other aborts by default
-// (libFuzzer keeps the input as crash-*; the replay fails). With CML_FUZZ_BIND_INVARIANTS=record (fuzz.yml) it does not:
-// the input is written to the directory CML_FUZZ_BIND_FINDINGS (the first 64 of each kind) and counted, so that a pairing
-// finding, which is filed as an R-item rather than fixed by the WP that finds it, neither hides a crash behind it nor
-// fails the job; the job's summary and artefact carry it. CML_FUZZ_BIND_VERBOSE=1 prints every pairing checked
-// (`WP71-PAIR ...`).
+// A violation prints `WP71-INVARIANT <kind> shape=<shape> ...` with the symbols and addresses. One that bind_known_findings.h
+// lists (a finding filed as a roadmap item, not fixed yet; matched by shape, BindSource, the patch's static and the record) is
+// counted as known and the run goes on; the replay's expectations (tests/fuzz/expect/bind.txt) bound how often each item may
+// match. Any other aborts by default (libFuzzer keeps the input as crash-*; the replay fails). With
+// CML_FUZZ_BIND_INVARIANTS=record (fuzz.yml) it does not: the input is written to the directory CML_FUZZ_BIND_FINDINGS (the
+// first 64 of each kind; the first 4 inputs of each known item go to its subdirectory known/) and counted, so that a pairing
+// finding, which is filed as an R-item rather than fixed by the WP that finds it, neither hides a crash behind it nor fails the
+// job; the job's summary and artefact carry it. CML_FUZZ_BIND_VERBOSE=1 prints every pairing checked (`WP71-PAIR ...`).
 //
 // When the process ends normally it prints:
 //   WP71-BIND inputs=N containers=N opened=N planned=N pairs=N scope_checked=N scope_proven=N scope_no_record=N aliases=N
 //             shared_address=N violations_pairing=N violations_scope=N violations_determinism=N known=N
-//   WP71-KNOWN <item> invariant=<kind> shape=<shape> matched=N      (one line per bind_known_findings.h entry)
+//   WP71-KNOWN <item> invariant=<kind> shape=<shape> patch=<static> matched=N   (one line per bind_known_findings.h entry)
+//   WP71-COUNT target=bind <key>=N    (inputs, planned, inputs.<set>, planned.<set> by the containers' labels, known.<item>)
+//   WP71-EXPECT target=bind result=pass|fail   (with CML_FUZZ_EXPECT, see fuzz_expect.h)
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -65,6 +73,7 @@
 #include "cml/pe/pe.h"
 #include "cml/util/log.h"
 #include "fuzz_common.h"
+#include "fuzz_expect.h"
 
 #if defined(_WIN32)
 #include <process.h>
@@ -100,16 +109,22 @@ struct Counters {
     unsigned long long violations[3] = {0, 0, 0};  // not known (pairing, scope, determinism)
     unsigned long long known = 0;
     unsigned long long matched[std::size(fuzz::bind::kKnownFindings)] = {};
+    std::map<std::string, unsigned long long> counts;  // fuzz_expect.h: inputs.<set>, planned.<set>
     ~Counters() {
         std::fprintf(stderr,
                      "WP71-BIND inputs=%llu containers=%llu opened=%llu planned=%llu pairs=%llu scope_checked=%llu scope_proven=%llu "
                      "scope_no_record=%llu aliases=%llu shared_address=%llu violations_pairing=%llu violations_scope=%llu violations_determinism=%llu known=%llu\n",
                      inputs, containers, opened, planned, pairs, scope_checked, scope_proven, scope_no_record, aliases, shared_address, violations[0], violations[1],
                      violations[2], known);
+        counts["inputs"] = inputs;
+        counts["planned"] = planned;
+        counts["violations"] = violations[0] + violations[1] + violations[2];
         for (std::size_t i = 0; i < std::size(fuzz::bind::kKnownFindings); ++i) {
             const fuzz::bind::KnownFinding& k = fuzz::bind::kKnownFindings[i];
-            std::fprintf(stderr, "WP71-KNOWN %s invariant=%s shape=%s matched=%llu\n", k.item, k.invariant, k.shape, matched[i]);
+            std::fprintf(stderr, "WP71-KNOWN %s invariant=%s shape=%s patch=%s matched=%llu\n", k.item, k.invariant, k.shape, k.patch, matched[i]);
+            counts[std::string("known.") + k.item] += matched[i];
         }
+        fuzz::report("bind", counts);
     }
 };
 Counters& counters() {
@@ -158,28 +173,11 @@ bool write_scratch(const std::uint8_t* data, std::size_t size) {
     return static_cast<bool>(out);
 }
 
-// Value of an environment variable ("" when unset); _dupenv_s on Windows (getenv is deprecated there, /WX).
-std::string env_value(const char* name) {
-#if defined(_WIN32)
-    char* buffer = nullptr;
-    std::size_t size = 0;
-    std::string out;
-    if (_dupenv_s(&buffer, &size, name) == 0 && buffer != nullptr) {
-        out = buffer;
-        std::free(buffer);
-    }
-    return out;
-#else
-    const char* v = std::getenv(name);
-    return v != nullptr ? v : "";
-#endif
-}
-
 // What to do with a violated invariant.
 struct Mode {
-    bool record = env_value("CML_FUZZ_BIND_INVARIANTS") == "record";
-    bool verbose = env_value("CML_FUZZ_BIND_VERBOSE") == "1";
-    std::string findings = env_value("CML_FUZZ_BIND_FINDINGS");
+    bool record = fuzz::env_value("CML_FUZZ_BIND_INVARIANTS") == "record";
+    bool verbose = fuzz::env_value("CML_FUZZ_BIND_VERBOSE") == "1";
+    std::string findings = fuzz::env_value("CML_FUZZ_BIND_FINDINGS");
 };
 const Mode& mode() {
     static const Mode m;
@@ -198,30 +196,65 @@ std::uint64_t fnv1a(const std::uint8_t* data, std::size_t size) {
 const std::uint8_t* g_input = nullptr;
 std::size_t g_input_size = 0;
 
-// `shape`: what makes it wrong (bind_known_findings.h lists the shapes and matches on them).
-// Writes the input being judged to the findings directory (record mode), as <prefix>-<shape>-<hash>.bin.
-void save_input(const char* prefix, const char* shape) {
+// Writes the input being judged to the findings directory (record mode), as <dir>/<prefix>-<shape>-<hash>.bin.
+void save_input(const std::filesystem::path& dir, const char* prefix, const char* shape) {
     if (mode().findings.empty() || g_input == nullptr) {
         return;
     }
     char name[160];
     std::snprintf(name, sizeof(name), "%s-%s-%016llx.bin", prefix, shape, static_cast<unsigned long long>(fnv1a(g_input, g_input_size)));
     std::error_code ec;
-    std::filesystem::create_directories(mode().findings, ec);
-    std::ofstream out(std::filesystem::path(mode().findings) / name, std::ios::binary | std::ios::trunc);
+    std::filesystem::create_directories(dir, ec);
+    std::ofstream out(dir / name, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(g_input), static_cast<std::streamsize>(g_input_size));
 }
 
-void violated(Violation kind, const char* shape, const std::string& what) {
+// What a violation is about, for bind_known_findings.h: the pairing step, the patch's static, the record and its procedure.
+struct Subject {
+    const char* source = "";
+    std::string patch;
+    std::string record;
+    std::string proc;  // "-" for a record at file scope
+};
+
+// `?x@@3HA`: a decorated static of the global namespace (an identifier, then the empty scope list, then a variable).
+bool global_namespace_static(std::string_view name) {
+    if (name.size() < 4 || name[0] != '?') {
+        return false;
+    }
+    const std::size_t at = name.find('@', 1);
+    return at != std::string_view::npos && at > 1 && name.substr(at, 3) == "@@3";
+}
+
+std::string static_base(const std::string& name);  // below, with the other name helpers
+
+bool known_matches(const fuzz::bind::KnownFinding& k, Violation kind, const char* shape, const Subject& s) {
+    if (std::string_view(k.invariant) != to_string(kind) || std::string_view(k.shape) != shape || std::string_view(k.source) != s.source) {
+        return false;
+    }
+    const std::string_view patch(k.patch);
+    if (patch == "@global-namespace" ? !global_namespace_static(s.patch) : patch != s.patch) {
+        return false;
+    }
+    const std::string_view record(k.record);
+    if (record == "@same-name" ? s.record.empty() || s.record != static_base(s.patch) : record != s.record) {
+        return false;
+    }
+    return *k.proc == 0 || s.proc == k.proc;
+}
+
+// `shape`: what makes it wrong (bind_known_findings.h lists the shapes); `subject`: what it is about.
+void violated(Violation kind, const char* shape, const Subject& subject, const std::string& what) {
     Counters& c = counters();
     for (std::size_t i = 0; i < std::size(fuzz::bind::kKnownFindings); ++i) {
         const fuzz::bind::KnownFinding& k = fuzz::bind::kKnownFindings[i];
-        if (std::string_view(k.invariant) == to_string(kind) && std::string_view(k.shape) == shape) {
+        if (known_matches(k, kind, shape, subject)) {
             ++c.known;
             if (c.matched[i]++ < 4) {
                 std::fprintf(stderr, "WP71-INVARIANT %s shape=%s %s known=%s\n", to_string(kind), shape, what.c_str(), k.item);
                 if (mode().record) {
-                    save_input((std::string("known-") + k.item).c_str(), shape);  // evidence: the first few inputs of a known finding
+                    // Evidence of a known item, apart from the new findings (fuzz.yml counts only the top level as new).
+                    save_input(std::filesystem::path(mode().findings) / "known", k.item, shape);
                 }
             }
             return;
@@ -234,7 +267,7 @@ void violated(Violation kind, const char* shape, const std::string& what) {
         std::abort();
     }
     if (n <= 64) {
-        save_input(to_string(kind), shape);
+        save_input(mode().findings, to_string(kind), shape);
     }
 }
 
@@ -432,6 +465,38 @@ std::string hex(std::uint64_t v) {
     return b;
 }
 
+using RecordMap = std::multimap<std::uint32_t, const pdb::SymbolView*>;
+
+// The data records of compiland `ci` by RVA (into `keep`, which owns the views); false when its records cannot be read.
+bool data_records(const pdb::PdbIndex& pdb, std::uint32_t ci, std::vector<pdb::SymbolView>* keep, RecordMap* out) {
+    Result<std::vector<pdb::SymbolView>> syms = pdb.compiland_symbols(ci);
+    if (!syms) {
+        return false;
+    }
+    *keep = std::move(*syms);
+    for (const pdb::SymbolView& v : *keep) {
+        if (pdb::is_data_kind(v.kind) && v.rva != pdb::kNoRva) {
+            out->emplace(v.rva, &v);
+        }
+    }
+    return true;
+}
+
+std::string describe(const pdb::SymbolView& v) {
+    return "'" + std::string(v.name) + "' in " + (v.parent_proc != pdb::kNoSymbol ? "'" + std::string(v.parent_name) + "'" : std::string("file scope"));
+}
+
+Subject subject_of(const SymbolDecision& d, const pdb::SymbolView* record) {
+    Subject s;
+    s.source = to_string(d.source);
+    s.patch = d.name;
+    if (record != nullptr) {
+        s.record = std::string(record->name);
+        s.proc = record->parent_proc != pdb::kNoSymbol ? std::string(record->parent_name) : std::string("-");
+    }
+    return s;
+}
+
 // `accepted`: what the pipeline would do with the plan (false: a proof refused it, so nothing of it is applied).
 void check_pairings(const BindPlan& plan, const pdb::PdbIndex& pdb, bool accepted, const std::string& label) {
     Counters& c = counters();
@@ -445,15 +510,38 @@ void check_pairings(const BindPlan& plan, const pdb::PdbIndex& pdb, bool accepte
     for (const HashedLambda& h : plan.hashed_lambdas) proven.insert(h.statics.begin(), h.statics.end());
     for (const BitmaskGuard& g : plan.bitmask_guards) proven.insert(g.guard);
 
-    std::multimap<std::uint32_t, const pdb::SymbolView*> records;  // the compiland's data records by RVA
-    Result<std::vector<pdb::SymbolView>> syms = pdb.compiland_symbols(plan.compiland_index);
-    if (syms) {
-        for (const pdb::SymbolView& v : *syms) {
-            if (pdb::is_data_kind(v.kind) && v.rva != pdb::kNoRva) {
-                records.emplace(v.rva, &v);
+    const auto judged_here = [](const SymbolDecision& d) {
+        return d.type == SymbolType::Data && d.decision == DecisionKind::BindOldData && pairing_source(d.source) && d.old_address.valid &&
+               d.old_address.rva != kNoRva;
+    };
+    if (std::none_of(plan.decisions.begin(), plan.decisions.end(), judged_here)) {
+        return;  // nothing paired by a compiland step (the planner may not even have read the compiland's records)
+    }
+    std::vector<pdb::SymbolView> own_keep;
+    RecordMap records;  // the compiland's data records by RVA
+    if (!data_records(pdb, plan.compiland_index, &own_keep, &records)) {
+        // The planner read these records to make the plan: they must be readable to judge it.
+        violated(Violation::Scope, "record-lookup-failed", Subject{}, label + " " + verdict + " the records of the plan's compiland " +
+                                                                          std::to_string(plan.compiland_index) + " cannot be read");
+        return;
+    }
+    // The other compilands' records, read once and only when a pairing has no record in its own compiland.
+    bool others_read = false;
+    std::vector<std::vector<pdb::SymbolView>> other_keep;
+    RecordMap others;
+    std::vector<std::uint32_t> unreadable;
+    const auto read_others = [&]() {
+        if (others_read) {
+            return;
+        }
+        others_read = true;
+        other_keep.resize(pdb.compiland_count());
+        for (std::uint32_t ci = 0; ci < pdb.compiland_count(); ++ci) {
+            if (ci != plan.compiland_index && !data_records(pdb, ci, &other_keep[ci], &others)) {
+                unreadable.push_back(ci);
             }
         }
-    }
+    };
     // The record a decision was paired with: of the compiland's data records at its RVA, the one named like the static, else
     // the only one (none: the address has no record, as a guard the layout placed).
     const auto record_of = [&records](const SymbolDecision& d) -> const pdb::SymbolView* {
@@ -468,12 +556,12 @@ void check_pairings(const BindPlan& plan, const pdb::PdbIndex& pdb, bool accepte
     };
     std::map<std::uint32_t, std::vector<const SymbolDecision*>> by_rva;
     for (const SymbolDecision& d : plan.decisions) {
-        if (d.type != SymbolType::Data || d.decision != DecisionKind::BindOldData || !pairing_source(d.source) || !d.old_address.valid ||
-            d.old_address.rva == kNoRva) {
+        if (!judged_here(d)) {
             continue;
         }
         ++c.pairs;
         const std::uint32_t rva = d.old_address.rva;
+        const pdb::SymbolView* mine = record_of(d);
         std::vector<const SymbolDecision*>& at_rva = by_rva[rva];
         for (const SymbolDecision* other : at_rva) {
             if (other->name == d.name) {
@@ -487,46 +575,92 @@ void check_pairings(const BindPlan& plan, const pdb::PdbIndex& pdb, bool accepte
             }
             // Two records of the old image at one address (identical constants the linker folded, or a damaged PDB): each static
             // has a record of its own.
-            const pdb::SymbolView* mine = record_of(d);
-            const pdb::SymbolView* theirs_record = record_of(*other);
-            if (mine != nullptr && theirs_record != nullptr && mine != theirs_record) {
+            const pdb::SymbolView* other_record = record_of(*other);
+            if (mine != nullptr && other_record != nullptr && mine != other_record) {
                 ++c.shared_address;
                 continue;
             }
-            violated(Violation::Pairing, "two-statics", label + " " + verdict + " '" + other->name + "' (" + to_string(other->source) + ") and '" + d.name +
-                                                            "' (" + to_string(d.source) + ") are both paired with the old record at rva " + hex(rva) +
-                                                            (mine != nullptr ? " ('" + std::string(mine->name) + "')" : std::string(" (no record there)")));
+            violated(Violation::Pairing, "two-statics", subject_of(d, mine),
+                     label + " " + verdict + " '" + other->name + "' (" + to_string(other->source) + ") and '" + d.name + "' (" + to_string(d.source) +
+                         ") are both paired with the old record at rva " + hex(rva) + (mine != nullptr ? " (" + describe(*mine) + ")" : std::string(" (no record there)")));
         }
         at_rva.push_back(&d);
         const PatchScope ps = patch_scope(d.name);
         if (!ps.known) {
             continue;
         }
+        const bool by_proof = proven.count(d.name) != 0 || d.source == BindSource::CompilandClosure || d.source == BindSource::CompilandInlineSite;
         const auto [lo, hi] = records.equal_range(rva);
         if (lo == hi) {
-            ++c.scope_no_record;
-            if (mode().verbose) {
-                std::fprintf(stderr, "WP71-PAIR %s %s by %s rva %s scope=no-record\n", label.c_str(), d.name.c_str(), to_string(d.source), hex(rva).c_str());
+            // No record of the compiland there: the whole PDB is searched, since a record of another compiland (or one of the
+            // global symbols only) would be a pairing with another translation unit's object.
+            read_others();
+            const auto [olo, ohi] = others.equal_range(rva);
+            std::string found;
+            const pdb::SymbolView* first = olo != ohi ? olo->second : nullptr;
+            for (auto r = olo; r != ohi; ++r) {
+                found += (found.empty() ? "" : ", ") + describe(*r->second) + " of compiland " + std::to_string(r->second->compiland);
             }
+            const std::string base = static_base(d.name);
+            bool global_unreadable = false;
+            if (!base.empty()) {
+                const Result<std::vector<pdb::SymbolView>> globals = pdb.find_global_data(base);
+                if (!globals) {
+                    global_unreadable = true;
+                } else {
+                    for (const pdb::SymbolView& g : *globals) {
+                        if (g.rva == rva) {
+                            found += (found.empty() ? "" : ", ") + std::string("global '") + std::string(g.name) + "'";
+                        }
+                    }
+                }
+            }
+            if (mode().verbose) {
+                std::fprintf(stderr, "WP71-PAIR %s %s by %s rva %s scope=%s%s\n", label.c_str(), d.name.c_str(), to_string(d.source), hex(rva).c_str(),
+                             found.empty() ? "no-record" : by_proof ? "proven" : "other-compiland", found.empty() ? "" : (": " + found).c_str());
+            }
+            if (!found.empty()) {
+                ++c.scope_checked;
+                if (by_proof) {
+                    ++c.scope_proven;
+                    continue;
+                }
+                violated(Violation::Scope, "other-compiland", subject_of(d, first),
+                         label + " " + verdict + " '" + d.name + "' is paired by " + to_string(d.source) + " with rva " + hex(rva) +
+                             ", where its compiland has no record but the PDB has: " + found);
+                continue;
+            }
+            if (!unreadable.empty() || global_unreadable) {
+                violated(Violation::Scope, "record-lookup-failed", subject_of(d, nullptr),
+                         label + " " + verdict + " '" + d.name + "' is paired by " + to_string(d.source) + " with rva " + hex(rva) +
+                             ", which has no record in its compiland, and the records of " + std::to_string(unreadable.size()) + " other compiland(s)" +
+                             (global_unreadable ? " and the global symbols" : "") + " cannot be read to judge it");
+                continue;
+            }
+            ++c.scope_no_record;
             continue;
         }
         ++c.scope_checked;
+        // The records judged: the ones the planner can have paired (named like the static; clang can record an inlined
+        // helper's static under the same name in two procedures at one address); every record there only when none is.
         bool same = false;
         std::string theirs;
         const char* shape = "";
-        const std::string base = base_identifier(d.name);
+        const pdb::SymbolView* judged = mine;
+        const std::string base = static_base(d.name);
         for (auto r = lo; r != hi && !same; ++r) {
             const pdb::SymbolView& v = *r->second;
+            if (mine != nullptr && (base.empty() ? &v != mine : last_of(v.name) != base)) {
+                continue;
+            }
             const bool local = v.parent_proc != pdb::kNoSymbol;
             same = local == ps.local && (!local || normalise_scope(v.parent_name) == normalise_scope(ps.function));
-            theirs += (theirs.empty() ? "" : ", ") + std::string("'") + std::string(v.name) + "' in " +
-                      (local ? "'" + std::string(v.parent_name) + "'" : std::string("file scope"));
-            // The shape is the one of the record named like the static (the one the planner took), else of the first.
-            if (!same && (*shape == 0 || (!base.empty() && last_of(v.name) == base))) {
+            theirs += (theirs.empty() ? "" : ", ") + describe(v);
+            if (!same && *shape == 0) {
                 shape = scope_shape(ps, v);
+                judged = &v;
             }
         }
-        const bool by_proof = proven.count(d.name) != 0 || d.source == BindSource::CompilandClosure || d.source == BindSource::CompilandInlineSite;
         if (mode().verbose) {
             std::fprintf(stderr, "WP71-PAIR %s %s by %s rva %s scope=%s: %s\n", label.c_str(), d.name.c_str(), to_string(d.source), hex(rva).c_str(),
                          same ? "same" : by_proof ? "proven" : "other", theirs.c_str());
@@ -538,8 +672,9 @@ void check_pairings(const BindPlan& plan, const pdb::PdbIndex& pdb, bool accepte
             ++c.scope_proven;
             continue;
         }
-        violated(Violation::Scope, shape, label + " " + verdict + " '" + d.name + "' (" + (ps.local ? "in '" + ps.function + "'" : std::string("file scope")) +
-                                       ") is paired by " + to_string(d.source) + " with the record at rva " + hex(rva) + ": " + theirs);
+        violated(Violation::Scope, shape, subject_of(d, judged),
+                 label + " " + verdict + " '" + d.name + "' (" + (ps.local ? "in '" + ps.function + "'" : std::string("file scope")) + ") is paired by " +
+                     to_string(d.source) + " with the record at rva " + hex(rva) + ": " + theirs);
     }
 }
 
@@ -640,7 +775,7 @@ Planned run_pipeline(const Inputs& in, bool* accepted) {
             // The second plan is deterministic too.
             Planned twice = plan_once(in, *in.pdb, nullptr, lambdas.closure_pairing);
             if (canonical(again.ok, again.plan, again.errors, again.first_error) != canonical(twice.ok, twice.plan, twice.errors, twice.first_error)) {
-                violated(Violation::Determinism, "closure-pairing", "the plan with the closure pairing of pair_lambdas_by_code differs between two runs");
+                violated(Violation::Determinism, "closure-pairing", Subject{}, "the plan with the closure pairing of pair_lambdas_by_code differs between two runs");
             }
             if (!again.ok) {
                 return again;
@@ -673,6 +808,10 @@ Planned run_pipeline(const Inputs& in, bool* accepted) {
 void run_container(const std::uint8_t* data, const fuzz::bind::Layout& l) {
     Counters& c = counters();
     ++c.containers;
+    // The seed set the input comes from ("wp64" of "wp64/fx_ksame_11"): the replay's expectations count planned inputs per set.
+    const std::string label(reinterpret_cast<const char*>(data + l.label), l.label_size);
+    const std::string set = label.empty() ? std::string("unlabelled") : label.substr(0, label.find('/'));
+    ++c.counts["inputs." + set];
     if (!write_scratch(data + l.pdb, l.pdb_size)) {
         return;
     }
@@ -724,7 +863,7 @@ void run_container(const std::uint8_t* data, const fuzz::bind::Layout& l) {
         if (again) {
             const Planned b = plan_once(in, **again, nullptr, {});
             if (canonical(b.ok, b.plan, b.errors, b.first_error) != ca) {
-                violated(Violation::Determinism, "reopened", "the plan differs when the same PDB is opened again (first: " + (a.ok ? std::string("planned") : a.first_error) +
+                violated(Violation::Determinism, "reopened", Subject{}, "the plan differs when the same PDB is opened again (first: " + (a.ok ? std::string("planned") : a.first_error) +
                                                      "; second: " + (b.ok ? std::string("planned") : b.first_error) + ")");
             }
         }
@@ -733,18 +872,25 @@ void run_container(const std::uint8_t* data, const fuzz::bind::Layout& l) {
     const Planned cold = plan_once(in, *in.pdb, &cache, {});
     const Planned warm = plan_once(in, *in.pdb, &cache, {});
     if (canonical(cold.ok, cold.plan, cold.errors, cold.first_error) != ca) {
-        violated(Violation::Determinism, "cache-cold", "the plan differs with an empty inline-verdict cache");
+        violated(Violation::Determinism, "cache-cold", Subject{}, "the plan differs with an empty inline-verdict cache");
     }
     if (canonical(warm.ok, warm.plan, warm.errors, warm.first_error) != ca) {
-        violated(Violation::Determinism, "cache-warm", "the plan differs with an inline-verdict cache filled by the same input (" + std::to_string(cache.size()) + " verdicts)");
+        violated(Violation::Determinism, "cache-warm", Subject{}, "the plan differs with an inline-verdict cache filled by the same input (" + std::to_string(cache.size()) + " verdicts)");
     }
 
     exercise_plan(final_plan.plan);
     if (!final_plan.ok) {
+        if (mode().verbose) {
+            std::fprintf(stderr, "WP71-REFUSED %s %s\n", label.c_str(), final_plan.first_error.c_str());
+        }
         return;
     }
     ++c.planned;
-    check_pairings(final_plan.plan, *in.pdb, accepted, "compiland='" + in.compiland + "'");
+    ++c.counts["planned." + set];
+    if (mode().verbose) {
+        std::fprintf(stderr, "WP71-PLANNED %s\n", label.c_str());
+    }
+    check_pairings(final_plan.plan, *in.pdb, accepted, "input='" + label + "' compiland='" + in.compiland + "'");
 }
 
 }  // namespace

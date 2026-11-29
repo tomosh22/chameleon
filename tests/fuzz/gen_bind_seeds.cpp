@@ -5,27 +5,45 @@
 // Every `<case>.patch.obj` of tests/unit/bind/wp*/ becomes one container (bind_container.h) with the old image and its
 // PDB that the unit tests plan it against: `<case>.exe` + `<case>.pdb`, and also `<case>.noref.exe` + `.pdb` where WP-66
 // built an image without /OPT:REF; a case without an image of its own uses the image of the longest stem that its name
-// begins with (wp64: fx_keep_9 is planned against fx.exe). The compiland is `<case>.old.obj`, as the tests name it; the
-// flags set PlanInput::prove_inlined_owners (the pipeline always does). The output directory's *.bin files are replaced.
+// begins with (wp64: fx_keep_9 is planned against fx.exe). The compiland is `<case>.old.obj`, as the tests name it, except
+// where kCompilandOverrides (the unit tests' own table) names another; the flags set PlanInput::prove_inlined_owners (the
+// pipeline always does); the label is "<set>/<case>[@<image>]". The output directory's *.bin files are replaced.
+//
+// A seed whose compiland is not a module of its PDB fails the run (exit 1): it could never plan, and the replay's count of
+// planned seeds would hide that. The run ends with `WP71-SEEDS bind=<n> largest=<bytes> dir=<dir>` and one
+// `WP71-SEEDS-SET <set> seeds=<n>` per set.
 //
 // The seeds are not checked in (about 100 files of 80-130 KB, copies of what tests/unit/bind already holds): the ctest
 // `fuzz.seeds.bind` writes them into the build tree before `fuzz.replay.bind`, and fuzz.yml runs this before fuzzing.
-// Exit code: 0, or 1 when no seed was written (the unit inputs went missing).
+// Exit code: 0; 1 when a compiland is missing from its PDB or no seed was written; 2 for a usage or I/O error.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <system_error>
 #include <vector>
 
 #include "bind_container.h"
+#include "bind_mutator.h"
 
 namespace fs = std::filesystem;
 
 namespace {
+
+// The unit tests that plan a case against another case's compiland (test_kept_helpers.cpp: `Case c("fx_ksame_11", "fx",
+// "fx_ksame_10")`, the second edit of keepsame.cpp planned against the first edit's compiland).
+struct CompilandOverride {
+    const char* set;
+    const char* patch;
+    const char* compiland;
+};
+constexpr CompilandOverride kCompilandOverrides[] = {
+    {"wp64", "fx_ksame_11", "fx_ksame_10.old.obj"},
+};
 
 bool read_all(const fs::path& p, std::vector<std::uint8_t>* out) {
     std::ifstream in(p, std::ios::binary);
@@ -42,6 +60,25 @@ bool read_all(const fs::path& p, std::vector<std::uint8_t>* out) {
 
 bool ends_with(const std::string& s, const std::string& suffix) {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::string lower(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+// As PdbIndex::compilands_by_object_name: the object name, or its last path component, equals `name` (case-insensitive).
+bool has_module(const std::vector<std::string>& modules, const std::string& name) {
+    const std::string want = lower(name);
+    for (const std::string& m : modules) {
+        const std::size_t slash = m.find_last_of("/\\");
+        if (lower(m) == want || lower(slash == std::string::npos ? m : m.substr(slash + 1)) == want) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -70,7 +107,10 @@ int main(int argc, char** argv) {
     std::sort(sets.begin(), sets.end());
     std::size_t written = 0;
     std::size_t largest = 0;
+    int missing = 0;
+    std::map<std::string, std::size_t> per_set;
     for (const fs::path& set : sets) {
+        const std::string set_name = set.filename().string();
         std::vector<std::string> objects;
         std::vector<std::string> images;  // stems that have both .exe and .pdb
         for (fs::directory_iterator it(set, ec), end; !ec && it != end; it.increment(ec)) {
@@ -96,17 +136,32 @@ int main(int argc, char** argv) {
             }
             std::vector<std::uint8_t> obj;
             if (mine.empty() || !read_all(set / (c + ".patch.obj"), &obj)) {
-                std::fprintf(stderr, "gen_bind_seeds: %s/%s.patch.obj has no old image, skipped\n", set.filename().string().c_str(), c.c_str());
+                std::fprintf(stderr, "gen_bind_seeds: %s/%s.patch.obj has no old image\n", set_name.c_str(), c.c_str());
+                ++missing;
                 continue;
+            }
+            std::string compiland = c + ".old.obj";
+            for (const CompilandOverride& o : kCompilandOverrides) {
+                if (set_name == o.set && c == o.patch) compiland = o.compiland;
             }
             for (const std::string& stem : mine) {
                 std::vector<std::uint8_t> pdb;
                 std::vector<std::uint8_t> exe;
                 if (!read_all(set / (stem + ".pdb"), &pdb) || !read_all(set / (stem + ".exe"), &exe)) {
+                    std::fprintf(stderr, "gen_bind_seeds: cannot read %s/%s.pdb or .exe\n", set_name.c_str(), stem.c_str());
+                    return 2;
+                }
+                if (!has_module(cml::fuzz::bind::module_object_names(pdb.data(), pdb.size()), compiland)) {
+                    std::fprintf(stderr, "gen_bind_seeds: %s/%s.pdb has no compiland '%s' (the case %s could never plan; add the unit test's "
+                                         "compiland to kCompilandOverrides)\n",
+                                 set_name.c_str(), stem.c_str(), compiland.c_str(), c.c_str());
+                    ++missing;
                     continue;
                 }
-                const std::vector<std::uint8_t> bytes = cml::fuzz::bind::make_container(cml::fuzz::bind::kFlagProveOwners, pdb, obj, exe, c + ".old.obj");
-                const std::string file = set.filename().string() + "_" + c + (stem == c ? std::string() : "@" + stem) + ".bin";
+                const std::string label = set_name + "/" + c + (stem == c ? std::string() : "@" + stem);
+                const std::vector<std::uint8_t> bytes =
+                    cml::fuzz::bind::make_container(cml::fuzz::bind::kFlagProveOwners, pdb, obj, exe, compiland, label);
+                const std::string file = set_name + "_" + c + (stem == c ? std::string() : "@" + stem) + ".bin";
                 std::ofstream o(out_dir / file, std::ios::binary | std::ios::trunc);
                 o.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
                 if (!o) {
@@ -114,10 +169,18 @@ int main(int argc, char** argv) {
                     return 2;
                 }
                 ++written;
+                ++per_set[set_name];
                 largest = std::max(largest, bytes.size());
             }
         }
     }
+    for (const auto& [name, count] : per_set) {
+        std::printf("WP71-SEEDS-SET %s seeds=%zu\n", name.c_str(), count);
+    }
     std::printf("WP71-SEEDS bind=%zu largest=%zu dir=%s\n", written, largest, out_dir.string().c_str());
+    if (missing != 0) {
+        std::fprintf(stderr, "gen_bind_seeds: %d case(s) without a usable old image or compiland\n", missing);
+        return 1;
+    }
     return written == 0 ? 1 : 0;
 }

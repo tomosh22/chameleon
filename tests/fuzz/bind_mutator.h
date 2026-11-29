@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -384,6 +385,36 @@ inline std::vector<RecordStream> record_streams(const std::uint8_t* p, const Msf
                 out.push_back(RecordStream{s, header, static_cast<std::size_t>(header) + bytes});
             }
         }
+    }
+    return out;
+}
+
+// The object names of the DBI module list (what PdbIndex::compilands_by_object_name matches), in module order; empty when the
+// PDB cannot be walked. gen_bind_seeds.cpp checks with it that a seed's compiland is in its PDB.
+inline std::vector<std::string> module_object_names(const std::uint8_t* p, std::size_t n) {
+    std::vector<std::string> out;
+    Msf m;
+    if (!parse_msf(p, n, &m) || m.sizes.size() <= 3) {
+        return out;
+    }
+    const std::vector<std::uint8_t> dbi = read_stream(p, m, 3);
+    if (dbi.size() < 64 || get_u32(dbi.data()) != 0xFFFFFFFFu) {
+        return out;
+    }
+    const std::size_t end = std::min<std::size_t>(dbi.size(), 64 + static_cast<std::size_t>(get_u32(dbi.data() + 24)));
+    std::size_t at = 64;
+    while (at + 64 <= end) {
+        std::size_t q = at + 64;
+        while (q < end && dbi[q] != 0) ++q;  // module name
+        ++q;
+        const std::size_t obj = q;
+        while (q < end && dbi[q] != 0) ++q;  // object name
+        if (obj < end) {
+            std::string name;
+            for (std::size_t k = obj; k < q; ++k) name.push_back(static_cast<char>(dbi[k]));
+            out.push_back(std::move(name));
+        }
+        at = (q + 1 + 3) & ~static_cast<std::size_t>(3);
     }
     return out;
 }

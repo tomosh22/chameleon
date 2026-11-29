@@ -17,6 +17,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -29,8 +30,19 @@
 #include "cml/toolchain/tool_info.h"
 #include "cml/util/log.h"
 #include "fuzz_common.h"
+#include "fuzz_expect.h"
 
 namespace {
+
+// What the inputs reached (fuzz_expect.h: the replay of the seeds must reach tests/fuzz/expect/toolchain.txt).
+struct Counts {
+    std::map<std::string, unsigned long long> n;
+    ~Counts() { cml::fuzz::report("toolchain", n); }
+};
+Counts& counts() {
+    static Counts c;
+    return c;
+}
 
 using namespace cml;
 using namespace cml::toolchain;
@@ -134,6 +146,7 @@ std::uint64_t rewrite(const CompileRecord& record, PchDebugMode mode, const std:
     if (split_command_line(r->command_line) != r->args) {
         bug("the rewritten command line does not split into the rewritten arguments", fields);
     }
+    ++counts().n["rewritten"];
     return r->args.size() + r->trace.size() + r->warnings.size() + patch_object_path("C:\\t", record.compiler, 42, record.source).size();
 }
 
@@ -169,11 +182,13 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         };
         const Result<std::vector<std::string>> expanded = expand_response_files(args, field(2), reader);
         acc += expanded ? expanded->size() : expanded.error().code;
+        counts().n["expanded"] += expanded ? 1u : 0u;
     }
 
     if (what == 'j') {
         const Result<std::vector<CompileCommandEntry>> entries = parse_compile_commands(f.size() > 4 ? f[4] : std::string_view());
         if (entries) {
+            counts().n["json_files"] += 1;
             acc += find_compile_command(*entries, field(3), field(2)) != nullptr ? 1 : 0;
             for (std::size_t i = 0; i < entries->size() && i < 8; ++i) {
                 const Result<CompileRecord> record = record_from_compile_command((*entries)[i]);
@@ -201,6 +216,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         acc += static_cast<std::uint64_t>(detect_dialect(record));
         acc += rewrite(record, mode, f);
     }
+    ++counts().n["inputs"];
     fuzz::use(acc);
     return 0;
 }

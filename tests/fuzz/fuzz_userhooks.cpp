@@ -20,15 +20,27 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "fuzz_common.h"
+#include "fuzz_expect.h"
 #include "hook/user_hooks.h"
 
 namespace {
+
+// What the inputs reached (fuzz_expect.h: the replay of the seeds must reach tests/fuzz/expect/userhooks.txt).
+struct Counts {
+    std::map<std::string, unsigned long long> n;
+    ~Counts() { cml::fuzz::report("userhooks", n); }
+};
+Counts& counts() {
+    static Counts c;
+    return c;
+}
 
 using namespace cml::agent::user_hooks;
 
@@ -71,6 +83,7 @@ bool inside(std::uint64_t address, std::uint64_t size) { return address >= kModu
 
 void check_selection(Kind kind, const std::vector<Source>& sources) {
     const std::vector<Record> chosen = select_hooks(kind, sources);
+    counts().n["selected"] += chosen.size();
     std::size_t at = 0;
     for (const Source& s : sources) {
         if (s.patch) continue;
@@ -149,6 +162,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             cml::fuzz::use(std::string_view(to_string(r.kind)).size());
         }
     }
+    ++counts().n["inputs"];
+    counts().n["pe"] += pe ? 1u : 0u;
+    counts().n["with_records"] += module.records.empty() ? 0u : 1u;
+    counts().n["records"] += module.records.size();
     for (const Record& r : module.records) {
         const std::string once = normalize_key(r.key);
         if (normalize_key(once) != once) bug("normalize_key is not idempotent");

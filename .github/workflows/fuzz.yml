@@ -156,6 +156,12 @@ jobs:
         run: |
           & build/bin/cml_fuzz_gen_bind_seeds.exe tests/unit/bind fuzz-seeds/bind *>&1 | Tee-Object -FilePath ci-logs/seeds.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # libFuzzer cuts every input to -max_len: a seed longer than the matrix's max_len would no longer be a container.
+          $line = (Select-String -Path ci-logs/seeds.log -Pattern '^WP71-SEEDS bind=\d+ largest=(\d+) ' | Select-Object -Last 1)
+          if (-not $line) { Write-Host 'cml_fuzz_gen_bind_seeds printed no WP71-SEEDS line'; exit 1 }
+          $largest = [int]$line.Matches[0].Groups[1].Value
+          if ($largest -gt ${{ matrix.max_len }}) { Write-Host "the largest bind seed has $largest bytes, more than max_len ${{ matrix.max_len }}: raise max_len"; exit 1 }
+          Write-Host "largest seed $largest bytes, max_len ${{ matrix.max_len }}"
 
       # The corpus of earlier runs (cache) is merged with the checked-in seeds; the checked-in seeds always run first.
       # WP-71: not for `bind`, whose inputs are about 100 KB each: every run starts again from the unit inputs, so its time
@@ -175,9 +181,16 @@ jobs:
           $dirs = @()
           if ('${{ matrix.target }}' -eq 'bind') { $dirs += 'fuzz-seeds/bind' }
           $dirs += "tests/fuzz/corpus/${{ matrix.target }}"
+          # WP-71: these targets must also reach what tests/fuzz/expect/<target>.txt says (fuzz_expect.h), as the ctest does.
+          $expects = '${{ matrix.target }}' -in @('bind', 'toolchain', 'userhooks')
+          if ($expects) { $env:CML_FUZZ_EXPECT = "tests/fuzz/expect/${{ matrix.target }}.txt" }
           & $exe -runs=0 @dirs *>&1 | Tee-Object -FilePath ci-logs/replay.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Select-String -Path ci-logs/replay.log -Pattern '^WP71-(BIND|KNOWN|INVARIANT)' | ForEach-Object { Write-Host $_.Line }
+          Select-String -Path ci-logs/replay.log -Pattern '^WP71-(BIND|KNOWN|INVARIANT|COUNT|EXPECT)' | ForEach-Object { Write-Host $_.Line }
+          if ($expects -and -not (Select-String -Path ci-logs/replay.log -Pattern '^WP71-EXPECT target=${{ matrix.target }} result=pass$' -Quiet)) {
+            Write-Host 'the replay did not reach tests/fuzz/expect/${{ matrix.target }}.txt (WP71-EXPECT-FAILED lines above)'
+            exit 1
+          }
 
       - name: Fuzz for ${{ env.FUZZ_MINUTES }} minutes
         env:
@@ -200,6 +213,7 @@ jobs:
           $code = $LASTEXITCODE
           $stats = Select-String -Path ci-logs/fuzz.log -Pattern 'stat::|^#\d+\s+(DONE|INITED)|Done \d+ runs|^WP38-FUZZ|^WP71-(BIND|KNOWN)' | ForEach-Object { $_.Line }
           "### fuzz ${{ matrix.target }} ${{ matrix.config }} (${{ env.FUZZ_MINUTES }} min), exit code $code`n``````n$($stats -join "`n")`n``````" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          # New findings only: the evidence of known items is in findings/known/.
           $found = @(Get-ChildItem findings -File -ErrorAction SilentlyContinue).Count
           if ($found -gt 0) {
             $invariants = @(Select-String -Path ci-logs/fuzz.log -Pattern '^WP71-INVARIANT' | Select-Object -First 20 | ForEach-Object { $_.Line })
