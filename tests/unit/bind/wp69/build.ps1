@@ -23,9 +23,13 @@ $cases = @('d6_const_edit', 's1_const_same', 'z1_zero_edit', 'o1_obj_const_edit'
            'w1_generic_edit', 'p1_get_wrapper_edit', 'p2_call_inlined_edit', 'd6_zo', 'k1_new_lambda',
            # exemption (d) (ruling on 6cc3c9d): *_od built with /Od, *_ob0 with /O2 /Ob0, *_o2 as the rest (/O2 /Ob2)
            'k2_new_lambda_sig_od', 'k2_new_lambda_sig_ob0', 'k2_new_lambda_sig_o2', 'k1_new_lambda_od', 'd6_od',
-           'k3_first_lambda_od', 'k3_first_lambda_ob0', 'k3_first_lambda_o2')
+           'k3_first_lambda_od', 'k3_first_lambda_ob0', 'k3_first_lambda_o2',
+           # review of e7a8a47: a functor template's operator()<lambda>, call<L>'s own static, a nested lambda in an anonymous
+           # namespace, a generic lambda called with a lambda (the committed files of these four are windows-2025's, cl 19.52)
+           'u1_functor_template', 'u2_call_static', 'u3_anon_nested', 'u4_generic_lambda_arg')
 $noref = @('d6_const_edit', 'n1_new_static', 'q1_nested_const_edit', 'p1_get_wrapper_edit', 'w1_generic_edit', 'k1_new_lambda',
-           'k2_new_lambda_sig_od', 'k2_new_lambda_sig_ob0', 'd6_od', 'k3_first_lambda_od', 'k3_first_lambda_ob0', 'k3_first_lambda_o2')
+           'k2_new_lambda_sig_od', 'k2_new_lambda_sig_ob0', 'd6_od', 'k3_first_lambda_od', 'k3_first_lambda_ob0', 'k3_first_lambda_o2',
+           'u1_functor_template', 'u3_anon_nested')
 $dir = Join-Path $Work 'wp69'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 foreach ($d in @("$bind\wp53\src", "$here\src")) { Copy-Item "$d\*" $dir -Recurse -Force }

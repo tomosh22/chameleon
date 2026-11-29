@@ -500,7 +500,7 @@ std::string call_operator_symbol(int n, const std::string& function = "?1??f@@YA
 struct LambdaWorld {
     // (WP-69: `compiler`, the S_COMPILE3 version of the old compiland; a lambda's new static is refused unless it is clang's or
     // its call operator has an old procedure.)
-    explicit LambdaWorld(const std::string& compiler = "Test Compiler 19.44") : w(compiler) {}
+    explicit LambdaWorld(const std::string& compiler = "Test Compiler 19.44", std::uint16_t frontend_minor = 29) : w(compiler, 19, frontend_minor) {}
     SynthWorld w;
     Types types;
     // An old lambda of `function` whose operator() holds `sname` at data offset `at` and its guard right after.
@@ -702,21 +702,30 @@ TEST_CASE("WP-69 (d): a cl compiland whose recorded command line proves inlining
         bool is_new;
     };
     const Row rows[] = {
-        {"/c /Zi /Od /Gy logic.cpp", true},
-        {"/c /Zi /O2 /Ob0 logic.cpp", true},
-        {"-c -Zi -Od logic.cpp", true},
-        {"/c /O2 /Od logic.cpp", true},
-        {"/c /Od /GL /GL- logic.cpp", true},
-        {"/c /Od /Oi /Oy- logic.cpp", true},
-        {"/c \"/Fo C:\\o dir\\x.obj\" /Od logic.cpp", true},
+        {"/c /Zi /Od /Gy logic.cpp", true},                     // (i)
+        {"-c -Zi -Od logic.cpp", true},                          // (i), '-' options
+        {"/c /Od /Ob0 logic.cpp", true},                         // (i)
+        {"/c /Od /GL /GL- logic.cpp", true},                     // (i), the last of /GL and /GL- wins
+        {"/c \"/Fo C:\\o dir\\x.obj\" /Od logic.cpp", true},   // (i), a quoted option
+        {"/c /Zi /O2 /Ob0 logic.cpp", true},                     // (ii)
+        {"/c /O2 /Ob2 /Ob0 logic.cpp", true},                    // (ii): the last /Ob is /Ob0
+        {"/c /O2 /Ob0 /Oi logic.cpp", true},                     // (ii): /Oi is no optimisation level
+        {"/c /O2 /Od logic.cpp", false},                         // (i) needs /Od alone, (ii) an /Ob0
+        {"/c /Od /Oi /Oy- logic.cpp", false},
         {"/c /Ob0 /O2 logic.cpp", false},
+        {"/c /O2 /Ob0 /Ot logic.cpp", false},
+        {"/c /Ob0 /Og logic.cpp", false},
         {"/c /O2 logic.cpp", false},
         {"/c /O1 logic.cpp", false},
         {"/c /Ox logic.cpp", false},
         {"/c /Od /Ob2 logic.cpp", false},
         {"/c /Ob1 /Od logic.cpp", false},
         {"/c /Od /GL logic.cpp", false},
-        {"/c /Oxs /Od logic.cpp", false},
+        {"/c /Oxs /Od logic.cpp", false},                        // an /O form that is not read
+        {"/c /Od /d2SSAOptimizer- logic.cpp", false},            // a back-end switch
+        {"/c /Od /d1reportTime logic.cpp", false},
+        {"/c /Od \"/DX=\\\"y\\\"\" logic.cpp", false},          // an escaped quote
+        {"/c /Od \"/Fo unclosed logic.cpp", false},              // a quote left open
         {"/c @flags.rsp /Od logic.cpp", false},
         {"/c logic.cpp", false},
         {"   ", false},
@@ -724,7 +733,7 @@ TEST_CASE("WP-69 (d): a cl compiland whose recorded command line proves inlining
     };
     for (const Row& row : rows) {
         CAPTURE(row.cmd);
-        LambdaWorld lw("Microsoft (R) Optimizing Compiler");
+        LambdaWorld lw("Microsoft (R) Optimizing Compiler", 44);
         if (row.cmd[0] != '\0') {
             lw.w.tu().symbols.envblock({{"cwd", "C:\\proj"}, {"cl", "C:\\tools\\cl.exe"}, {"cmd", row.cmd}, {"src", "C:\\proj\\src\\logic.cpp"}});
         }
@@ -759,6 +768,54 @@ TEST_CASE("WP-69 (d): a cl compiland whose recorded command line proves inlining
             }
         }
         CHECK(decision(r ? *r : partial, static_in_lambda("sname", 1)).old_address.rva == 0x3020);
+    }
+}
+
+TEST_CASE("WP-69 (review of e7a8a47, items 5 and 6): the clang exemption needs no LTO, (d) a probed cl front end") {
+    // g's two new lambdas, as above, against an old compiland of this compiler, front end and command line.
+    struct Row {
+        const char* compiler;
+        std::uint16_t minor;
+        const char* cmd;
+        bool is_new;
+    };
+    const Row rows[] = {
+        {"clang version 18.1.3", 29, "", true},                                   // clang, no command line recorded: (a)
+        {"clang version 18.1.3", 29, "-cc1 -O2 -emit-obj logic.cpp", true},       // (a)
+        {"clang version 18.1.3", 29, "-cc1 -O2 -flto=thin -emit-obj logic.cpp", false},
+        {"clang version 18.1.3", 29, "-cc1 -O2 -flto -emit-obj logic.cpp", false},
+        {"clang version 18.1.3", 29, "/c /O2 /GL logic.cpp", false},
+        {"Microsoft (R) Optimizing Compiler", 44, "/c /Od logic.cpp", true},      // (d)
+        {"Microsoft (R) Optimizing Compiler", 43, "/c /Od logic.cpp", false},     // a front end the probe did not read
+    };
+    for (const Row& row : rows) {
+        CAPTURE(row.compiler);
+        CAPTURE(row.minor);
+        CAPTURE(row.cmd);
+        LambdaWorld lw(row.compiler, row.minor);
+        if (row.cmd[0] != '\0') {
+            lw.w.tu().symbols.envblock({{"cwd", "C:\\proj"}, {"cl", "C:\\tools\\cl.exe"}, {"cmd", row.cmd}, {"src", "C:\\proj\\src\\logic.cpp"}});
+        }
+        lw.lambda(1, 0x60, 0x20);
+        lw.lambda(2, 0x70, 0x30);
+        lw.open();
+        const std::string in_g = "?1??g@@YAXXZ@";
+        SynthObj o;
+        const std::uint32_t d = o.section(".data", kData, 0x60);
+        o.symbol(static_in_lambda("sname", 1), 0x20, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("$TSS0", 1), 0x28, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("sname", 2), 0x30, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("$TSS0", 2), 0x38, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("sname", 1, in_g), 0x40, static_cast<std::int32_t>(d), false, false);
+        o.symbol(static_in_lambda("sname", 2, in_g), 0x50, static_cast<std::int32_t>(d), false, false);
+        Built b = o.build();
+        std::vector<cml::Diag> errors;
+        auto r = plan_bind(lw.w.input(b), &errors);
+        CAPTURE(errors.empty() ? std::string() : errors.front().message);
+        CHECK(r.has_value() == row.is_new);
+        if (!row.is_new) {
+            CHECK(errors.size() == 2);
+        }
     }
 }
 

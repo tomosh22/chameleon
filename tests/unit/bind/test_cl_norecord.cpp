@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "cml/coff/coff.h"
+#include "cml/core/bind_names.h"
 #include "cml/core/bind_plan.h"
 #include "cml/core/hook_narrowing.h"
 #include "cml/pdb/index.h"
@@ -193,13 +194,6 @@ void replace_text(std::vector<std::byte>& b, const std::string& from, const std:
     }
 }
 
-// d6's one S_INLINEES record (reclen 10, kind 0x1168, count 1, then the call operator's id): its offset in the PDB.
-std::size_t inlinees_record(const std::vector<std::byte>& b) {
-    const std::vector<std::size_t> at = find_all(b, {0x0A, 0x00, 0x68, 0x11, 0x01, 0x00, 0x00, 0x00});
-    REQUIRE(at.size() == 1);
-    return at[0];
-}
-
 const char* const kX = "?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAHXZ@4HA";
 const char* const kNoProc = "keeps no procedure of its lambda's call operator";
 
@@ -223,7 +217,7 @@ void check_refused(const Case& c, const std::string& symbol, const std::string& 
 
 }  // namespace
 
-TEST_CASE("WP-69: cml_pdb reads the call operator cl lists in S_INLINEES where it wrote no inline site (d6)") {
+TEST_CASE("WP-69: in d6 the old image records x nowhere, and f has no inline site of the call operator") {
     const auto pdb = pdb::PdbIndex::open_pdb(path_of("d6_const_edit.pdb"));
     REQUIRE(pdb.has_value());
     const pdb::SymbolView f = proc_of(**pdb, "d6_const_edit.old.obj", "f");
@@ -231,76 +225,12 @@ TEST_CASE("WP-69: cml_pdb reads the call operator cl lists in S_INLINEES where i
     REQUIRE(pi.has_value());
     CHECK(pi->sites == 0);  // no S_INLINESITE: the inlined call operator is only the static's address
     CHECK(pi->inlinees.empty());
-    CHECK(pi->listed_readable);
-    REQUIRE(pi->listed.size() == 1);
-    const pdb::PdbIndex::Inlinee& e = pi->listed[0];
-    REQUIRE(e.readable);
-    CHECK(e.member);
-    CHECK(e.name == "operator()");
-    CHECK(contains(e.class_unique, ".?AV<lambda_1>@?1??f@@YAXXZ@"));
-    CHECK(e.sites == 0);
-    // And the old compiland records no `x` at all (the patch's static has no candidate).
     std::vector<std::uint32_t> cis = (*pdb)->compilands_by_object_name("d6_const_edit.old.obj");
     REQUIRE(cis.size() == 1);
     const auto syms = (*pdb)->compiland_symbols(cis[0]);
     REQUIRE(syms.has_value());
     CHECK(std::none_of(syms->begin(), syms->end(), [](const pdb::SymbolView& v) { return pdb::is_data_kind(v.kind) && v.name == "x"; }));
-}
-
-TEST_CASE("WP-69: the S_INLINEES reader marks what it cannot read") {
-    const auto listed = [](const std::string& pdb_path) {
-        const auto pdb = pdb::PdbIndex::open_pdb(pdb_path);
-        REQUIRE(pdb.has_value());
-        const pdb::SymbolView f = proc_of(**pdb, "d6_const_edit.old.obj", "f");
-        const auto pi = (*pdb)->proc_inlinees(f);
-        REQUIRE(pi.has_value());
-        return *pi;
-    };
-    SUBCASE("an id with no IPI record: listed, unreadable") {
-        const std::string pdb = rewritten("d6_const_edit.pdb", "wp69_d6_badid.pdb", [](std::vector<std::byte>& b) {
-            const std::size_t at = inlinees_record(b);
-            b[at + 8] = static_cast<std::byte>(0xF0);  // the id: 0x7FF0 (no such IPI record)
-            b[at + 9] = static_cast<std::byte>(0x7F);
-        });
-        const pdb::PdbIndex::ProcInlinees pi = listed(pdb);
-        REQUIRE(pi.listed.size() == 1);
-        CHECK_FALSE(pi.listed[0].readable);
-        // The plan does not depend on the list (it refuses for want of a kept call operator either way).
-        const Case c("d6_const_edit", std::string(), pdb);
-        CAPTURE(c.errors());
-        check_refused(c, kX);
-    }
-    SUBCASE("a record shorter than its count: cut, and not readable") {
-        const std::string pdb = rewritten("d6_const_edit.pdb", "wp69_d6_count.pdb", [](std::vector<std::byte>& b) {
-            b[inlinees_record(b) + 4] = static_cast<std::byte>(0x05);  // count 5 in a record with room for one
-        });
-        const pdb::PdbIndex::ProcInlinees pi = listed(pdb);
-        CHECK_FALSE(pi.listed_readable);
-        CHECK(pi.listed.size() == 1);
-        const Case c("d6_const_edit", std::string(), pdb);
-        CAPTURE(c.errors());
-        check_refused(c, kX);
-    }
-    SUBCASE("an S_INLINEES below the procedure's own level (review of 14a7e81): not read, and the list is not readable") {
-        // f's S_FRAMEPROC (right in front of the S_INLINEES) becomes an S_BLOCK32 and the S_UDT behind it an S_END: the
-        // S_INLINEES then lies in a block of f.
-        const std::string pdb = rewritten("d6_const_edit.pdb", "wp69_d6_nested.pdb", [](std::vector<std::byte>& b) {
-            const std::size_t at = inlinees_record(b);
-            REQUIRE(at >= 32);
-            REQUIRE(static_cast<int>(b[at - 32]) == 0x1E);
-            REQUIRE(static_cast<int>(b[at - 30]) == 0x12);
-            REQUIRE(static_cast<int>(b[at - 29]) == 0x10);
-            b[at - 30] = static_cast<std::byte>(0x03);  // S_BLOCK32 (0x1103)
-            b[at - 29] = static_cast<std::byte>(0x11);
-            REQUIRE(static_cast<int>(b[at + 14]) == 0x08);
-            REQUIRE(static_cast<int>(b[at + 15]) == 0x11);
-            b[at + 14] = static_cast<std::byte>(0x06);  // S_END (0x0006)
-            b[at + 15] = static_cast<std::byte>(0x00);
-        });
-        const pdb::PdbIndex::ProcInlinees pi = listed(pdb);
-        CHECK_FALSE(pi.listed_readable);
-        CHECK(pi.listed.empty());
-    }
+    CHECK(std::none_of(syms->begin(), syms->end(), [](const pdb::SymbolView& v) { return pdb::is_proc_kind(v.kind) && last_component(v.name) == "operator()"; }));
 }
 
 TEST_CASE("WP-69: a lambda's static recorded nowhere under /OPT:REF is refused, not reset") {
@@ -419,6 +349,44 @@ TEST_CASE("WP-69: a kept call operator records its lambda's statics (/OPT:NOREF)
         const Case c("q1_nested_const_edit", "q1_nested_const_edit.noref", pdb, obj);
         CAPTURE(c.errors());
         check_refused(c, inner_w, "the lambda it is nested in");
+    }
+}
+
+TEST_CASE("WP-69 (review of e7a8a47, items 3 and 4): only the closures on the static's own scope chain count") {
+    SUBCASE("u1: Run::operator()<<lambda_1>> (a functor template called with a lambda) gains a static: not a lambda's, new") {
+        for (const char* stem : {"u1_functor_template", "u1_functor_template.noref"}) {
+            CAPTURE(stem);
+            const Case c("u1_functor_template", stem);
+            CAPTURE(c.errors());
+            CHECK(c.accepted());
+            CHECK(c.norecord_refusals() == 0);
+            check_new(c, "?n@?1???$?RV<lambda_1>@?1??f@@YAXXZ@@Run@@QEAAAEAHV<lambda_1>@?1??f@@YAXXZ@@Z@4HA");
+        }
+    }
+    SUBCASE("u2: call<<lambda_1>> gains a static of its own: not a lambda's, new") {
+        const Case c("u2_call_static");
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(c.norecord_refusals() == 0);
+        check_new(c, "?n@?1???$call@V<lambda_1>@?1??f@@YAXXZ@@@YAAEAHV<lambda_1>@?1??f@@YAXXZ@@Z@4HA");
+    }
+    const char* const u3x = "?x@?1???R<lambda_1>@?1???R1?1??g@?A0xc7d910b4@@YAAEAHXZ@QEBAAEAHXZ@QEBAAEAHXZ@4HA";
+    SUBCASE("u3 /OPT:NOREF: a nested lambda of a function in an anonymous namespace, both call operators kept: new (e7a8a47: refused)") {
+        const Case c("u3_anon_nested", "u3_anon_nested.noref");
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(c.norecord_refusals() == 0);
+        check_new(c, u3x);
+    }
+    SUBCASE("u3 /OPT:REF: the call operators dropped: refused") {
+        const Case c("u3_anon_nested");
+        CAPTURE(c.errors());
+        check_refused(c, u3x);
+    }
+    SUBCASE("u4: a generic lambda called with a lambda: refused (here already by WP-52, a record of x in f)") {
+        const Case c("u4_generic_lambda_arg");
+        CAPTURE(c.errors());
+        CHECK_FALSE(c.accepted());
     }
 }
 

@@ -6138,48 +6138,347 @@ void Planner::refuse_reset_statics() {
     }
 }
 
-// WP-69 (R-80, ADR-0049; review round 1: fail closed). cl /O2 inlines a lambda whose call operator only returns its static's
-// address without an S_INLINESITE (only an S_INLINEES entry in its caller), and /OPT:REF drops the out-of-line call operator
-// with the only record of the static: the old image then names the static nowhere, and nothing in it says which static the
-// address the caller uses is (a renamed static leaves the same image: the probe of docs/wp/WP-69.md, cl 19.44 and 19.52).
+// WP-69 (R-80, ADR-0049; fail closed since review round 1). cl /O2 inlines a lambda whose call operator only returns its
+// static's address without an S_INLINESITE (only an S_INLINEES entry in its caller), and /OPT:REF drops the out-of-line call
+// operator with the only record of the static: the old image then names the static nowhere, and nothing in it says which static
+// the address the caller uses is (a renamed static leaves the same image: the probe of docs/wp/WP-69.md, cl 19.44 and 19.52).
 // Positive evidence of the inlining cannot be relied on (a wrapper that was dropped as well, /GL, /Zo-, versions nobody
-// probed), so the rule is inverted: a function-local static of a lambda (its own function, or a function it is nested in, is
-// a closure's call operator, generic ones included) that would be new is refused (CML3207) unless
-//   (a) the old compiland is provably clang-cl's (its S_COMPILE3 is readable and names clang): clang records every static of
-//       inlined code in the caller (WP-51, WP-53), and nothing changes there; or
+// probed), so the rule is inverted: a function-local static of a lambda (a closure's call operator, generic ones included, is
+// on the chain of functions its scope is local to) that would be new is refused (CML3207) unless
+//   (a) the old compiland is provably clang-cl's without link-time optimisation (its S_COMPILE3 names clang, its LTCG flag is
+//       clear, and its recorded command line has no -flto or /GL): clang records every static of inlined code in the caller
+//       (WP-51, WP-53), and nothing changes there; or
 //   (b) the old compiland keeps a procedure of the static's own call operator and of the call operator of every lambda it is
-//       nested in, matched by the closure's unique name with its name back-references written out (resolved_qualified_name,
-//       the static's side by local_scope_key: the one form both sides are compared in). A kept call operator records every
-//       static of its lambda (every /OPT:NOREF image of the probe), so a name it does not record is new.
-// Everything else refuses: cl, an unknown compiler, no S_COMPILE3, a call operator template (generic lambda: no exemption is
-// read for it), a static of a function nested in a lambda that is not a call operator, a scope that cannot be read. Accepted
-// over-refusal: under cl with /OPT:REF, a static truly new to a lambda whose call operator was dropped, and a new lambda's
-// static whenever its closure is new to the edit.
+//       nested in, matched by the closure's unique name with its name back-references written out and without the unit's
+//       discriminator (resolved_qualified_name; the static's side by local_scope_key). A kept call operator records every
+//       static of its lambda (every /OPT:NOREF image of the probe), so a name it does not record is new; or
+//   (d) the old compiland is cl's (a probed front end, no LTCG flag) and its recorded command line proves inlining off
+//       (command_without_inlining): every lambda that was called kept its call operator.
+// Everything else refuses: an unknown compiler, no S_COMPILE3, a command line that cannot be read, a call operator template
+// (generic lambda: no exemption is read for it), a static of a function nested in a lambda that is not a call operator, a scope
+// that cannot be read. Accepted over-refusal: under cl with inlining on, a static of a lambda that has no kept call operator in
+// the old image (a lambda new to the edit, a generic lambda, one whose call operator /OPT:REF dropped).
 namespace {
 
-// The positions in a resolved function-local scope (local_scope_key's `rest`) where a closure's call operator begins:
-// "??R<lambda_" (the closure's name follows "??R"). `generic`: a call operator template of a closure ("??$?R", then its
-// template arguments, then the closure) is in the scope.
-std::vector<std::size_t> closure_operators(std::string_view rest, bool& generic) {
-    std::vector<std::size_t> out;
-    generic = false;
-    for (std::size_t p = rest.find("??R<lambda_"); p != std::string_view::npos; p = rest.find("??R<lambda_", p + 1)) {
-        out.push_back(p);
+// WP-69 (review of e7a8a47, item 4): the chain of functions a function-local static's scope is nested in, read from the scope
+// (local_scope_key's `rest`, or the decorated name as written when that cannot be read): the static's own function first, then
+// the function its class or scope is local to, and so on. Only the functions of that chain count; a closure that appears in a
+// template argument or a parameter type (`Run::operator()<<lambda_1>>`, `call<<lambda_1>>`) is part of a type, not of the chain.
+// The reader knows the forms of the Microsoft mangling these scopes are made of (names, back-references, blocks, nested
+// functions, template arguments, the common types and function types); anything else makes it give up (`ok` false).
+struct ScopeFrame {
+    enum class Kind : std::uint8_t { LambdaOp, GenericLambdaOp, UnknownOp, Other };
+    Kind kind = Kind::Other;
+    std::size_t pos = 0;  // where the function's decorated name starts in the scope
+};
+
+class ScopeChainReader {
+public:
+    explicit ScopeChainReader(std::string_view s) : s_(s) {}
+
+    // Reads the function whose decorated name starts at 0; false when the scope is in a form that is not read.
+    bool read(std::vector<ScopeFrame>& chain) {
+        std::size_t i = 0;
+        return function(i, &chain);
     }
-    for (std::size_t p = rest.find("??$?R"); p != std::string_view::npos; p = rest.find("??$?R", p + 1)) {
-        if (rest.find("<lambda_", p) != std::string_view::npos) {
-            generic = true;
+
+private:
+    std::string_view s_;
+    int depth_ = 0;
+
+    bool at(std::size_t i, std::string_view lit) const { return i <= s_.size() && s_.compare(i, lit.size(), lit) == 0; }
+    static bool is_digit(char c) { return c >= '0' && c <= '9'; }
+
+    // An identifier and its '@' ("f@", "<lambda_1>@", "Run@").
+    bool identifier(std::size_t& i) {
+        const std::size_t e = s_.find('@', i);
+        if (e == std::string_view::npos || e == i) {
+            return false;
+        }
+        for (std::size_t k = i; k < e; ++k) {
+            const char c = s_[k];
+            if (c == '?' || c == '$') {
+                return false;
+            }
+        }
+        i = e + 1;
+        return true;
+    }
+
+    // An encoded number of a template argument ("0".."9", or letters 'A'..'P' up to '@'), with an optional leading '?'.
+    bool number(std::size_t& i) {
+        if (at(i, "?")) {
+            ++i;
+        }
+        if (i < s_.size() && is_digit(s_[i])) {
+            ++i;
+            return true;
+        }
+        const std::size_t start = i;
+        while (i < s_.size() && s_[i] >= 'A' && s_[i] <= 'P') {
+            ++i;
+        }
+        if (i == start || !at(i, "@")) {
+            return false;
+        }
+        ++i;
+        return true;
+    }
+
+    // The template arguments up to and with their closing '@'.
+    bool template_args(std::size_t& i) {
+        while (i < s_.size() && s_[i] != '@') {
+            if (at(i, "$0")) {
+                i += 2;
+                if (!number(i)) {
+                    return false;
+                }
+            } else if (at(i, "$1")) {
+                i += 2;
+                if (!function(i, nullptr)) {
+                    return false;
+                }
+            } else if (!type(i)) {
+                return false;
+            }
+        }
+        if (i >= s_.size()) {
+            return false;
+        }
+        ++i;
+        return true;
+    }
+
+    // The rest of a qualified name, fragment by fragment, up to and with the '@' that closes it. A block ("?1?") is followed by
+    // the function the name is local to: on the chain (`chain` set), that function is the next frame.
+    bool qualified(std::size_t& i, std::vector<ScopeFrame>* chain) {
+        while (true) {
+            if (i >= s_.size()) {
+                return false;
+            }
+            const char c = s_[i];
+            if (c == '@') {
+                ++i;
+                return true;
+            }
+            if (is_digit(c)) {
+                ++i;  // a name back-reference
+                continue;
+            }
+            if (at(i, "?$")) {
+                i += 2;
+                if (!identifier(i) || !template_args(i)) {
+                    return false;
+                }
+                continue;
+            }
+            if (c == '?') {
+                const std::size_t blen = block_prefix_length(s_.substr(i));
+                if (blen != 0) {
+                    i += blen + 1;  // (block_prefix_length ends in front of the block's closing '?')
+                    if (!function(i, chain)) {
+                        return false;
+                    }
+                    chain = nullptr;  // (one local scope per name)
+                    continue;
+                }
+                if (at(i, "?A0x")) {  // an anonymous namespace
+                    ++i;
+                    if (!identifier(i)) {
+                        return false;
+                    }
+                    continue;
+                }
+                return false;
+            }
+            if (!identifier(i)) {
+                return false;
+            }
         }
     }
-    return out;
-}
 
-// WP-69 (ruling on 6cc3c9d, exemption (d)): whether a recorded cl command line provably compiled without inlining. The
-// options are read in order, the last of conflicting ones winning, as cl reads them: /Od and /Ob0 turn inlining off, /O1, /O2
-// and /Ox turn it on; any /Ob1, /Ob2 or /Ob3 anywhere, an /O option of another form (combined letters), a response file
-// (@file) or a /GL in effect (the last of /GL and /GL- wins) means no (with `why`). So does a line with no /Od or /Ob0 at all
-// (cl's default is not relied on). Tokens are separated by blanks, a double-quoted part belonging to its token.
+    bool cv(std::size_t& i) {
+        while (i < s_.size() && (s_[i] == 'E' || s_[i] == 'F' || s_[i] == 'I')) {
+            ++i;  // __ptr64, __unaligned, __restrict
+        }
+        if (i < s_.size() && s_[i] >= 'A' && s_[i] <= 'D') {
+            ++i;
+            return true;
+        }
+        return false;
+    }
+
+    bool type(std::size_t& i) {
+        if (++depth_ > 64) {
+            return false;
+        }
+        const bool ok = type_inner(i);
+        --depth_;
+        return ok;
+    }
+
+    bool type_inner(std::size_t& i) {
+        if (i >= s_.size()) {
+            return false;
+        }
+        const char c = s_[i];
+        if (is_digit(c) || c == 'X' || (c >= 'C' && c <= 'K') || c == 'M' || c == 'N' || c == 'O') {
+            ++i;  // a type back-reference, void, a built-in type
+            return true;
+        }
+        if (c == '_') {
+            if (i + 1 >= s_.size()) {
+                return false;
+            }
+            i += 2;
+            return true;
+        }
+        if (at(i, "$$Q") || at(i, "$$R")) {
+            i += 3;
+            return cv(i) && type(i);
+        }
+        if (c == 'P' || c == 'Q' || c == 'R' || c == 'S' || c == 'A' || c == 'B') {
+            ++i;
+            return cv(i) && type(i);
+        }
+        if (c == 'V' || c == 'U' || c == 'T') {
+            ++i;
+            return qualified_type(i);
+        }
+        if (at(i, "W4")) {
+            i += 2;
+            return qualified_type(i);
+        }
+        if (c == '?') {  // a deduced type, "?<auto>@@" (as written) or "?4@" (resolved)
+            ++i;
+            return qualified_type(i);
+        }
+        return false;
+    }
+
+    // A class's qualified name in a type: the first fragment, then the rest of the name.
+    bool qualified_type(std::size_t& i) {
+        if (at(i, "?$")) {
+            i += 2;
+            if (!identifier(i) || !template_args(i)) {
+                return false;
+            }
+        } else if (i < s_.size() && is_digit(s_[i])) {
+            ++i;
+        } else if (!identifier(i)) {
+            return false;
+        }
+        return qualified(i, nullptr);
+    }
+
+    // A function's type: the access and storage code, `this` qualifiers, the calling convention, the return type, the parameters
+    // and the throw specification.
+    bool function_type(std::size_t& i) {
+        if (i >= s_.size()) {
+            return false;
+        }
+        const char code = s_[i++];
+        const bool has_this = std::string_view("ABEFIJMNQRUV").find(code) != std::string_view::npos;
+        const bool plain = std::string_view("CDKLSTYZ").find(code) != std::string_view::npos;
+        if (!has_this && !plain) {
+            return false;
+        }
+        if (has_this && !cv(i)) {
+            return false;
+        }
+        if (i >= s_.size() || s_[i] < 'A' || s_[i] > 'Q') {
+            return false;  // the calling convention
+        }
+        ++i;
+        if (at(i, "@")) {
+            ++i;  // no return type (a constructor or destructor)
+        } else {
+            if (at(i, "?A") || at(i, "?B")) {
+                i += 2;
+            }
+            if (!type(i)) {
+                return false;
+            }
+        }
+        if (at(i, "X")) {
+            ++i;
+        } else {
+            while (i < s_.size() && s_[i] != '@' && s_[i] != 'Z') {
+                if (!type(i)) {
+                    return false;
+                }
+            }
+            if (at(i, "@")) {
+                ++i;
+            }
+        }
+        if (!at(i, "Z")) {
+            return false;
+        }
+        ++i;
+        return true;
+    }
+
+    // A decorated function name at `i` (its leading '?'), with its type. On the chain, it is recorded as a frame.
+    bool function(std::size_t& i, std::vector<ScopeFrame>* chain) {
+        if (++depth_ > 64 || !at(i, "?")) {
+            --depth_;
+            return false;
+        }
+        ScopeFrame frame;
+        frame.pos = i;
+        bool ok = true;
+        if (at(i, "??$?R")) {  // a call operator template: its template arguments, then its class
+            i += 5;
+            ok = template_args(i);
+            if (ok) {
+                frame.kind = at(i, "<lambda_") ? ScopeFrame::Kind::GenericLambdaOp
+                             : (i < s_.size() && is_digit(s_[i])) ? ScopeFrame::Kind::UnknownOp
+                                                                  : ScopeFrame::Kind::Other;
+            }
+        } else if (at(i, "??R")) {
+            i += 3;
+            frame.kind = at(i, "<lambda_") ? ScopeFrame::Kind::LambdaOp
+                         : (i < s_.size() && is_digit(s_[i])) ? ScopeFrame::Kind::UnknownOp
+                                                              : ScopeFrame::Kind::Other;
+        } else if (at(i, "??$")) {  // a function template: its name and arguments
+            i += 3;
+            ok = identifier(i) && template_args(i);
+        } else if (at(i, "??")) {  // another operator, a constructor or destructor (one code letter, or '_' and one)
+            i += 2;
+            if (at(i, "_")) {
+                ++i;
+            }
+            if (i >= s_.size()) {
+                ok = false;
+            } else {
+                ++i;
+            }
+        } else {
+            ++i;
+            ok = identifier(i);
+        }
+        if (ok && chain != nullptr) {
+            chain->push_back(frame);
+        }
+        ok = ok && qualified(i, chain) && function_type(i);
+        --depth_;
+        return ok;
+    }
+};
+
+// WP-69 (exemption (d), ruling on 6cc3c9d; review of e7a8a47, items 1 and 2): whether a recorded cl command line provably
+// compiled without inlining. Fails (with `why`) on a line with a `\"` or a quote left open, a response file (@file), a back-end
+// switch (/d1..., /d2...), a /GL in effect (the last of /GL and /GL- wins), or an /O option the reader does not know. Otherwise
+// inlining is provably off when
+//   (i)  /Od appears and no /O option other than /Od and /Ob0 appears anywhere; or
+//   (ii) the last /Ob option is /Ob0, and it comes after every /O1, /O2, /Ox, /Og, /Ot and /Os.
+// Tokens are separated by blanks, a double-quoted part belonging to its token; '/' and '-' both start an option.
 bool command_without_inlining(std::string_view cmd, std::string& why) {
+    if (cmd.find("\\\"") != std::string_view::npos) {
+        why = "it has an escaped quote";
+        return false;
+    }
     std::vector<std::string> tokens;
     std::string cur;
     bool quoted = false;
@@ -6199,13 +6498,21 @@ bool command_without_inlining(std::string_view cmd, std::string& why) {
             any = true;
         }
     }
+    if (quoted) {
+        why = "a quote is left open";
+        return false;
+    }
     if (any) {
         tokens.push_back(cur);
     }
-    int inlining = -1;  // -1 not set, 0 off, 1 on
     bool gl = false;
-    std::string last;
-    for (const std::string& t : tokens) {
+    bool od = false;
+    bool other_o = false;           // an /O option other than /Od and /Ob0
+    std::ptrdiff_t last_ob = -1;    // the index of the last /Ob option
+    bool last_ob_is_0 = false;
+    std::ptrdiff_t last_on = -1;    // the index of the last /O1, /O2, /Ox, /Og, /Ot, /Os
+    for (std::size_t k = 0; k < tokens.size(); ++k) {
+        const std::string& t = tokens[k];
         if (!t.empty() && t[0] == '@') {
             why = "it names a response file (" + t + ")";
             return false;
@@ -6214,22 +6521,34 @@ bool command_without_inlining(std::string_view cmd, std::string& why) {
             continue;
         }
         const std::string o = t.substr(1);
+        if (o.compare(0, 2, "d1") == 0 || o.compare(0, 2, "d2") == 0) {
+            why = "it has the back-end switch " + t;
+            return false;
+        }
         if (o == "GL") {
             gl = true;
-        } else if (o == "GL-") {
+            continue;
+        }
+        if (o == "GL-") {
             gl = false;
-        } else if (o == "Od" || o == "Ob0") {
-            inlining = 0;
-            last = t;
-        } else if (o == "O1" || o == "O2" || o == "Ox") {
-            inlining = 1;
-            last = t;
-        } else if (o == "Ob1" || o == "Ob2" || o == "Ob3") {
-            why = "it has " + t;
-            return false;
-        } else if (o == "Os" || o == "Ot" || o == "Oi" || o == "Oi-" || o == "Oy" || o == "Oy-" || o == "Og") {
-            continue;  // (no inlining level)
-        } else if (o[0] == 'O') {
+            continue;
+        }
+        if (o.empty() || o[0] != 'O') {
+            continue;
+        }
+        const auto idx = static_cast<std::ptrdiff_t>(k);
+        if (o == "Od") {
+            od = true;
+        } else if (o == "Ob0" || o == "Ob1" || o == "Ob2" || o == "Ob3") {
+            last_ob = idx;
+            last_ob_is_0 = o == "Ob0";
+            other_o = other_o || o != "Ob0";
+        } else if (o == "O1" || o == "O2" || o == "Ox" || o == "Og" || o == "Ot" || o == "Os") {
+            last_on = idx;
+            other_o = true;
+        } else if (o == "Oi" || o == "Oi-" || o == "Oy" || o == "Oy-") {
+            other_o = true;
+        } else {
             why = "it has the option " + t + ", which is not read";
             return false;
         }
@@ -6238,11 +6557,47 @@ bool command_without_inlining(std::string_view cmd, std::string& why) {
         why = "it compiles with /GL";
         return false;
     }
-    if (inlining != 0) {
-        why = inlining == 1 ? "inlining is on (" + last + ")" : "it names neither /Od nor /Ob0";
-        return false;
+    if (od && !other_o) {
+        return true;  // (i)
     }
-    return true;
+    if (last_ob >= 0 && last_ob_is_0 && last_ob > last_on) {
+        return true;  // (ii)
+    }
+    why = od ? "it has /Od next to other /O options and no /Ob0 behind every optimisation option" : "it turns inlining off neither by /Od alone nor by a last /Ob0";
+    return false;
+}
+
+// WP-69 (review of e7a8a47, item 5): whether a recorded clang command line asks for link-time optimisation (-flto, -flto=thin,
+// /GL; fails closed on a quote or response file it cannot read).
+bool command_has_lto(std::string_view cmd) {
+    if (cmd.find("\\\"") != std::string_view::npos || cmd.find('@') != std::string_view::npos) {
+        return true;
+    }
+    std::size_t i = 0;
+    bool gl = false;
+    bool lto = false;
+    while (i < cmd.size()) {
+        while (i < cmd.size() && (cmd[i] == ' ' || cmd[i] == '\t' || cmd[i] == '"')) {
+            ++i;
+        }
+        std::size_t e = i;
+        while (e < cmd.size() && cmd[e] != ' ' && cmd[e] != '\t' && cmd[e] != '"') {
+            ++e;
+        }
+        const std::string_view t = cmd.substr(i, e - i);
+        if (t.size() >= 2 && (t[0] == '/' || t[0] == '-')) {
+            const std::string_view o = t.substr(1);
+            if (o.compare(0, 4, "flto") == 0 || o.compare(0, 5, "-flto") == 0) {
+                lto = true;
+            } else if (o == "GL") {
+                gl = true;
+            } else if (o == "GL-") {
+                gl = false;
+            }
+        }
+        i = e;
+    }
+    return lto || gl;
 }
 
 }  // namespace
@@ -6250,9 +6605,9 @@ bool command_without_inlining(std::string_view cmd, std::string& why) {
 void Planner::refuse_unrecorded_closure_statics() {
     struct Candidate {
         std::uint32_t pos = 0;
-        std::optional<LocalScopeKey> key;  // the static's scope with its back-references written out
-        std::vector<std::size_t> ops;      // where closures' call operators begin in key->rest (innermost first)
-        bool generic = false;
+        std::string scope;                 // the scope chain read (local_scope_key's `rest`, or the name as written)
+        bool read = false;                 // the chain was read
+        std::vector<ScopeFrame> chain;     // the static's function first, then the functions it is local to
     };
     std::vector<Candidate> candidates;
     for (std::uint32_t pos = 0; pos < syms_.size(); ++pos) {
@@ -6265,69 +6620,89 @@ void Planner::refuse_unrecorded_closure_statics() {
             continue;  // a new thread_local is WP-24's (CML3400)
         }
         const std::size_t at = s.name.find('@');
-        if (at == std::string::npos || block_prefix_length(std::string_view(s.name).substr(at + 1)) == 0) {
+        const std::size_t blen = at == std::string::npos ? 0 : block_prefix_length(std::string_view(s.name).substr(at + 1));
+        if (blen == 0) {
             continue;  // not function-local
         }
         Candidate c;
         c.pos = pos;
-        c.key = local_scope_key(s.name, false);
-        if (c.key) {
-            c.ops = closure_operators(c.key->rest, c.generic);
-            if (c.ops.empty() && !c.generic) {
-                continue;  // no lambda in its scope: not a lambda's static
-            }
+        if (const std::optional<LocalScopeKey> key = local_scope_key(s.name, false)) {
+            c.scope = key->rest;
         } else {
-            // (A scope local_scope_key cannot read: a generic lambda's `??$?R<template arguments><closure>` among others.)
-            const std::size_t t = s.name.find("??$?R");
-            c.generic = t != std::string::npos && s.name.find("<lambda_", t) != std::string::npos;
-            if (!c.generic && s.name.find("?R<lambda_") == std::string::npos) {
-                continue;  // no lambda written in it
+            c.scope = s.name.substr(at + 2 + blen);  // (as written: name back-references stay digits; past the block's closing '?')
+        }
+        c.read = ScopeChainReader(c.scope).read(c.chain);
+        if (c.read) {
+            if (std::none_of(c.chain.begin(), c.chain.end(), [](const ScopeFrame& f) { return f.kind != ScopeFrame::Kind::Other; })) {
+                continue;  // no closure's call operator on its chain: not a lambda's static
             }
+        } else if (s.name.find("<lambda_") == std::string::npos) {
+            continue;  // (a scope that is not read, with no lambda written in it)
         }
         candidates.push_back(std::move(c));
     }
     if (candidates.empty()) {
         return;
     }
-    // (a) clang-cl, provably.
     const bool has_compile3 = ci_ < pdb_.compiland_count() && pdb_.compiland(ci_).has_compile3;
     const std::string version = has_compile3 ? std::string(pdb_.compiland(ci_).compile.version) : std::string();
-    if (has_compile3 && version.find("clang") != std::string::npos) {
-        return;
-    }
     const std::string compiler = !has_compile3 ? "a compiland without an S_COMPILE3 record" : "'" + version + "'";
-    // (d) (ruling on 6cc3c9d) cl without inlining: every lambda that was called kept its call operator, whose procedure records
-    // its statics (/OPT:REF drops only what nothing calls), so a lambda without a kept call operator never ran and its static
-    // never held a live object. The command line is read from S_ENVBLOCK, else from S_BUILDINFO (WP-70's reading: a build
-    // environment that cannot be read, or one with no command line, is no proof).
-    std::string no_inline_why;
-    {
-        const bool cl = has_compile3 && version.find("Microsoft") != std::string::npos;
-        std::optional<std::string> cmd;
-        if (!cl) {
-            no_inline_why = "the old compiland is not cl's";
-        } else if (pdb_.compiland(ci_).compile.ltcg) {
-            no_inline_why = "the old compiland was compiled with /GL";
-        } else if (const std::optional<std::string_view> env_cmd = pdb_.compiland(ci_).command()) {
+    // The recorded command line: S_ENVBLOCK, else S_BUILDINFO (WP-70's reading: a build environment that cannot be read, one
+    // with no command line, and an empty one are no proof of anything).
+    std::optional<std::string> cmd;
+    std::string cmd_why;
+    if (has_compile3) {
+        if (const std::optional<std::string_view> env_cmd = pdb_.compiland(ci_).command()) {
             cmd = std::string(*env_cmd);
         } else {
             const Result<pdb::BuildEnv> env = pdb_.build_env(ci_);
             if (!env) {
-                no_inline_why = "its recorded command line cannot be read (" + env.error().message + ")";
+                cmd_why = "its recorded command line cannot be read (" + env.error().message + ")";
             } else if (!env->command()) {
-                no_inline_why = "its recorded command line cannot be read (no S_ENVBLOCK or S_BUILDINFO names one)";
+                cmd_why = "its recorded command line cannot be read (no S_ENVBLOCK or S_BUILDINFO names one)";
             } else {
                 cmd = std::string(*env->command());
             }
         }
         if (cmd && cmd->find_first_not_of(" \t") == std::string::npos) {
-            no_inline_why = "its recorded command line is empty";
+            cmd_why = "its recorded command line is empty";
             cmd.reset();
         }
+    } else {
+        cmd_why = "it has no S_COMPILE3 record";
+    }
+    // (a) clang-cl, provably, and without link-time optimisation (review of e7a8a47, item 5): clang records every static of
+    // inlined code in the caller (WP-51, WP-53), and nothing changes there.
+    if (has_compile3 && version.find("clang") != std::string::npos) {
+        // (A clang compiland whose command line is not recorded counts as without -flto: the LTCG flag is the record, an LTO
+        // object is LLVM bitcode the planner does not read as the patch, and the audit fails a module none of whose compilands
+        // record a command line (CML1102).)
+        if (!pdb_.compiland(ci_).compile.ltcg && (!cmd || !command_has_lto(*cmd))) {
+            return;
+        }
+        CML_LOG(Trace, "WP69-CLANG object=%s compiland=%u: clang-cl's, but not provably without link-time optimisation (%s)", in_.object_name.c_str(), ci_,
+                pdb_.compiland(ci_).compile.ltcg ? "the LTCG flag" : "-flto or /GL on its command line");
+    }
+    // (d) (ruling on 6cc3c9d) cl without inlining: every lambda that was called kept its call operator, whose procedure records
+    // its statics (/OPT:REF drops only what nothing calls), so a lambda without a kept call operator never ran and its static
+    // never held a live object. Only for the cl front ends the probe read (WP-66's gate, review of e7a8a47 item 6).
+    {
+        const pdb::Compiland* cl = has_compile3 && version.find("Microsoft") != std::string::npos && version.find("clang") == std::string::npos
+                                       ? &pdb_.compiland(ci_)
+                                       : nullptr;
+        std::string no_inline_why;
         std::string why;
-        if (cmd && !command_without_inlining(*cmd, why)) {
+        if (cl == nullptr) {
+            no_inline_why = "the old compiland is not cl's";
+        } else if (!probed_cl_front_end(cl->compile.frontend[0], cl->compile.frontend[1])) {
+            no_inline_why = "its cl front end " + std::to_string(cl->compile.frontend[0]) + "." + std::to_string(cl->compile.frontend[1]) + " is older than 19.44";
+        } else if (cl->compile.ltcg) {
+            no_inline_why = "the old compiland was compiled with /GL";
+        } else if (!cmd) {
+            no_inline_why = cmd_why;
+        } else if (!command_without_inlining(*cmd, why)) {
             no_inline_why = "its recorded command line does not prove inlining off: " + why;
-        } else if (cmd) {
+        } else {
             CML_LOG(Info, "WP69-NO-INLINING object=%s compiland=%u: the old compiland was compiled without inlining: %zu new lambda static(s) are new",
                     in_.object_name.c_str(), ci_, candidates.size());
             return;
@@ -6337,16 +6712,11 @@ void Planner::refuse_unrecorded_closure_statics() {
     if (!ensure_compiland_symbols()) {
         return;  // (fatal: the plan fails)
     }
-    // The call operators the old compiland keeps, by their closure (closure_of: the class of the procedure's signature).
+    // (b) The call operators the old compiland keeps, by their closure (closure_of: the class of the procedure's signature).
     std::vector<ClosureId> kept;
-    std::vector<std::uint32_t> procs;
     for (std::uint32_t i = 0; i < comp_syms_.size(); ++i) {
         const pdb::SymbolView& proc = comp_syms_[i];
-        if (!pdb::is_proc_kind(proc.kind)) {
-            continue;
-        }
-        procs.push_back(i);
-        if (last_component(proc.name).compare(0, 10, "operator()") != 0) {
+        if (!pdb::is_proc_kind(proc.kind) || last_component(proc.name).compare(0, 10, "operator()") != 0) {
             continue;
         }
         pdb::SymbolView probe = proc;
@@ -6356,17 +6726,23 @@ void Planner::refuse_unrecorded_closure_statics() {
             kept.push_back(id);
         }
     }
-    const auto kept_key = [&](std::string_view rest_at) {
-        return std::any_of(kept.begin(), kept.end(), [&](const ClosureId& k) { return k.key && !k.key->empty() && starts_with(rest_at, *k.key); });
+    // (Review of e7a8a47, item 3: both sides without the unit's discriminator, as resolved_closure_scope compares them.)
+    const auto kept_key = [&](std::string_view scope_at) {
+        const std::string stripped = pdb::without_tu_discriminator(scope_at);
+        return std::any_of(kept.begin(), kept.end(), [&](const ClosureId& k) { return k.key && !k.key->empty() && starts_with(stripped, *k.key); });
     };
     for (const Candidate& c : candidates) {
         Sym& s = syms_[c.pos];
         std::string why;
-        if (c.generic) {
-            why = "its lambda's call operator is a template (a generic lambda), for which no kept procedure is read";
-        } else if (!c.key) {
+        const auto generic = std::find_if(c.chain.begin(), c.chain.end(), [](const ScopeFrame& f) { return f.kind == ScopeFrame::Kind::GenericLambdaOp; });
+        const auto unknown = std::find_if(c.chain.begin(), c.chain.end(), [](const ScopeFrame& f) { return f.kind == ScopeFrame::Kind::UnknownOp; });
+        if (!c.read) {
             why = "its scope cannot be read";
-        } else if (c.ops.front() != 0) {
+        } else if (generic != c.chain.end()) {
+            why = "a lambda's call operator on its scope is a template (a generic lambda), for which no kept procedure is read";
+        } else if (unknown != c.chain.end()) {
+            why = "a call operator on its scope names its class by a back-reference that is not read";
+        } else if (c.chain.front().kind != ScopeFrame::Kind::LambdaOp) {
             why = "its function, nested in a lambda, is not a lambda's call operator";
         } else {
             // Its own closure (rule (d)'s pairing applied, as the closure step compares them), then every enclosing one.
@@ -6376,15 +6752,18 @@ void Planner::refuse_unrecorded_closure_statics() {
             if (!own) {
                 why = "the old compiland keeps no procedure of its lambda's call operator (" + scope.substr(0, scope.find('@')) + ")";
             }
-            for (std::size_t j = 1; why.empty() && j < c.ops.size(); ++j) {
-                const std::string_view at = std::string_view(c.key->rest).substr(c.ops[j] + 3);
+            for (std::size_t j = 1; why.empty() && j < c.chain.size(); ++j) {
+                if (c.chain[j].kind != ScopeFrame::Kind::LambdaOp) {
+                    continue;
+                }
+                const std::string_view at = std::string_view(c.scope).substr(c.chain[j].pos + 3);
                 if (!kept_key(at)) {
                     why = "the old compiland keeps no procedure of the call operator of the lambda it is nested in (" + std::string(at.substr(0, at.find('@'))) + ")";
                 }
             }
         }
-        CML_LOG(Trace, "WP69-NORECORD static=%s compiler=%s lambdas=%zu generic=%d kept-call-operators=%zu: %s", s.name.c_str(), compiler.c_str(), c.ops.size(),
-                c.generic ? 1 : 0, kept.size(), why.empty() ? "every call operator kept: new" : why.c_str());
+        CML_LOG(Trace, "WP69-NORECORD static=%s compiler=%s frames=%zu read=%d kept-call-operators=%zu: %s", s.name.c_str(), compiler.c_str(), c.chain.size(),
+                c.read ? 1 : 0, kept.size(), why.empty() ? "every call operator kept: new" : why.c_str());
         if (why.empty()) {
             continue;  // (b): a kept call operator records its lambda's statics, and none of them is this one
         }
@@ -6392,7 +6771,7 @@ void Planner::refuse_unrecorded_closure_statics() {
         CML_LOG(Info, "WP69-NORECORD static=%s refused: %s", s.name.c_str(), why.c_str());
         error(diag::kAmbiguousStatic,
               "static data " + describe(s) + " in " + in_.object_name + " would be new in the patch, but compiland " + std::to_string(ci_) + " (" + compiler +
-                  ", not clang-cl) holds no record of it and " + why +
+                  ", not provably clang-cl's without link-time optimisation) holds no record of it and " + why +
                   ": cl records the static of an inlined lambda that needs no initialisation code (a constant or zero initialiser) only in the call operator's own "
                   "procedure, which /OPT:REF drops, so the running object may exist without a record, and a new static would reset it",
               "Compile this file without inlining (/Od, or /Ob0 as chameleon_enable does outside Debug), or link with /OPT:NOREF (a kept call operator records its statics), or hot-restart.");

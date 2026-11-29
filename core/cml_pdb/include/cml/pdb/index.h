@@ -177,13 +177,6 @@ public:
         std::uint32_t sites = 0;           // inline-site records of the procedure
         std::vector<Inlinee> inlinees;     // one per distinct id, in the order of first appearance
         bool complete = true;              // false: more than kMaxProcInlinees distinct inlinees (the rest are not listed)
-        // WP-69 (R-80): the inlinees the procedure's own S_INLINEES records list (cl), resolved as above (`sites` and `depth`
-        // 0), one per distinct id. cl lists there a function it inlined even where the inlined code left no S_INLINESITE (a
-        // lambda whose call operator only returns the address of its static). `listed_readable` false: an S_INLINEES record
-        // is shorter than its count says (the list is then cut there), or one lies in a scope below the procedure's own level
-        // (not read).
-        std::vector<Inlinee> listed;
-        bool listed_readable = true;
     };
     static constexpr std::size_t kMaxProcInlinees = 4096;
     Result<ProcInlinees> proc_inlinees(const SymbolView& proc) const;

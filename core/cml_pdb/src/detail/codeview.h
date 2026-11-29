@@ -38,7 +38,6 @@ inline constexpr std::uint16_t S_INLINESITE = 0x114D;
 inline constexpr std::uint16_t S_INLINESITE_END = 0x114E;
 inline constexpr std::uint16_t S_PROC_ID_END = 0x114F;
 inline constexpr std::uint16_t S_INLINESITE2 = 0x115D;
-inline constexpr std::uint16_t S_INLINEES = 0x1168;  // WP-69: the list of a procedure's inlinees (count, then the ids)
 
 // Leaf kinds (IPI).
 inline constexpr std::uint16_t LF_SUBSTR_LIST = 0x1604;
