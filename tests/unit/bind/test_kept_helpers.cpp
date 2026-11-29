@@ -963,13 +963,13 @@ struct Planned {
     const SymbolDecision* decision(const std::string& name) const { return plan.find_decision(name); }
 };
 
-Planned plan_of(SynthWorld& w, SynthObj& o) {
+Planned plan_of(SynthWorld& w, SynthObj& o, bool prove = true) {
     w.open();
     Built built = o.build();
     std::vector<Diag> errors;
     BindPlan partial;
     PlanInput in = w.input(built);
-    in.prove_inlined_owners = true;
+    in.prove_inlined_owners = prove;
     auto res = plan_bind(in, &errors, &partial);
     Planned p;
     p.accepted = res.has_value();
@@ -980,14 +980,18 @@ Planned plan_of(SynthWorld& w, SynthObj& o) {
 
 }  // namespace
 
-TEST_CASE("WP-68 (R-76 (3), cl's shape): a site of a closure of f in another procedure refuses a new lambda static unless another closure claims it") {
+TEST_CASE("WP-68 (R-76 (3), cl's shape): a site of a closure of f in another procedure refuses a new lambda static, whoever claims the closure") {
     // A synthetic cl compiland (front end 20) shaped like k5_renumbered (test_cl_inline_sites.cpp): the kept `call<lambda_2>`
     // inlined f's lambda_2, whose `x` lies in that site; the patch's lambda_1 has an `x` and no record of its own (an edit deleted
     // the lambda in front of it). The closure's number is not compared: x is refused (CML3207).
     //  - "same": lambda_2's call operator is also a procedure, with a `z`, and the patch's lambda_1::z is bound to it. That shows
     //    lambda_2 IS the patch's lambda_1 (review of 98c9cfe, finding 1: the z/x renumbering), so x is refused too.
-    //  - "other": the patch's lambda_3::z is bound to that `z`: the old lambda_2 is another closure of the patch, and x is new.
-    for (const char* variant : {"unclaimed", "same", "other"}) {
+    //  - "other": the patch's lambda_3::z is bound to that `z`; "nested": the would-be claimant is a static of a lambda nested in
+    //    the patch's lambda_1 (review of 7d2835c, finding 2; in this shape it is itself refused). Which patch closure the old
+    //    lambda_2 is cannot be told from a claim, so x is refused in every
+    //    variant (the accepted over-refusal for "other", where x may really be new). Only a record whose own address is bound to
+    //    another static is exempt.
+    for (const char* variant : {"unclaimed", "same", "other", "nested"}) {
         CAPTURE(variant);
         const std::string v = variant;
         SynthWorld w = basic_world(false, "Microsoft (R) Optimizing Compiler", 20);
@@ -1016,7 +1020,9 @@ TEST_CASE("WP-68 (R-76 (3), cl's shape): a site of a closure of f in another pro
         o.compile3("Microsoft (R) Optimizing Compiler", 20, 0);
         const std::int32_t bss = static_cast<std::int32_t>(o.section(".bss", kData, 0x40));
         const std::string x = "?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@4HA";
-        const std::string z = v == "other" ? "?z@?1???R<lambda_3>@?1??f@@YAXXZ@QEBAHXZ@4HA" : "?z@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@4HA";
+        const std::string z = v == "other"    ? "?z@?1???R<lambda_3>@?1??f@@YAXXZ@QEBAHXZ@4HA"
+                              : v == "nested" ? "?z@?1???R<lambda_1>@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@QEBAHXZ@4HA"
+                                              : "?z@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@4HA";
         o.symbol(x, 0x10, bss, false, false);
         if (v != "unclaimed") {
             o.symbol(z, 0x20, bss, false, false);
@@ -1025,18 +1031,14 @@ TEST_CASE("WP-68 (R-76 (3), cl's shape): a site of a closure of f in another pro
         CAPTURE(p.errors);
         REQUIRE(p.decision(x) != nullptr);
         CHECK(p.decision(x)->decision == DecisionKind::PatchNewData);
-        if (v != "unclaimed") {
+        if (v == "same" || v == "other") {  // ("nested": whatever becomes of z, x is refused)
             REQUIRE(p.decision(z) != nullptr);
             CHECK(p.decision(z)->decision == DecisionKind::BindOldData);
             CHECK(p.decision(z)->old_address.rva == 0x3020);
         }
-        if (v == "other") {
-            CHECK_FALSE(contains(p.errors, x));
-        } else {
-            CHECK_FALSE(p.accepted);
-            CHECK(contains(p.errors, "CML3207: static data 'f::<lambda_1>::operator()::x' ('" + x + "') in logic.cpp.obj would be new in the patch"));
-            CHECK(contains(p.errors, "in 'call<`f'::`2'::<lambda_2> >', the inline site of '"));
-        }
+        CHECK_FALSE(p.accepted);
+        CHECK(contains(p.errors, "CML3207: static data 'f::<lambda_1>::operator()::x' ('" + x + "') in logic.cpp.obj would be new in the patch"));
+        CHECK(contains(p.errors, "in 'call<`f'::`2'::<lambda_2> >', the inline site of '"));
     }
 }
 
@@ -1108,44 +1110,49 @@ TEST_CASE("WP-68 (review of 98c9cfe, finding 2): an undefined static is not boun
     }
 }
 
-TEST_CASE("WP-68 (review of 98c9cfe, finding 5): a new functor's static is not held by a procedure that inlined no operator()") {
-    // clang-cl (every inlining is recorded): an anonymous-namespace functor's operator() with a brand-new static `y`, no procedure
-    // of its own; an unrelated `g` has a `y` of its own and inlined nothing. g cannot hold the functor's static: y is new. Where g
-    // inlined an operator() (`inlined`), it could: listed for g's code (WP-64's path), never new.
+TEST_CASE("WP-68 (review of 7d2835c, finding 1): a new functor's static next to any procedure's static of its name is never new") {
+    // clang-cl: an anonymous-namespace functor's operator() with a brand-new static `y`, no procedure of its own; an unrelated `g`
+    // has a `y` of its own, and (`inlined`) may have inlined an operator(). Every procedure that holds a record of the name is a
+    // holder (98c9cfe's rule): listed for g's code with the flag, refused (CML3207) without it, never new. For the unrelated `g` this
+    // is the accepted over-refusal (round 1, finding 5): which procedure could hold a functor's static is not told by its inline
+    // sites (cl inlines trivial call operators without a site; the functor's own procedure may be missed by the own check).
     for (const bool inlined : {false, true}) {
-        CAPTURE(inlined);
-        SynthWorld w = basic_world(false, "clang version 18.1.3", 18);
-        tp::TypeSet tpi;
-        const std::uint32_t args = tpi.add(tp::kLfArgList, tp::lf_arglist({}));
-        const std::uint32_t fn_void = tpi.add(tp::kLfProcedure, tp::lf_procedure(tp::kTVoid, args, 0));
-        const std::uint32_t cls = tpi.add(tp::kLfClass, tp::lf_udt("`anonymous namespace'::F", ".?AUF@?A0x1@@", true));
-        const std::uint32_t this_ptr = tpi.add(tp::kLfPointer, tp::lf_pointer(cls, tp::kPtr64 | 0x400));
-        const std::uint32_t op_type = tpi.add(tp::kLfMFunction, tp::lf_mfunction(tp::kTInt, cls, this_ptr, args, 0));
-        const std::uint32_t op_id = w.spec.ipi.record(tp::kLfMFuncId, tp::lf_mfunc_id(cls, op_type, "operator()"));
-        tp::Records& r = w.tu().symbols;
-        r.proc(0x1110, "g", SynthWorld::kTextSec, 0x60, 0x20, 0, fn_void);
-        r.data(0x110C, "y", SynthWorld::kDataSec, 0x10);
-        if (inlined) {
-            add_site(r, op_id, tp::Records());
-        }
-        r.end();
-        tpi.add_to(w.spec.tpi);
-        SynthObj o;
-        const std::int32_t bss = static_cast<std::int32_t>(o.section(".bss", kData, 0x40));
-        const std::string y = "?y@?1???RF@?A0x1@@QEAAHXZ@4HA";
-        o.symbol(y, 0x20, bss, false, false);
-        const Planned p = plan_of(w, o);
-        CAPTURE(p.errors);
-        REQUIRE(p.decision(y) != nullptr);
-        if (inlined) {
-            CHECK(p.decision(y)->decision == DecisionKind::BindOldData);
-            REQUIRE(p.plan.inlined_owner_statics.size() == 1);
-            CHECK(p.plan.inlined_owner_statics.front().proc == "g");
-        } else {
-            CHECK(p.decision(y)->decision == DecisionKind::PatchNewData);
-            CHECK(contains(p.decision(y)->reason, "has no record in compiland"));
-            CHECK_FALSE(contains(p.errors, y));
+        for (const bool prove : {true, false}) {
+            CAPTURE(inlined);
+            CAPTURE(prove);
+            SynthWorld w = basic_world(false, "clang version 18.1.3", 18);
+            tp::TypeSet tpi;
+            const std::uint32_t args = tpi.add(tp::kLfArgList, tp::lf_arglist({}));
+            const std::uint32_t fn_void = tpi.add(tp::kLfProcedure, tp::lf_procedure(tp::kTVoid, args, 0));
+            const std::uint32_t cls = tpi.add(tp::kLfClass, tp::lf_udt("`anonymous namespace'::F", ".?AUF@?A0x1@@", true));
+            const std::uint32_t this_ptr = tpi.add(tp::kLfPointer, tp::lf_pointer(cls, tp::kPtr64 | 0x400));
+            const std::uint32_t op_type = tpi.add(tp::kLfMFunction, tp::lf_mfunction(tp::kTInt, cls, this_ptr, args, 0));
+            const std::uint32_t op_id = w.spec.ipi.record(tp::kLfMFuncId, tp::lf_mfunc_id(cls, op_type, "operator()"));
+            tp::Records& r = w.tu().symbols;
+            r.proc(0x1110, "g", SynthWorld::kTextSec, 0x60, 0x20, 0, fn_void);
+            r.data(0x110C, "y", SynthWorld::kDataSec, 0x10);
+            if (inlined) {
+                add_site(r, op_id, tp::Records());
+            }
+            r.end();
+            tpi.add_to(w.spec.tpi);
+            SynthObj o;
+            const std::int32_t bss = static_cast<std::int32_t>(o.section(".bss", kData, 0x40));
+            const std::string y = "?y@?1???RF@?A0x1@@QEAAHXZ@4HA";
+            o.symbol(y, 0x20, bss, false, false);
+            const Planned p = plan_of(w, o, prove);
+            CAPTURE(p.errors);
+            REQUIRE(p.decision(y) != nullptr);
+            if (prove) {
+                CHECK(p.decision(y)->decision == DecisionKind::BindOldData);
+                REQUIRE(p.plan.inlined_owner_statics.size() == 1);
+                CHECK(p.plan.inlined_owner_statics.front().proc == "g");
+            } else {
+                CHECK(p.decision(y)->decision == DecisionKind::PatchNewData);
+                CHECK_FALSE(p.accepted);
+                CHECK(contains(p.errors, "CML3207: static data '(anonymous namespace)::F::operator()::y' (" + y + ")"));
+                CHECK(contains(p.errors, "could not be shown to have a procedure of its own there"));
+            }
         }
     }
 }
-
