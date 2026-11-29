@@ -1765,3 +1765,124 @@ builds only. **Acceptance:** unit tests for each case under the TSan job; no cha
 
 WP-64..WP-67 start together; WP-64, WP-65 and WP-66 share `bind_plan.cpp` (whoever merges second merges main and re-runs CI). Rules as in
 ADR-0043.
+
+### Wave-16 acceptance rulings (WP-66 accepted; WP-64 acceptance failure 1)
+
+- **WP-66 accepted** on ci 46190500638, corpus 46190515917 and fuzz 46190518416, all at bb8ed02, which is the converged f62878b with main
+  merged in. cl prints `WP66-CL ... positions=read` and `WP66-POSITIONS object=sorted.obj by_site=0 own=1 filtered=0 reset=0`; clang-cl prints
+  `positions=not-read why=the old compiland is not cl's`. ADR-0048's "fewer CML3207 in cl cells" cannot be measured on the corpus: its cl
+  cells hit no CML3207 before or after (jolt msvc: 0 lines, `pass=18 expected_fail=0 fail=0`). The reduction is accepted on the probe images
+  (18 of 104 verdicts go from refused to bound, none the other way) and on the unit cases built from real cl inputs. WP-66's probe d6 (a cl
+  `/OPT:REF` silent reset that predates WP-66) is filed as R-80 (pairing correctness), not only documented. Merged as c94c1ec.
+- **WP-64 acceptance failure 1** (ci 46190338118 at a0a7cd2): `planner_pairing_o2` step 44 fails in all four msvc cells (passed=43 failed=1
+  not_run=9): ksame_11 applied where the scenario expected CML3207. Root cause: the scenario's expectation, not the planner. cl emits
+  `ksame_name()` out of line (`?ksame_name@@YAAEAUO2Name@@XZ` with its own `.pdata`), so `ks` has a procedure of its own and binds by
+  ordinary pairing; WP-64 rightly does not act. The fixture's output shows the static kept: `ksame=990074 ksmade=1` before the reload,
+  `ksame=990076 ksmade=1` after (the edit's `+= 2` on the running object). No WP-64 ci run had reached completion before this one; each was
+  cancelled by the next push. Ruling: split the step by compiler (clang-cl keeps the refusal, cl expects the apply with `ksame` monotonic
+  and `ksmade=1`) and correct the comments that said "in every cell". WP-66 has since merged and conflicts, so WP-64 merges main and its
+  next head runs ci, corpus and fuzz again; nothing carries over.
+
+### Wave-16 close-out (WP-64 accepted)
+
+- **WP-64 accepted** on ci 46198227415, corpus 46198319209 and fuzz 46198227340, all at 61b61b3 (the ksame_11 split, 8f21d30, plus a merge of
+  main at WP-66's c94c1ec).
+  - **clang-cl:** `WP64-HELPER-PROOF object=keepsame.obj listed=1 proven=1` (ksame_10 kept) and `proven=0 refused=1` (ksame_11, CML3207).
+  - **cl:** ksame_11 is applied by ordinary pairing, and `ksame` keeps counting with `ksmade=1`.
+  - **Both compilers:** `planner_pairing_o2` 54/54; jolt clang-cl plan_ms 198.9 / 443.8.
+  - **Merge resolution, reviewed by the orchestrator, not by another review run.** The delta is a merge plus a test-only fix. In
+    `index_locals.cpp` each scope opener does one `scopes.open` and one `opened.push_back`, and each closer one `close` and one `pop_back`;
+    WP-66's site checks read `opened`, not the scope kind.
+  - **Untested shape:** cl's e1 with `f` unchanged is now kept by WP-64's code proof (R-79 notes it; add a case).
+  - Merged as c3b8a6d. **Wave 16 is complete.**
+
+## ADR-0049 Wave 17: pairing correctness (R-76, R-80), cl inline-site follow-ups, fuzzing the planner (WP-68..WP-71)
+
+**Context.** Waves 15 and 16 closed the inlined-helper resets (R-57, R-72) and gave cl a position proof (R-65). Their reviews found
+pairing defects that predate them and that still bind wrongly or reset silently:
+- **R-76:** three cases:
+  - (1) the last-component fallback of `static_candidates` pairs across scopes and overloads;
+  - (2) a functor's inlined `operator()` static is decided new;
+  - (3) under cl, a renumbered lambda whose only record is in a kept `call<lambda_N>` is reset.
+- **R-80:** under cl `/OPT:REF`, an inlined lambda's constant-initialised static has no record at all.
+
+"Refuse what cannot be proven" (ADR-0043) makes these the wave's lead. R-77..R-79 are cl refusals that WP-66's evidence can lift. R-41's
+planner fuzzing would have found R-76 (1) by construction.
+
+### WP-68: the three pre-existing pairing defects (R-76)
+
+**Decision.**
+- **(1)** No pairing by a last name component alone. The candidate's procedure must match the static's function by its full canonical name
+  and, where it can be read, its signature; otherwise the static goes through WP-64's fail-closed path (bound by a proof, else CML3207).
+- **(2)** A non-lambda functor's `operator()` static gets WP-64's search and proofs. Lambdas keep their own rules.
+- **(3)** Under cl, a static that would be new while a site of any closure of its function, in another procedure, records its name, and no
+  bound static claims that closure, is refused (CML3207). Do not compare the closure's number.
+
+Every change subtracts a binding or adds a refusal: none binds anything that main refuses. Review: high (bind planner).
+
+**Acceptance:**
+- The known-defect tests flip on real inputs: `k11_functor` is kept or refused, never new; `k12_cross_scope` never takes `b::h`'s record.
+  A cl case for (3) is refused.
+- A fixture step for (1) or (2) passes in every cell.
+- Corpus `fail=0`, with any new CML3207 per cell named and justified. Jolt clang-cl plan_ms within budget.
+
+### WP-69: cl's constant-initialised lambda static that is recorded nowhere (R-80)
+
+**Decision.**
+- **Spike first,** in the WP's own branch with a temporary probe on the cl cells (WP-66's d6 sources). Find out whether the old image
+  proves the static's existence: its `.data`/`.bss` contribution, the closure's code referring to an address that no record names, or the
+  `S_INLINESITE` of the closure with no record.
+- **If a proof exists:** bind by it.
+- **If none:** under cl, refuse (CML3207) a function-local static of a lambda whose closure has an old site or procedure that the patch's
+  closure matches and no record of that name. The over-refusal of a static truly new to the edit is accepted and documented.
+
+clang-cl is unchanged. Review: high.
+
+**Acceptance:**
+- d6 is never reset under cl `/OPT:REF`: bound or refused in a fixture step in both cl cells.
+- clang-cl verdicts are unchanged.
+- Corpus `fail=0` with the count of new refusals per cl cell.
+
+### WP-70: cl inline-site follow-ups (R-77, R-78, R-79)
+
+**Decision.**
+- **R-77's items:**
+  - the no-`/Zo` decision per compiland;
+  - `lambdas_visible` skips patch lambdas new to the edit;
+  - raw unique names in the cross-procedure check;
+  - the full candidate set when the filter would leave only site records;
+  - a later `/GL-` is honoured;
+  - the trace label;
+  - test-file cleanup.
+- **R-78:** read the innermost site of a nest of inlined lambdas (d5, n1, n2).
+- **R-79:** bind a kept helper's static with an edited caller by its site, taking the helper's signature from the patch's inline sites.
+  Add the untested case where `f` is unchanged.
+
+cl only. Review: high.
+
+**Acceptance:**
+- d5, n1 and n2 bind under cl `/OPT:REF`, and e1 with `f` edited binds, all on real cl inputs.
+- Each R-77 item has a unit case.
+- clang-cl is unchanged.
+- Corpus `fail=0`.
+
+### WP-71: fuzz the bind planner, the toolchain parser and the user-hook scanner (R-41)
+
+**Decision.**
+- **Targets:** libFuzzer targets for the bind planner (mutated PDB symbol streams and COFF objects built from the unit inputs), the
+  toolchain parser and the user-hook scanner.
+- **Planner invariants beyond "no crash":**
+  - no two statics of the patch are paired with one old record;
+  - no static is paired with a record of a different scope unless a named proof bound it;
+  - the plan is deterministic.
+- **Config:** a Debug fuzz build next to RelWithDebInfo.
+- **Findings:** each one is fixed in this WP if it is a crash or a hang; a pairing finding is filed as an R-item.
+- **Scope:** no change to the planner's rules.
+
+**Acceptance:**
+- The fuzz workflow runs the new targets, with time budgets, on every PR.
+- Seed corpora come from `tests/unit/bind` inputs.
+- Findings are listed in WP-71.md.
+
+WP-68, WP-69 and WP-70 share `bind_plan.cpp`: whoever merges second merges main and re-runs CI. R-64 (the build tree's `.obj` as identity
+evidence) waits until R-76/R-80 show which over-refusals remain. Rules as in ADR-0043.
