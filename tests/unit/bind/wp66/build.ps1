@@ -24,10 +24,12 @@ $sets = @(
                # review of 3dcdbd3 (round 3): a lambda inlined into another procedure (k1), a call operator that inlined a helper
                # with a static of the name (k3), inner lambdas tied by resolved names (k4), own statics initialised by inlined code (z1, z2)
                'k1_elsewhere', 'k3_op_helper', 'k4_resolved', 'z1_init_lambda', 'z2_init_helper',
+               # WP-68 (R-76 (3)): a lambda renumbered by the edit whose only record lies in its site in a kept `call<lambda_2>` (k5)
+               'k5_renumbered',
                # WP-70 (R-77): an own static of a procedure without inline sites in a compiland with sites (y1), a lambda new to
                # the edit (y2), an own static whose candidates the filter would cut to site records (y3)
                'y1_own_nosite', 'y2_new_lambda', 'y3_filter_sites');
-     noref = @('c9_own_and_lambda', 'k1_elsewhere', 'k3_op_helper', 'k4_resolved', 'z1_init_lambda', 'z2_init_helper', 'y1_own_nosite') },
+     noref = @('c9_own_and_lambda', 'k1_elsewhere', 'k3_op_helper', 'k4_resolved', 'z1_init_lambda', 'z2_init_helper', 'k5_renumbered', 'y1_own_nosite') },
   # WP-70 (R-78): WP-56's nested lambdas (n1: another function edited, n2: f edited), built by cl
   @{ name = 'wp56'; src = @("$bind\wp56\src"); std = 'c++20'; def = @('/DSPIKE_NOCRT'); cases = @('n1_r66_other', 'n2_r66_edited');
      noref = @('n1_r66_other', 'n2_r66_edited') },
@@ -61,4 +63,39 @@ foreach ($s in $sets) {
       Copy-Item "$dir\$stem.exe", "$dir\$stem.pdb" $here
     }
   }
+}
+# WP-68 (R-76): cl's objects of WP-64's clang cases k11_functor and k12_cross_scope (tests/unit/bind/wp64/src) and of the fixture
+# planner_pairing_o2's scope.cpp before and after scope_13, as <case>.cl.exe / .pdb / .patch.obj (/OPT:REF, without a CRT). The
+# committed files were built on windows-2025 by WP-68's probe (run 46205918731).
+$k = Join-Path $Work 'wp68'
+New-Item -ItemType Directory -Force -Path $k | Out-Null
+Copy-Item "$bind\wp64\src\*" $k
+$fxsrc = Join-Path (Split-Path -Parent (Split-Path -Parent $bind)) 'fixtures\planner_pairing_o2'
+New-Item -ItemType Directory -Force -Path "$k\fx\old", "$k\fx\new" | Out-Null
+Copy-Item "$fxsrc\o2.h", "$fxsrc\scope.cpp" "$k\fx\old"
+Copy-Item "$fxsrc\o2.h", "$fxsrc\scope.cpp" "$k\fx\new"
+Push-Location "$k\fx\new"
+& git apply -p1 "$fxsrc\edits\scope_13.edit"
+if ($LASTEXITCODE -ne 0) { throw 'git apply scope_13.edit' }
+Pop-Location
+$flags = @('/nologo', '/O2', '/Ob2', '/Z7', '/std:c++17', '/GS-', '/c', '/W0')
+& cl @flags /Oi- "$k\support.cpp" "/Fo$k\support.obj"
+if ($LASTEXITCODE -ne 0) { throw 'support.cpp of wp64' }
+& cl @flags /Oi- "$here\src\fx_scope_main.cpp" "/Fo$k\fx_scope_main.obj"
+if ($LASTEXITCODE -ne 0) { throw 'fx_scope_main.cpp' }
+$cases = @(
+  @{ name = 'k11_functor'; old = "$k\k11_functor.old.cpp"; new = "$k\k11_functor.new.cpp"; main = "$k\support.obj" },
+  @{ name = 'k12_cross_scope'; old = "$k\k12_cross_scope.old.cpp"; new = "$k\k12_cross_scope.new.cpp"; main = "$k\support.obj" },
+  @{ name = 'fx_scope'; old = "$k\fx\old\scope.cpp"; new = "$k\fx\new\scope.cpp"; main = "$k\fx_scope_main.obj" }
+)
+foreach ($c in $cases) {
+  $n = $c.name
+  & cl @flags $c.old "/Fo$k\$n.old.obj"
+  if ($LASTEXITCODE -ne 0) { throw "$n old" }
+  & cl @flags $c.new "/Fo$k\$n.new.obj"
+  if ($LASTEXITCODE -ne 0) { throw "$n new" }
+  & link /nologo /DEBUG:FULL /OPT:REF /OPT:ICF /NODEFAULTLIB /ENTRY:main /SUBSYSTEM:CONSOLE /INCREMENTAL:NO "/OUT:$k\$n.cl.exe" "/PDB:$k\$n.cl.pdb" $c.main "$k\$n.old.obj" $stubs
+  if ($LASTEXITCODE -ne 0) { throw "link $n" }
+  Copy-Item "$k\$n.cl.exe", "$k\$n.cl.pdb" $here
+  Copy-Item "$k\$n.new.obj" "$here\$n.cl.patch.obj"
 }

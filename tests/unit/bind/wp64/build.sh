@@ -25,7 +25,7 @@ W=$(cd "$W" && pwd)
 cd "$W"
 CL=("$CLANG_CL" --target=x86_64-pc-windows-msvc /O2 /Ob2 /Z7 /std:c++17 /c /GS- '-fdebug-compilation-dir=C:\wp64' "/clang:-fdebug-prefix-map=$W=C:\\wp64" /clang:-gno-codeview-command-line)
 "${CL[@]}" support.cpp /Fosupport.obj
-for c in k1_keep_header k2_keep_samefile k3_header_changed k4_own_and_helper k5_two_callers k6_not_inlined k7_caller_edited k8_own_static k9_template k10_template_switch k11_functor k12_cross_scope; do
+for c in k1_keep_header k2_keep_samefile k3_header_changed k4_own_and_helper k5_two_callers k6_not_inlined k7_caller_edited k8_own_static k9_template k10_template_switch k11_functor k12_cross_scope k13_overload k14_template_args k15_functor_edited k16_functor_outofline; do
   "${CL[@]}" "$c.old.cpp" "/Fo$c.old.obj"
   "${CL[@]}" "$c.new.cpp" "/Fo$c.new.obj"
   "$LLD_LINK" /DEBUG /NODEFAULTLIB /ENTRY:main /SUBSYSTEM:console '/pdbsourcepath:C:\wp64' "/OUT:$c.exe" "/PDB:$c.pdb" "/PDBALTPATH:$c.pdb" support.obj "$c.old.obj"
@@ -55,3 +55,14 @@ cp fx_keep_9.new.obj "$HERE/fx_keep_9.patch.obj"
 cp fx_ksame_10.new.obj "$HERE/fx_ksame_10.patch.obj"
 "${CL[@]}" fx/b/keepsame.cpp /Fofx_ksame_11.new.obj
 cp fx_ksame_11.new.obj "$HERE/fx_ksame_11.patch.obj"
+# WP-68 (R-76 (1)): the fixture's scope.cpp before and after scope_13, linked on its own with fxs_support.cpp (fxs.exe, fxs.pdb;
+# compiland fx_scope_13.old.obj) and the patch fx_scope_13.patch.obj.
+mkdir -p fx/s0 fx/s
+cp "$FX"/o2.h "$FX"/scope.cpp fx/s0/ && cp "$FX"/o2.h "$FX"/scope.cpp fx/s/
+(cd fx/s && patch -s -p1 < "$FX/edits/scope_13.edit")
+"${CL[@]}" fxs_support.cpp /Fofxs_support.obj
+"${CL[@]}" fx/s0/scope.cpp /Fofx_scope_13.old.obj
+"${CL[@]}" fx/s/scope.cpp /Fofx_scope_13.new.obj
+"$LLD_LINK" /DEBUG /NODEFAULTLIB /ENTRY:main /SUBSYSTEM:console '/pdbsourcepath:C:\wp64' /OUT:fxs.exe /PDB:fxs.pdb /PDBALTPATH:fxs.pdb fxs_support.obj fx_scope_13.old.obj
+cp fxs.exe fxs.pdb "$HERE"/
+cp fx_scope_13.new.obj "$HERE/fx_scope_13.patch.obj"

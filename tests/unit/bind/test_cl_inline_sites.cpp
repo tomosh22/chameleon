@@ -1120,3 +1120,64 @@ TEST_CASE("WP-70 review of d84159f (finding 3): a closure whose unique name cann
         CHECK(logged.has("WP66-SITE-NO", "has a unique name that cannot be resolved"));
     }
 }
+
+// ---- WP-68 (R-76 (3), ADR-0049): a renumbered lambda's only record in a site of its closure elsewhere (k5, probe run 46204622620) -------
+
+TEST_CASE("WP-68 (R-76 (3)): a lambda renumbered by the edit whose only record lies in a kept call<lambda_2> is not made new (k5)") {
+    // Old f: lambda_1 (no static) inlined into f, lambda_2 with `static Obj x` inlined into the kept `call<lambda_2>`. The edit
+    // deletes lambda_1, so the old lambda_2 is the patch's lambda_1. With /OPT:REF lambda_2's call operator is gone and its x (and
+    // $TSS0) lie only in its site in `call<lambda_2>`. On main (the probe's plan) x had no candidate and was made new: WP66-RESET
+    // compared the closure's number (lambda_2 against lambda_1). Now the site of any closure of f that no bound static claims
+    // refuses it (CML3207).
+    const char* const x = "?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAUObj@@XZ@4U3@A";
+    const auto pdb = pdb::PdbIndex::open_pdb(path_of("k5_renumbered.pdb"));
+    REQUIRE(pdb.has_value());
+    const std::vector<pdb::ProcStatic> elsewhere = statics_of_prefix(**pdb, "k5_renumbered.old.obj", "call<");
+    REQUIRE(elsewhere.size() == 2);
+    CHECK(elsewhere[0].name == "x");
+    CHECK(elsewhere[0].site_known);
+    CHECK(elsewhere[0].site_depth == 1);
+    const Case c("k5_renumbered");
+    CAPTURE(c.errors());
+    CHECK_FALSE(c.accepted());
+    CHECK(contains(c.errors(), std::string("CML3207 static data 'f::<lambda_1>::operator()::x' ('") + x + "') in k5_renumbered.patch.obj would be new in the patch"));
+    CHECK(contains(c.errors(), "the inline site of '"));
+    CHECK_FALSE(bound(c, x));
+}
+
+TEST_CASE("WP-68 (R-76 (3)): with /OPT:NOREF the renumbered lambda's call operator holds x, and x is bound to it (k5.noref)") {
+    // The old call operator of lambda_2 is a procedure with x: the patch's lambda_1::x pairs with it (one record, one static); the
+    // reload is still refused, for the call operator itself (CML3214: its signature is neither old operator()'s), as on main.
+    const char* const x = "?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAAEAUObj@@XZ@4U3@A";
+    const Case c("k5_renumbered", "k5_renumbered.noref");
+    CAPTURE(c.errors());
+    CHECK(bound(c, x));
+    CHECK(c.decision(x).old_address.rva == 0x3010);
+    CHECK_FALSE(contains(c.errors(), std::string("('") + x + "') in k5_renumbered.patch.obj would be new in the patch"));
+}
+
+TEST_CASE("WP-68 (R-76 (1), (2)): cl's objects of k11, k12 and the fixture's scope_13 (probe run 46205918731)") {
+    // The same sources as the clang cases (tests/unit/bind/wp64/src, the fixture's scope.cpp), built by cl /O2 /Ob2: on main the
+    // probe's plans bound o2sa::scope_h::sy to o2sb::scope_h's record (run 46204622620), as under clang-cl.
+    SUBCASE("k11_functor: the functor's operator() inlined into f, its `y` a record of f: listed for f's code and kept") {
+        const char* const y = "?y@?1???RF@?A0x87b98a5b@@QEAAAEAUObj@@XZ@4U3@A";
+        const Case c("k11_functor", "k11_functor.cl", std::string(), path_of("k11_functor.cl.patch.obj"));
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(bound(c, y));
+        CHECK(c.decision(y).source == BindSource::CompilandHelper);
+        CHECK(c.owner_listed(y));
+    }
+    SUBCASE("k12_cross_scope: a::h's new `y` is new, never b::h's record") {
+        const Case c("k12_cross_scope", "k12_cross_scope.cl", std::string(), path_of("k12_cross_scope.cl.patch.obj"));
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(c.decision("?y@?1??h@a@@YAHH@Z@4HA").decision == DecisionKind::PatchNewData);
+    }
+    SUBCASE("fx_scope (scope_13): o2sa::scope_h's `sy` is new, never o2sb::scope_h's record") {
+        const Case c("fx_scope", "fx_scope.cl", std::string(), path_of("fx_scope.cl.patch.obj"));
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(c.decision("?sy@?1??scope_h@o2sa@@YAHH@Z@4HA").decision == DecisionKind::PatchNewData);
+    }
+}
