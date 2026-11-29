@@ -922,6 +922,11 @@ private:
     // function's identity, or its full canonical name is `wanted` and, where both can be read, its signature is the patch's
     // procedure's, and no public name at its address names another function).
     std::string foreign_procedure(const pdb::SymbolView& proc, const std::string& wanted, const std::vector<std::uint32_t>* members);
+    struct ProcIdentities {
+        std::vector<std::string> publics;  // the C++ public names at the procedure's address, written out
+        bool unreadable = false;           // one of them could not be written out
+    };
+    std::unordered_map<std::uint32_t, ProcIdentities> proc_identities_;  // by SymbolView::index (foreign_procedure)
     // WP-68 (R-76 (1)): after pass B, a static of a group of several statics (overloads share a display) paired with a record of a
     // procedure that is not its own function by foreign_procedure is refused (CML3207).
     void refuse_foreign_pairings(const std::vector<std::uint32_t>& members, const std::string& wanted, std::map<std::uint32_t, Match>& matched);
@@ -2873,22 +2878,28 @@ std::string Planner::foreign_procedure(const pdb::SymbolView& proc, const std::s
         return have == wanted ? std::string() : "its procedure is '" + have + "', not '" + wanted + "'";
     }
     // The decorated names of the procedure's public symbols, written out (an external function has one; ICF can fold several).
-    std::vector<std::string> publics;
-    bool unreadable_public = false;
-    if (proc.rva != pdb::kNoRva) {
-        const Result<std::vector<pdb::SymbolView>> pubs = pdb_.publics_at_rva(proc.rva);
-        for (std::size_t k = 0; pubs && k < pubs->size(); ++k) {
-            const std::string_view n = (*pubs)[k].name;
-            if (n.empty() || n[0] != '?') {
-                continue;  // a C name says nothing about a C++ function's identity
-            }
-            if (const std::optional<std::string> r = resolved_decorated_name(n)) {
-                publics.push_back(*r);
-            } else {
-                unreadable_public = true;
+    // (Read once per procedure: every static of the name asks again in pass A, pass B and the undefined-symbol chain.)
+    auto cached = proc_identities_.find(proc.index);
+    if (cached == proc_identities_.end()) {
+        ProcIdentities ids;
+        if (proc.rva != pdb::kNoRva) {
+            const Result<std::vector<pdb::SymbolView>> pubs = pdb_.publics_at_rva(proc.rva);
+            for (std::size_t k = 0; pubs && k < pubs->size(); ++k) {
+                const std::string_view n = (*pubs)[k].name;
+                if (n.empty() || n[0] != '?') {
+                    continue;  // a C name says nothing about a C++ function's identity
+                }
+                if (const std::optional<std::string> r = resolved_decorated_name(n)) {
+                    ids.publics.push_back(*r);
+                } else {
+                    ids.unreadable = true;
+                }
             }
         }
+        cached = proc_identities_.emplace(proc.index, std::move(ids)).first;
     }
+    const std::vector<std::string>& publics = cached->second.publics;
+    const bool unreadable_public = cached->second.unreadable;
     std::string why;
     for (const std::uint32_t m : *members) {
         if (is_guard_variable(syms_[m].name)) {

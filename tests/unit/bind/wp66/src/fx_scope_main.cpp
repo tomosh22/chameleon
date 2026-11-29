@@ -1,4 +1,4 @@
-// WP-68 probe (temporary): the main of the probe's image of the fixture's scope.cpp, linked without a CRT.
+// WP-68 unit-test inputs (tests/unit/bind/wp66, built by build.ps1 with cl): the main of the image of the fixture's scope.cpp, linked without a CRT.
 void o2_scope_step();
 int o2_scope_a();
 int o2_scope_b();

@@ -729,3 +729,29 @@ TEST_CASE("WP-68 (R-76 (3)): with /OPT:NOREF the renumbered lambda's call operat
     CHECK(c.decision(x).old_address.rva == 0x3010);
     CHECK_FALSE(contains(c.errors(), std::string("('") + x + "') in k5_renumbered.patch.obj would be new in the patch"));
 }
+
+TEST_CASE("WP-68 (R-76 (1), (2)): cl's objects of k11, k12 and the fixture's scope_13 (probe run 46205918731)") {
+    // The same sources as the clang cases (tests/unit/bind/wp64/src, the fixture's scope.cpp), built by cl /O2 /Ob2: on main the
+    // probe's plans bound o2sa::scope_h::sy to o2sb::scope_h's record (run 46204622620), as under clang-cl.
+    SUBCASE("k11_functor: the functor's operator() inlined into f, its `y` a record of f: listed for f's code and kept") {
+        const char* const y = "?y@?1???RF@?A0x87b98a5b@@QEAAAEAUObj@@XZ@4U3@A";
+        const Case c("k11_functor", "k11_functor.cl", std::string(), path_of("k11_functor.cl.patch.obj"));
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(bound(c, y));
+        CHECK(c.decision(y).source == BindSource::CompilandHelper);
+        CHECK(c.owner_listed(y));
+    }
+    SUBCASE("k12_cross_scope: a::h's new `y` is new, never b::h's record") {
+        const Case c("k12_cross_scope", "k12_cross_scope.cl", std::string(), path_of("k12_cross_scope.cl.patch.obj"));
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(c.decision("?y@?1??h@a@@YAHH@Z@4HA").decision == DecisionKind::PatchNewData);
+    }
+    SUBCASE("fx_scope (scope_13): o2sa::scope_h's `sy` is new, never o2sb::scope_h's record") {
+        const Case c("fx_scope", "fx_scope.cl", std::string(), path_of("fx_scope.cl.patch.obj"));
+        CAPTURE(c.errors());
+        CHECK(c.accepted());
+        CHECK(c.decision("?sy@?1??scope_h@o2sa@@YAHH@Z@4HA").decision == DecisionKind::PatchNewData);
+    }
+}
