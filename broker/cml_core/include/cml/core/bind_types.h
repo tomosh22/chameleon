@@ -58,10 +58,6 @@ public:
     // The function, as (section << 32) | offset, in which the data symbol at (section, value) is declared. nullopt: no
     // record of a procedure names it, or records of two procedures do (`several`, when given, says which).
     std::optional<std::uint64_t> function_of_static(std::uint32_t section, std::uint32_t value, bool* several = nullptr);
-    // WP-70 (R-79): every function, as (section << 32) | offset, whose procedure records name the data symbol at (section, value),
-    // in the order they were read (cl records an inlined helper's static in each caller's site of it and in the helper's own
-    // procedure, when the object keeps one).
-    std::vector<std::uint64_t> functions_of_static(std::uint32_t section, std::uint32_t value);
     // The canonical text of a type of the object (cml::pdb::canonical_type). nullopt with `why` when unreadable.
     std::optional<std::string> type_text(std::uint32_t type_index, std::string* why);
     // WP-46 (F-41.2 review): the functions, as (section << 32) | offset, whose procedure records have a local variable of the
@@ -116,7 +112,6 @@ private:
     std::map<std::uint64_t, Proc> procs_;  // (section << 32) | offset
     static constexpr std::uint64_t kSeveralFunctions = ~0ull;
     std::map<std::uint64_t, std::uint64_t> static_owner_;  // data (section << 32) | offset -> its function, or kSeveralFunctions
-    std::map<std::uint64_t, std::vector<std::uint64_t>> static_owners_;  // WP-70: data -> every function whose records name it
     pdb::FunctionSignature unknown_;       // what at() returns when nothing can be known
     pdb::FunctionSignature no_record_;
 };
