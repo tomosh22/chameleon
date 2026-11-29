@@ -1061,7 +1061,8 @@ TEST_CASE("WP-70 review of d789264 (finding 2): the /GL check fails closed on an
         const Case c("c1_wp40_once", std::string(), pdb);
         CHECK_FALSE(c.accepted());
         CHECK(c.by_site() == 0);
-        CHECK(logged.has("WP66-CL", "why=the recorded command line cannot be read (the compiland has no S_BUILDINFO)"));
+        CHECK(logged.has("WP66-CL", "positions=not-read refusals=read why=the recorded command line cannot be read (the compiland has no S_BUILDINFO)"));
+        // (Review of 88067b4) Binding by position is off here; the reset refusal still fires without S_BUILDINFO: k4 below.
     }
 }
 
@@ -1179,5 +1180,39 @@ TEST_CASE("WP-68 (R-76 (1), (2)): cl's objects of k11, k12 and the fixture's sco
         CAPTURE(c.errors());
         CHECK(c.accepted());
         CHECK(c.decision("?sy@?1??scope_h@o2sa@@YAHH@Z@4HA").decision == DecisionKind::PatchNewData);
+    }
+}
+
+TEST_CASE("WP-70 review of 88067b4 (the gate split): positions that bind nothing still refuse a reset (k4 /OPT:REF)") {
+    // k4: the outer lambda of f inlined into the kept call<lambda_1>, the inner lambdas' x two sites deep there; none of the six
+    // statics has a candidate, and WP66-RESET refuses them (above). Each rewrite takes the binding gate away (WP66-CL
+    // positions=not-read); the refusal gate stands (refusals=read), so they are still refused, never made new. On 759f30e the
+    // reset rule went off with the gate and the six statics were new.
+    const auto check = [](const Rewritten& pdb, const std::string& why) {
+        const TraceLog logged;
+        const Case c("k4_resolved", std::string(), pdb);
+        CAPTURE(c.errors());
+        CHECK_FALSE(c.accepted());
+        CHECK(c.by_site() == 0);
+        CHECK(logged.has("WP66-CL", "positions=not-read refusals=read why=" + why));
+        CHECK(contains(c.errors(), "would be new in the patch"));
+        CHECK(contains(c.errors(), "the inline site of 'f::__l2::<lambda_1>::operator()' there"));
+    };
+    SUBCASE("no S_BUILDINFO") {
+        const Rewritten pdb = rewritten("k4_resolved.pdb", "k4_no_buildinfo.pdb", [](std::vector<std::byte>& b) {
+            const std::vector<std::size_t> at = find_all(b, {0x06, 0x00, 0x4C, 0x11, 0x12, 0x10, 0x00, 0x00});
+            REQUIRE(at.size() == 1);
+            b[at[0] + 2] = static_cast<std::byte>(0x07);
+            b[at[0] + 3] = static_cast<std::byte>(0x00);
+        });
+        check(pdb, "the recorded command line cannot be read (the compiland has no S_BUILDINFO)");
+    }
+    SUBCASE("the LTCG flag (/GL)") {
+        const Rewritten pdb = rewritten("k4_resolved.pdb", "k4_ltcg.pdb", [](std::vector<std::byte>& b) { set_ltcg(b); });
+        check(pdb, "the old compiland was compiled with /GL");
+    }
+    SUBCASE("a cl front end older than 19.44") {
+        const Rewritten pdb = rewritten("k4_resolved.pdb", "k4_fe43.pdb", [](std::vector<std::byte>& b) { set_front_end_minor(b, 43); });
+        check(pdb, "the old compiland's cl front end 19.43 is older than 19.44");
     }
 }

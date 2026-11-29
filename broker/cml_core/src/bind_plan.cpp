@@ -963,10 +963,18 @@ private:
     // ---- WP-66 (R-65, ADR-0048): cl's inline-site position proves the owner ----
     // cl records the static (and `$TSS` guard) of a function it inlined inside that inlinee's S_INLINESITE scope of the calling
     // procedure, and the procedure's own statics outside every site (CI evidence, cl 19.44 and 19.52, docs/wp/WP-66.md);
-    // clang-cl records both alike, directly in the procedure. True when both the old compiland and the patch object were
-    // compiled by cl (their S_COMPILE3 records): only then is a record's position read as a proof. Logged once (WP66-CL).
-    bool cl_positions();
+    // clang-cl records both alike, directly in the procedure. Two gates, read once per plan and logged together (WP66-CL):
+    //  - cl_positions_bind(): both the old compiland and the patch object were compiled by cl (their S_COMPILE3 records), by the
+    //    probed front ends (19.44 or later), without /GL, with a readable command line. Only then does a record's position bind
+    //    or exempt anything (pairing by site, an own static proven by its place, the candidate filter where records remain).
+    //  - cl_positions_refuse() (WP-70, review of 88067b4: the gate split): both are cl's. A record's position, where its
+    //    procedure's sites read structurally (RecordSite::known), then only refuses or drops a record into a fail-closed path
+    //    (WP66-RESET, the candidate filter's drop of every record): never a binding, an exemption or a "new". When the binding
+    //    gate fails, these refusals still stand (a reset or a wrong pairing is worse than a refusal).
+    bool cl_positions_bind();
+    bool cl_positions_refuse();
     int cl_positions_ = -1;  // -1 not read yet
+    int cl_refuse_ = -1;
     std::uint32_t patch_fe_major_ = 0;  // the patch object's S_COMPILE3 (guard_spelling reads it)
     std::uint32_t patch_fe_minor_ = 0;
     bool patch_ltcg_ = false;
@@ -1574,7 +1582,10 @@ std::vector<const pdb::SymbolView*> Planner::static_candidates(const std::string
         // candidates, and the filter ran over them. Where some were dropped, a record the filter shows to be an inlinee's is no
         // candidate even when it is the last: it is dropped and counted with them, so the static goes to WP-64's fail-closed path
         // (and WP-52's reset rule, which sees the record in a procedure of its function), never paired with it.
-        if (!encl.empty() && encl != "operator()" && out.size() + foreign_here > 1 && cl_positions()) {
+        // (WP-70, review of 88067b4: the gate split) Read under the refusal gate. Cutting the set to the records that remain lets
+        // them pair, so it needs the binding gate; dropping every record (WP-68's drop to the fail-closed path) only refuses.
+        if (!encl.empty() && encl != "operator()" && out.size() + foreign_here > 1 && cl_positions_refuse()) {
+            const bool bind_ok = cl_positions_bind();
             std::vector<const pdb::SymbolView*> kept;
             for (const pdb::SymbolView* v : out) {
                 // (Review of 3dcdbd3: only where the patch shows that the inlinee defines a static of this name; an own static whose
@@ -1602,6 +1613,9 @@ std::vector<const pdb::SymbolView*> Planner::static_candidates(const std::string
                 ++wp70_kept_;
                 CML_LOG(Trace, "WP70-FILTER-KEPT '%s' of '%s': the filter would leave %zu record(s), all in inline sites: the %zu candidates are kept", base.c_str(),
                         encl.c_str(), kept.size(), out.size());
+            } else if (!kept.empty() && kept.size() != out.size() && !bind_ok) {
+                CML_LOG(Trace, "WP70-FILTER-KEPT '%s' of '%s': positions bind nothing here (WP66-CL positions=not-read): the %zu candidates are kept", base.c_str(),
+                        encl.c_str(), out.size());
             } else if ((!kept.empty() || foreign_here != 0) && kept.size() != out.size()) {
                 wp66_filtered_ += out.size() - kept.size();
                 if (kept.empty()) {
@@ -2050,7 +2064,12 @@ bool command_has_gl(std::string_view cmd) {
 
 }  // namespace
 
-bool Planner::cl_positions() {
+bool Planner::cl_positions_refuse() {
+    (void)cl_positions_bind();  // reads both gates
+    return cl_refuse_ == 1;
+}
+
+bool Planner::cl_positions_bind() {
     if (cl_positions_ < 0) {
         (void)guard_spelling(false);  // reads the patch object's S_COMPILE3 (compiler_family_, its front end and LTCG flag)
         std::string old_version;
@@ -2110,8 +2129,13 @@ bool Planner::cl_positions() {
             }
         }
         cl_positions_ = old_ok && patch_ok ? 1 : 0;
-        CML_LOG(Info, "WP66-CL object=%s compiland=%u old='%s' patch='%s' positions=%s%s%s", in_.object_name.c_str(), ci_, old_version.c_str(), compiler_version_.c_str(),
-                cl_positions_ == 1 ? "read" : "not-read", why.empty() ? "" : " why=", why.c_str());
+        // (Review of 88067b4) The refusal gate: cl's on both sides, whatever the front end, /GL or command line.
+        const bool old_is_cl = ci_ < pdb_.compiland_count() && pdb_.compiland(ci_).has_compile3 &&
+                               std::string_view(pdb_.compiland(ci_).compile.version).find("Microsoft") != std::string_view::npos &&
+                               std::string_view(pdb_.compiland(ci_).compile.version).find("clang") == std::string_view::npos;
+        cl_refuse_ = old_is_cl && compiler_family_ == 1 ? 1 : 0;
+        CML_LOG(Info, "WP66-CL object=%s compiland=%u old='%s' patch='%s' positions=%s refusals=%s%s%s", in_.object_name.c_str(), ci_, old_version.c_str(),
+                compiler_version_.c_str(), cl_positions_ == 1 ? "read" : "not-read", cl_refuse_ == 1 ? "read" : "not-read", why.empty() ? "" : " why=", why.c_str());
     }
     return cl_positions_ == 1;
 }
@@ -2226,7 +2250,7 @@ const std::vector<Planner::ClosureId>& Planner::compiland_site_closures() {
 }
 
 bool Planner::own_by_position(const pdb::SymbolView& record, const std::string& decorated, std::string& why) {
-    if (!cl_positions()) {
+    if (!cl_positions_bind()) {
         why = "the old compiland or the patch was not compiled by cl";
         return false;
     }
@@ -2744,7 +2768,7 @@ bool Planner::refuse_inlined_owner(Sym& sy, const pdb::SymbolView& record, const
         }
         wp60_listing = true;
     }
-    if (cl_positions()) {
+    if (cl_positions_bind()) {
         // WP-66 (R-65, ADR-0048): cl records the statics of the code it inlined in that code's inline site; a record outside
         // every site of the procedure (all of them read) is the procedure's own static, whatever the procedure inlined.
         std::string why;
@@ -5148,7 +5172,7 @@ void Planner::pair_statics_by_closure(const std::string& base, std::vector<std::
     // inline site of its closure's call operator, the procedure's own outside every site. Where that pairs every member, the
     // counts below are not needed (and nothing else of this step runs); otherwise WP-40's rules decide, unchanged.
     bool by_site = false;
-    if (old_inlined != 0 && cl_positions()) {
+    if (old_inlined != 0 && cl_positions_bind()) {
         by_site = pair_by_inline_site(base, enclosing, unmatched, scoped, scope, scope_key, own_scope, free_cands, ids, hits, matched, member_done, cand_taken);
         CML_LOG(Info, "WP66-INLINE-SITE function='%s' statics=%s inlined=%zu patch=%zu %s", enclosing.c_str(), base.c_str(), old_inlined, scoped.size(),
                 by_site ? "paired=by-site" : "left=wp40");
@@ -6122,7 +6146,7 @@ void Planner::bridge_statics() {
         }
         if (!cands.empty()) {
             std::string risk = own_static_lambda_risk(g);
-            if (!risk.empty() && cl_positions()) {
+            if (!risk.empty() && cl_positions_bind()) {
                 // WP-66 (R-65): under cl a lambda's static inlined into the function lies in the inline site of its call operator;
                 // a record outside every site is the function's own. When every candidate is, the lambda's static is not among them.
                 bool own = true;
@@ -6653,7 +6677,7 @@ void Planner::refuse_reset_statics() {
             // `call<lambda>`). Its function is the inlinee's: a closure by its unique name against the static's scope, a function
             // by inlinee_is_function (the name, template arguments aside, and the class or scope where they can be read).
             std::string inlinee;
-            if (!same && top.has_value() && cl_positions()) {
+            if (!same && top.has_value() && cl_positions_refuse()) {
                 const RecordSite& site = record_site(v);
                 const pdb::PdbIndex::Inlinee& e = site.inlinee;
                 if (site.known && site.depth != 0 && e.readable) {
