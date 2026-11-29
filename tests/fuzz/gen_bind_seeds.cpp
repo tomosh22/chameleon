@@ -6,7 +6,7 @@
 // PDB that the unit tests plan it against: `<case>.exe` + `<case>.pdb`, and also `<case>.noref.exe` + `.pdb` where WP-66
 // built an image without /OPT:REF; a case without an image of its own uses the image of the longest stem that its name
 // begins with (wp64: fx_keep_9 is planned against fx.exe). The compiland is `<case>.old.obj`, as the tests name it, except
-// where kCompilandOverrides (the unit tests' own table) names another; the flags set PlanInput::prove_inlined_owners (the
+// where kCompilandOverrides (the unit tests' own choices) names another image or compiland; the flags set PlanInput::prove_inlined_owners (the
 // pipeline always does); the label is "<set>/<case>[@<image>]". The output directory's *.bin files are replaced.
 //
 // A seed whose compiland is not a module of its PDB fails the run (exit 1): it could never plan, and the replay's count of
@@ -34,15 +34,23 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// The unit tests that plan a case against another case's compiland (test_kept_helpers.cpp: `Case c("fx_ksame_11", "fx",
-// "fx_ksame_10")`, the second edit of keepsame.cpp planned against the first edit's compiland).
+// The unit tests that plan a case against another image or another case's compiland than the names say: test_kept_helpers.cpp
+// `Case c("fx_ksame_11", "fx", "fx_ksame_10")` (the second edit of keepsame.cpp against the first edit's compiland) and
+// `Case c("fx_scope_13", "fxs")`; test_cl_inline_sites.cpp `Case c("k11_functor", "k11_functor.cl", ...)` and its siblings (WP-68:
+// cl images of wp64 cases, `<case>.cl.patch.obj` planned against `<case>.cl.exe` and compiland `<case>.old.obj`). "" keeps the
+// generator's choice.
 struct CompilandOverride {
     const char* set;
     const char* patch;
+    const char* image;
     const char* compiland;
 };
 constexpr CompilandOverride kCompilandOverrides[] = {
-    {"wp64", "fx_ksame_11", "fx_ksame_10.old.obj"},
+    {"wp64", "fx_ksame_11", "", "fx_ksame_10.old.obj"},
+    {"wp64", "fx_scope_13", "fxs", ""},
+    {"wp66", "fx_scope.cl", "", "fx_scope.old.obj"},
+    {"wp66", "k11_functor.cl", "", "k11_functor.old.obj"},
+    {"wp66", "k12_cross_scope.cl", "", "k12_cross_scope.old.obj"},
 };
 
 bool read_all(const fs::path& p, std::vector<std::uint8_t>* out) {
@@ -123,9 +131,16 @@ int main(int argc, char** argv) {
         }
         std::sort(objects.begin(), objects.end());
         for (const std::string& c : objects) {
+            const CompilandOverride* over = nullptr;
+            for (const CompilandOverride& o : kCompilandOverrides) {
+                if (set_name == o.set && c == o.patch) over = &o;
+            }
             std::vector<std::string> mine;
             for (const std::string& stem : {c, c + ".noref"}) {
                 if (std::find(images.begin(), images.end(), stem) != images.end()) mine.push_back(stem);
+            }
+            if (over != nullptr && *over->image != 0) {
+                mine = {over->image};
             }
             if (mine.empty()) {
                 std::string best;
@@ -140,10 +155,7 @@ int main(int argc, char** argv) {
                 ++missing;
                 continue;
             }
-            std::string compiland = c + ".old.obj";
-            for (const CompilandOverride& o : kCompilandOverrides) {
-                if (set_name == o.set && c == o.patch) compiland = o.compiland;
-            }
+            const std::string compiland = over != nullptr && *over->compiland != 0 ? std::string(over->compiland) : c + ".old.obj";
             for (const std::string& stem : mine) {
                 std::vector<std::uint8_t> pdb;
                 std::vector<std::uint8_t> exe;

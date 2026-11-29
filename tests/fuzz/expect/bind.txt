@@ -1,10 +1,10 @@
-# WP-71: what the replay of the `bind` seeds must reach (fuzz_expect.h). Inputs: the 103 containers gen_bind_seeds.cpp writes
+# WP-71: what the replay of the `bind` seeds must reach (fuzz_expect.h). Inputs: the 113 containers gen_bind_seeds.cpp writes
 # from tests/unit/bind/wp*/ and tests/fuzz/corpus/bind/ (two synthetic inputs, the reproducers found/f71_1 and found/f71_2).
 # Counted per set by the containers' labels. A seed that does not plan refuses with a diagnostic the unit tests expect (CML3207,
 # CML3214, CML3400, CML3600; `CML_FUZZ_BIND_VERBOSE=1` prints WP71-PLANNED / WP71-REFUSED per seed). A WP that changes what the
 # seeds reach updates this file from the WP71-COUNT lines of `fuzz.replay.bind` in the same PR.
-min inputs 108
-min planned 81
+min inputs 118
+min planned 88
 min inputs.wp53 10
 min planned.wp53 6
 min inputs.wp56 3
@@ -17,15 +17,17 @@ min inputs.wp60 15
 min planned.wp60 14
 min inputs.wp63 8
 min planned.wp63 5
-min inputs.wp64 15
-min planned.wp64 14
-min inputs.wp66 27
-min planned.wp66 17
+# WP-68 (#105) added wp64 fx_scope_13 (against fxs.exe), k13_overload (refuses, CML3207), k14_template_args,
+# k15_functor_edited, k16_functor_outofline, and wp66 fx_scope.cl, k11_functor.cl, k12_cross_scope.cl (cl images of wp64 cases) and
+# k5_renumbered (+ .noref; both refuse, CML3207 / CML3214); every earlier seed kept its outcome.
+min inputs.wp64 20
+min planned.wp64 18
+min inputs.wp66 32
+min planned.wp66 20
 min planned.synthetic 2
 min planned.found 2
 # Known findings (bind_known_findings.h), one key per entry: no more often than the unmodified inputs make them (once each). The
 # WP that fixes an item removes its entries and these lines.
-max known.R-76(1) 1
 max known.R-83 1
 max known.R-84.made 1
 max known.R-84.calls 1

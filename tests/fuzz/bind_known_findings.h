@@ -45,9 +45,8 @@ struct KnownFinding {
 };
 
 inline constexpr KnownFinding kKnownFindings[] = {
-    // R-76 (1), the last-component fallback of static_candidates: the seed wp64_k12_cross_scope.bin (tests/unit/bind/wp64,
-    // test_kept_helpers.cpp marks it KNOWN DEFECT) pairs a::h's new `static int y` with b::h's record `y`.
-    {"scope", "last-component", "compiland-static", "?y@?1??h@a@@YAHH@Z@4HA", "y", "b::h", "R-76(1)", "R-76(1)"},
+    // (R-76 (1), the last-component fallback, was listed here until WP-68 (#105) fixed it: the seed wp64_k12_cross_scope.bin now
+    // plans with a::h's `y` new and no violation.)
     // R-83 (F-71.2): a static at global namespace scope as cl decorates it (`?x@@3HA`, display `x`) paired with a function's own
     // static of the same name (reproducer tests/fuzz/corpus/bind/found_f71_2_global_static_takes_local_x.bin).
     {"scope", "file-scope-to-local", "compiland-static", "?x@@3HA", "x", "h", "R-83", "R-83"},
