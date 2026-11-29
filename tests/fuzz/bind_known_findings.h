@@ -11,12 +11,14 @@
 //            qualified-record-in-procedure      as file-scope-to-local, but the record's own name carries the namespace scope
 //                                               (`anonymous namespace'::s): a namespace-scope record nested in a procedure,
 //                                               which only a damaged PDB has (a procedure header moved in front of it)
-//            local-to-file-scope                the patch's static is function-local, the record at file scope
+//            local-to-file-scope                the patch's static is function-local, the record at file scope (also a global
+//                                               record of the plan's own compiland, when the compiland has no record there)
 //            other-function                     both function-local, in functions whose last components differ
 //            other-compiland                    the record lies in another compiland (or is a global record that another
 //                                               compiland's section contribution holds)
-//            record-lookup-failed               the plan's own compiland, or the one whose contribution holds the RVA, could
-//                                               not be read to judge the pairing
+//            other-compiland-unattributed       a global record at the RVA that no section contribution attributes to a compiland
+//            record-lookup-failed               the pairing cannot be fully judged: a compiland or the global records cannot be
+//                                               read, or the static's name gives nothing to look the global records up by
 //            unjudged                           no record was compared (a harness error; never expected)
 //   determinism  reopened | cache-cold | cache-warm | closure-pairing   which of the replans differed
 //

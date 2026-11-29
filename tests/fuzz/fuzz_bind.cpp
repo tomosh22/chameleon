@@ -23,12 +23,13 @@
 //             there. It must be function-local exactly when the patch's static is, and lie in the same function (qualified
 //             names, spelling normalised: blanks, anonymous namespaces, cl's scope numbers, lambda numbers). Where the
 //             compiland has no record at the RVA, every other compiland and the global records (S_GDATA32 / S_GTHREAD32,
-//             attributed to a compiland by the section contribution at the RVA) are searched: a record of another compiland
-//             is a pairing with another translation unit's object (shape other-compiland). A pairing cannot be judged, and is
-//             the violation record-lookup-failed, only when the plan's own compiland or the compiland whose contribution
-//             holds the RVA cannot be read; another unreadable compiland is counted (`unrelated_unreadable`), as are global
-//             records of the plan's own compiland (`global_own`) and of no contribution (`global_unattributed`). Only an RVA
-//             without any record in the PDB (a guard the section layout placed) is counted as `scope_no_record`. A static whose
+//             attributed to a compiland by the section contribution at the RVA) are searched, failing closed: a record of
+//             another compiland is a pairing with another translation unit's object (other-compiland); a global record no
+//             contribution attributes is other-compiland-unattributed; a global record of the plan's own compiland is at file
+//             scope and judged so (local-to-file-scope for a function-local static, else counted as `global_own`); when any
+//             compiland or the global records cannot be read, or the static's name gives nothing to look them up by, the
+//             pairing is record-lookup-failed. Only an RVA without any record in a PDB read completely (a guard the section
+//             layout placed) is counted as `scope_no_record`. A static whose
 //             decorated name the name reader reads only in part is not judged. Exempt: a static the plan lists for a proof
 //             (inlined_lambda_statics, inlined_owner_statics, lambda_sets, hashed_lambdas, bitmask_guards) or bound by the
 //             closure or the inline-site step (CompilandClosure, CompilandInlineSite);
@@ -111,10 +112,7 @@ struct Counters {
     unsigned long long scope_no_record = 0;
     unsigned long long aliases = 0;
     unsigned long long shared_address = 0;
-    unsigned long long unrelated_unreadable = 0;  // pairings judged while some compiland they do not reference was unreadable
-    unsigned long long global_own = 0;            // global records at a pairing's RVA that the plan's own compiland contributes
-    unsigned long long global_unattributed = 0;   // global-unattributed: global records at an RVA no contribution holds
-    unsigned long long globals_unreadable = 0;    // the global symbols could not be read
+    unsigned long long global_own = 0;  // pairings whose only record is a global one of the plan's own compiland, scope-consistent
     unsigned long long violations[3] = {0, 0, 0};  // not known (pairing, scope, determinism)
     unsigned long long known = 0;
     unsigned long long matched[std::size(fuzz::bind::kKnownFindings)] = {};
@@ -128,10 +126,7 @@ struct Counters {
         counts["inputs"] = inputs;
         counts["planned"] = planned;
         counts["violations"] = violations[0] + violations[1] + violations[2];
-        counts["unrelated_unreadable"] = unrelated_unreadable;
         counts["global_own"] = global_own;
-        counts["global_unattributed"] = global_unattributed;
-        counts["globals_unreadable"] = globals_unreadable;
         for (std::size_t i = 0; i < std::size(fuzz::bind::kKnownFindings); ++i) {
             const fuzz::bind::KnownFinding& k = fuzz::bind::kKnownFindings[i];
             std::fprintf(stderr, "WP71-KNOWN %s key=%s invariant=%s shape=%s patch=%s matched=%llu\n", k.item, k.key, k.invariant, k.shape, k.patch, matched[i]);
@@ -629,15 +624,11 @@ void check_pairings(const BindPlan& plan, const pdb::PdbIndex& pdb, bool accepte
         const auto [lo, hi] = records.equal_range(rva);
         if (lo == hi) {
             // No record of the compiland there: the whole PDB is searched, since a record of another compiland (or a global
-            // record that another compiland contributes) would be a pairing with another translation unit's object. The
-            // compiland the pairing references is the one whose section contribution holds the RVA; only when that one (or the
-            // plan's own) cannot be read is the pairing unjudgeable. An unrelated unreadable compiland is a statistic.
+            // record that another compiland contributes) would be a pairing with another translation unit's object. Fail closed
+            // (review of d5bf53f): what cannot be fully judged is a violation, never only a statistic, and the RVA counts as
+            // having no record only when every compiland and the global records were read.
             read_others();
             const std::optional<std::uint32_t> owner = pdb.compiland_for_rva(rva);
-            const bool owner_unreadable = owner.has_value() && std::find(unreadable.begin(), unreadable.end(), *owner) != unreadable.end();
-            if (!unreadable.empty() && !owner_unreadable) {
-                ++c.unrelated_unreadable;
-            }
             const auto [olo, ohi] = others.equal_range(rva);
             std::string found;
             const pdb::SymbolView* first = olo != ohi ? olo->second : nullptr;
@@ -645,50 +636,76 @@ void check_pairings(const BindPlan& plan, const pdb::PdbIndex& pdb, bool accepte
                 found += (found.empty() ? "" : ", ") + describe(*r->second) + " of compiland " + std::to_string(r->second->compiland);
             }
             // Global records (S_GDATA32 / S_GTHREAD32: cml_pdb indexes no other kind of the globals stream) carry no compiland:
-            // attributed by the section contribution at the RVA. One of the plan's own compiland is no other TU's object.
+            // attributed by the section contribution at the RVA. One of the plan's own compiland is at file scope and judged so;
+            // one no contribution holds cannot be attributed and is a violation.
+            std::string unattributed;
+            bool own_global = false;
+            std::string lookup_failure;
             const std::string base = static_base(d.name);
-            if (!base.empty()) {
+            if (base.empty()) {
+                lookup_failure = "its name gives no identifier to look the global records up by";
+            } else {
                 const Result<std::vector<pdb::SymbolView>> globals = pdb.find_global_data(base);
                 if (!globals) {
-                    ++c.globals_unreadable;
+                    lookup_failure = "the global records cannot be read (" + globals.error().id() + ")";
                 } else {
                     for (const pdb::SymbolView& g : *globals) {
                         if (g.rva != rva) {
                             continue;
                         }
                         if (!owner.has_value()) {
-                            ++c.global_unattributed;  // global-unattributed: no contribution holds the RVA
+                            unattributed += (unattributed.empty() ? "" : ", ") + std::string("global '") + std::string(g.name) + "'";
                         } else if (*owner == plan.compiland_index) {
-                            ++c.global_own;
+                            own_global = true;
                         } else {
                             found += (found.empty() ? "" : ", ") + std::string("global '") + std::string(g.name) + "' of compiland " + std::to_string(*owner);
                         }
                     }
                 }
             }
+            if (!unreadable.empty() && lookup_failure.empty()) {
+                lookup_failure = "the records of " + std::to_string(unreadable.size()) + " other compiland(s) cannot be read";
+            }
+            const char* outcome = !found.empty()                ? "other-compiland"
+                                  : !unattributed.empty()       ? "other-compiland-unattributed"
+                                  : own_global && ps.local      ? "local-to-file-scope"
+                                  : own_global                  ? "global-own"
+                                  : !lookup_failure.empty()     ? "record-lookup-failed"
+                                                                : "no-record";
             if (mode().verbose) {
-                std::fprintf(stderr, "WP71-PAIR %s %s by %s rva %s scope=%s%s\n", label.c_str(), d.name.c_str(), to_string(d.source), hex(rva).c_str(),
-                             found.empty() ? "no-record" : by_proof ? "proven" : "other-compiland", found.empty() ? "" : (": " + found).c_str());
+                std::fprintf(stderr, "WP71-PAIR %s %s by %s rva %s scope=%s%s%s\n", label.c_str(), d.name.c_str(), to_string(d.source), hex(rva).c_str(),
+                             by_proof && std::string_view(outcome) != "no-record" && std::string_view(outcome) != "global-own" ? "proven:" : "", outcome,
+                             found.empty() ? "" : (": " + found).c_str());
             }
-            if (!found.empty()) {
+            const std::string what = label + " " + verdict + " '" + d.name + "' (" + (ps.local ? "in '" + ps.function + "'" : std::string("file scope")) +
+                                     ") is paired by " + to_string(d.source) + " with rva " + hex(rva) + ", where its compiland has no record";
+            const std::string_view o(outcome);
+            if (o == "no-record") {
+                ++c.scope_no_record;
+                continue;
+            }
+            if (o == "global-own") {
                 ++c.scope_checked;
-                if (by_proof) {
-                    ++c.scope_proven;
-                    continue;
-                }
-                violated(Violation::Scope, "other-compiland", subject_of(d, first),
-                         label + " " + verdict + " '" + d.name + "' is paired by " + to_string(d.source) + " with rva " + hex(rva) +
-                             ", where its compiland has no record but the PDB has: " + found);
+                ++c.global_own;  // a global record of the plan's own compiland, at file scope like the static
                 continue;
             }
-            if (owner_unreadable) {
-                violated(Violation::Scope, "record-lookup-failed", subject_of(d, nullptr),
-                         label + " " + verdict + " '" + d.name + "' is paired by " + to_string(d.source) + " with rva " + hex(rva) +
-                             ", which has no record in its compiland and lies in the contribution of compiland " + std::to_string(*owner) +
-                             ", whose records cannot be read");
+            if (o == "record-lookup-failed") {
+                violated(Violation::Scope, outcome, subject_of(d, nullptr), what + " and the rest of the PDB cannot be judged: " + lookup_failure);
                 continue;
             }
-            ++c.scope_no_record;
+            ++c.scope_checked;
+            if (by_proof) {
+                ++c.scope_proven;
+                continue;
+            }
+            if (o == "local-to-file-scope") {
+                violated(Violation::Scope, outcome, subject_of(d, nullptr), what + "; the PDB has a global record of its compiland there (file scope)");
+            } else if (o == "other-compiland-unattributed") {
+                violated(Violation::Scope, outcome, subject_of(d, nullptr),
+                         what + "; the PDB has " + unattributed + " there, which no section contribution attributes to a compiland");
+            } else {
+                violated(Violation::Scope, outcome, subject_of(d, first), what + " but the PDB has: " + found);
+            }
             continue;
         }
         ++c.scope_checked;

@@ -854,7 +854,7 @@ jobs:
         cml_test_toolchain cml_test_agent_hook cml_test_bind cml_test_reexecute cml_test_ui cml_test_harness cml_test_control
         cml_broker cml_fuzz_coff cml_fuzz_pe cml_fuzz_pdb cml_fuzz_ipc cml_fuzz_control cml_fuzz_lde
         cml_fuzz_bind cml_fuzz_toolchain cml_fuzz_userhooks cml_fuzz_gen_bind_seeds
-      TSAN_EXPECTED: '29'  # the tests TSAN_TESTS matches; the job fails when ctest lists another number (WP-71: +3 replays, fuzz.seeds.bind, fuzz.replay.exit_code_check)
+      TSAN_EXPECTED: '30'  # the tests TSAN_TESTS matches; the job fails when ctest lists another number (WP-71: +3 replays, fuzz.seeds.bind, two wrapper checks)
       TSAN_TESTS: '^(unit\.(util|pdb|ipc|proc|watch|agent|broker_core|license|toolchain|agent_hook|bind|reexecute|ui|harness|control)|broker\.(version|unknown_option_fails)|fuzz\.(replay|seeds)\..*|docs\.troubleshooting)$'
     defaults:
       run:
