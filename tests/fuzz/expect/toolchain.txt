@@ -1,0 +1,6 @@
+# WP-71: what the replay of tests/fuzz/corpus/toolchain must reach (fuzz_expect.h): the recorded commands of
+# tests/unit/toolchain/command_corpus.h that rewrite, their response-file expansions, the compile_commands.json seeds.
+min inputs 80
+min rewritten 70
+min expanded 78
+min json_files 6
