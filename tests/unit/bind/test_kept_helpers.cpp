@@ -26,6 +26,7 @@
 #include "cml/core/hook_narrowing.h"
 #include "cml/pdb/index.h"
 #include "cml/pe/pe.h"
+#include "cml/util/log.h"
 #include "doctest.h"
 #include "synth.h"
 #include "worlds.h"
@@ -986,12 +987,11 @@ TEST_CASE("WP-68 (R-76 (3), cl's shape): a site of a closure of f in another pro
     // the lambda in front of it). The closure's number is not compared: x is refused (CML3207).
     //  - "same": lambda_2's call operator is also a procedure, with a `z`, and the patch's lambda_1::z is bound to it. That shows
     //    lambda_2 IS the patch's lambda_1 (review of 98c9cfe, finding 1: the z/x renumbering), so x is refused too.
-    //  - "other": the patch's lambda_3::z is bound to that `z`; "nested": the would-be claimant is a static of a lambda nested in
-    //    the patch's lambda_1 (review of 7d2835c, finding 2; in this shape it is itself refused). Which patch closure the old
-    //    lambda_2 is cannot be told from a claim, so x is refused in every
+    //  - "other": the patch's lambda_3::z is bound to that `z`. Which patch closure the old lambda_2 is cannot be told from a
+    //    claim (a lambda nested in the static's own closure claims it too: review of 7d2835c, finding 2), so x is refused in every
     //    variant (the accepted over-refusal for "other", where x may really be new). Only a record whose own address is bound to
     //    another static is exempt.
-    for (const char* variant : {"unclaimed", "same", "other", "nested"}) {
+    for (const char* variant : {"unclaimed", "same", "other"}) {
         CAPTURE(variant);
         const std::string v = variant;
         SynthWorld w = basic_world(false, "Microsoft (R) Optimizing Compiler", 20);
@@ -1020,9 +1020,7 @@ TEST_CASE("WP-68 (R-76 (3), cl's shape): a site of a closure of f in another pro
         o.compile3("Microsoft (R) Optimizing Compiler", 20, 0);
         const std::int32_t bss = static_cast<std::int32_t>(o.section(".bss", kData, 0x40));
         const std::string x = "?x@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@4HA";
-        const std::string z = v == "other"    ? "?z@?1???R<lambda_3>@?1??f@@YAXXZ@QEBAHXZ@4HA"
-                              : v == "nested" ? "?z@?1???R<lambda_1>@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@QEBAHXZ@4HA"
-                                              : "?z@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@4HA";
+        const std::string z = v == "other" ? "?z@?1???R<lambda_3>@?1??f@@YAXXZ@QEBAHXZ@4HA" : "?z@?1???R<lambda_1>@?1??f@@YAXXZ@QEBAHXZ@4HA";
         o.symbol(x, 0x10, bss, false, false);
         if (v != "unclaimed") {
             o.symbol(z, 0x20, bss, false, false);
@@ -1031,7 +1029,7 @@ TEST_CASE("WP-68 (R-76 (3), cl's shape): a site of a closure of f in another pro
         CAPTURE(p.errors);
         REQUIRE(p.decision(x) != nullptr);
         CHECK(p.decision(x)->decision == DecisionKind::PatchNewData);
-        if (v == "same" || v == "other") {  // ("nested": whatever becomes of z, x is refused)
+        if (v != "unclaimed") {
             REQUIRE(p.decision(z) != nullptr);
             CHECK(p.decision(z)->decision == DecisionKind::BindOldData);
             CHECK(p.decision(z)->old_address.rva == 0x3020);
@@ -1063,6 +1061,9 @@ TEST_CASE("WP-68 (review of 98c9cfe, finding 4, cl's shape): an inlinee's record
     r.proc(0x1110, "ns::f", SynthWorld::kTextSec, 0x90, 0x20, 0, fn_void);
     r.data(0x110C, "y", SynthWorld::kDataSec, 0x30);
     r.end();
+    // (Review of 64f264b, item 2) A file-scope static whose record is found by its full name: its group comes after f::y's and
+    // static_candidates returns early for it, before WP-66's filter. It must add nothing to the counts.
+    r.data(0x110C, "zz::s_late", SynthWorld::kDataSec, 0x38);
     w.pub_func("?f@@YAXXZ", 0x60);
     w.pub_func("?f@ns@@YAXXZ", 0x90);
     tpi.add_to(w.spec.tpi);
@@ -1072,12 +1073,32 @@ TEST_CASE("WP-68 (review of 98c9cfe, finding 4, cl's shape): an inlinee's record
     const std::string fy = "?y@?1??f@@YAXXZ@4HA";
     o.symbol(fy, 0x10, bss, false, false);
     o.symbol("?y@?1??h@@YAHXZ@4HA", 0x20, bss, false, false);
+    o.symbol("?s_late@zz@@3HA", 0x28, bss, false, false);
+    struct Lines {
+        std::vector<std::string> pairing;
+    } lines;
+    const LogLevel old_level = log_level();
+    set_log_level(LogLevel::Info);
+    set_log_sink([](void* user, LogLevel, const char*, int, const char* message) {
+        if (std::string(message).find("R76-PAIRING object=") != std::string::npos) {
+            static_cast<Lines*>(user)->pairing.emplace_back(message);
+        }
+    }, &lines);
     const Planned p = plan_of(w, o);
+    set_log_sink(nullptr, nullptr);
+    set_log_level(old_level);
     CAPTURE(p.errors);
     REQUIRE(p.decision(fy) != nullptr);
     CHECK(p.decision(fy)->decision == DecisionKind::PatchNewData);
     CHECK_FALSE(p.accepted);
     CHECK(contains(p.errors, "CML3207: static data 'f::y' ('" + fy + "') in logic.cpp.obj would be new in the patch"));
+    REQUIRE(p.decision("?s_late@zz@@3HA") != nullptr);
+    CHECK(p.decision("?s_late@zz@@3HA")->decision == DecisionKind::BindOldData);
+    CHECK(p.decision("?s_late@zz@@3HA")->old_address.rva == 0x3038);
+    // One record of another function (ns::f's `y`) dropped for f::y, and with it the one record in h's site: foreign=1, inlinees=1.
+    REQUIRE(lines.pairing.size() == 1);
+    CAPTURE(lines.pairing.front());
+    CHECK(contains(lines.pairing.front(), " foreign=1 inlinees=1 "));
 }
 
 TEST_CASE("WP-68 (review of 98c9cfe, finding 2): an undefined static is not bound by name to the one record R-76 left") {
