@@ -779,6 +779,7 @@ Result<std::vector<ObjectProc>> read_object_procs(std::span<const std::uint8_t> 
             constexpr std::uint32_t kNoProc = 0xFFFFFFFFu;
             ScopeStack scopes;
             std::vector<std::uint32_t> path;
+            std::uint32_t sites = 0;  // WP-64: inline sites opened so far in the subsection
             const bool ok = cv::for_each_record(d, begin, begin + len, [&](const cv::Record& r) {
                 if (cv::is_proc(r.kind)) {
                     if (r.body_len < 36) {
@@ -807,7 +808,7 @@ Result<std::vector<ObjectProc>> read_object_procs(std::span<const std::uint8_t> 
                             owner.inlinees.push_back(id);
                         }
                     }
-                    scopes.open(ScopeStack::Kind::Other);
+                    scopes.open(ScopeStack::Kind::InlineSite, ++sites, r.body_len >= 12 ? rd32(r.body + 8) : 0);
                     return;
                 }
                 if (cv::is_scope_opener(r.kind)) {
@@ -852,6 +853,7 @@ Result<std::vector<ObjectProc>> read_object_procs(std::span<const std::uint8_t> 
                 s.offset_field = static_cast<std::uint32_t>(r.offset + 4 + 4);
                 s.block_path = path;
                 s.plain_scopes = plain;
+                s.inline_site = scopes.innermost_site(s.inlinee);
                 owner.statics.push_back(std::move(s));
             });
             if (!ok) {

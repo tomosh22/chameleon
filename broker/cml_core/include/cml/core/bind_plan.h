@@ -86,6 +86,8 @@ enum class BindSource : std::uint8_t {
     CompilandClosure,    //     ... a lambda's function-local static, by the identity of the closure class (WP-37)
     CompilandProcedure,  //     ... a function-local static, by its (matched) function and its place among the
                          //         function's statics of that name (WP-37, ADR-0042 amended; CML3570 when there are several)
+    CompilandHelper,     //     ... a static of a helper with no procedure of its own, by the record in the procedure that
+                         //         inlined it, proven by the patch (WP-64, R-72)
     CompilandInlineSite,  //     ... a lambda's function-local static recorded in the inline site of its closure's call operator
                           //         in the procedure that inlined it (cl only, WP-66; R-65)
     PdbPublic,           // (3) S_PUB32
@@ -324,6 +326,11 @@ struct InlinedOwnerStatic {
     // WP-60 (R-57, ADR-0047): the inlined helper function (not closure code) whose statics the record may be: one whose own
     // procedure holds a record of that name, or whose statics cannot be read. Empty: WP-51's closure risk.
     std::string helper;
+    // WP-64 (R-72, ADR-0048): the static is the helper's own (`?y@?1??h@@...`), the record lies in `proc`, a caller that inlined
+    // it, and the patch did not prove the helper unchanged. The proof then also needs the patch's version of `proc` to refer to
+    // the static (WP-56's check): only then does its unchanged code show that the record is the object the static stands for.
+    // A static held by several callers is listed once per caller, and every one must be proven.
+    bool inlinee_static = false;
 };
 
 struct BindPlan {
