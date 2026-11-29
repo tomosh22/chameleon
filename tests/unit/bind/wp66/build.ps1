@@ -33,8 +33,10 @@ $sets = @(
      noref = @('n1_r66_other', 'n2_r66_edited') },
   @{ name = 'wp57'; src = @("$bind\wp57\src"); std = 'c++17'; def = @(); cases = @('s12_r54_layout'); noref = @() },
   @{ name = 'wp60'; src = @("$bind\wp60\src", "$here\src\wp60"); std = 'c++17'; def = @();
-     # WP-70 (R-79): e1 with f unchanged (e4), and h's signature changed (e5)
-     cases = @('h1_r57', 'h4_helper_edit', 'h13_external_global', 'e1_helper_static_edit', 'e4_helper_same', 'e5_helper_overload'); noref = @() }
+     # WP-70 (R-79): e1 with f unchanged (e4), h's signature changed (e5); review: a function template switched from ctr<1> to
+     # ctr<2> (e6), and ctr<1> kept with f edited (e7)
+     cases = @('h1_r57', 'h4_helper_edit', 'h13_external_global', 'e1_helper_static_edit', 'e4_helper_same', 'e5_helper_overload',
+               'e6_template_switch', 'e7_template_same'); noref = @() }
 )
 foreach ($s in $sets) {
   $dir = Join-Path $Work $s.name
