@@ -18,13 +18,17 @@
 //             place (one object of the patch under two names: counted as `aliases`), or each has a record of its own at that
 //             address (two records of the old image at one RVA, as identical constants the linker folded: `shared_address`);
 //   scope     no static is paired with a record of another scope unless the plan names the proof that bound it. The record
-//             judged is the one the planner paired: of the compiland's data records at the bound RVA, the one named like the
-//             static (else every record there). It must be function-local exactly when the patch's static is, and lie in the
-//             same function (qualified names, spelling normalised: blanks, anonymous namespaces, cl's scope numbers, lambda
-//             numbers). Where the compiland has no record at the RVA, every other compiland and the global symbols are
-//             searched: a record there is a pairing with another compiland's object (shape other-compiland); a compiland whose
-//             records cannot be read is a violation too (record-lookup-failed), never "no record". Only an RVA without any
-//             record in the whole PDB (a guard the section layout placed) is counted as `scope_no_record`. A static whose
+//             judged is the one the planner paired: of the compiland's data records at the bound RVA, the ones named like the
+//             static when the planner's record is so named, else that record (the only one at the RVA), else every record
+//             there. It must be function-local exactly when the patch's static is, and lie in the same function (qualified
+//             names, spelling normalised: blanks, anonymous namespaces, cl's scope numbers, lambda numbers). Where the
+//             compiland has no record at the RVA, every other compiland and the global records (S_GDATA32 / S_GTHREAD32,
+//             attributed to a compiland by the section contribution at the RVA) are searched: a record of another compiland
+//             is a pairing with another translation unit's object (shape other-compiland). A pairing cannot be judged, and is
+//             the violation record-lookup-failed, only when the plan's own compiland or the compiland whose contribution
+//             holds the RVA cannot be read; another unreadable compiland is counted (`unrelated_unreadable`), as are global
+//             records of the plan's own compiland (`global_own`) and of no contribution (`global_unattributed`). Only an RVA
+//             without any record in the PDB (a guard the section layout placed) is counted as `scope_no_record`. A static whose
 //             decorated name the name reader reads only in part is not judged. Exempt: a static the plan lists for a proof
 //             (inlined_lambda_statics, inlined_owner_statics, lambda_sets, hashed_lambdas, bitmask_guards) or bound by the
 //             closure or the inline-site step (CompilandClosure, CompilandInlineSite);
@@ -42,8 +46,9 @@
 // When the process ends normally it prints:
 //   WP71-BIND inputs=N containers=N opened=N planned=N pairs=N scope_checked=N scope_proven=N scope_no_record=N aliases=N
 //             shared_address=N violations_pairing=N violations_scope=N violations_determinism=N known=N
-//   WP71-KNOWN <item> invariant=<kind> shape=<shape> patch=<static> matched=N   (one line per bind_known_findings.h entry)
-//   WP71-COUNT target=bind <key>=N    (inputs, planned, inputs.<set>, planned.<set> by the containers' labels, known.<item>)
+//   WP71-KNOWN <item> key=<key> invariant=<kind> shape=<shape> patch=<static> matched=N   (one per bind_known_findings.h entry)
+//   WP71-COUNT target=bind <key>=N    (inputs, planned, inputs.<set>, planned.<set> by the containers' labels, known.<key> per
+//                                      entry, violations, and the statistics above)
 //   WP71-EXPECT target=bind result=pass|fail   (with CML_FUZZ_EXPECT, see fuzz_expect.h)
 #include <algorithm>
 #include <cstdio>
@@ -106,6 +111,10 @@ struct Counters {
     unsigned long long scope_no_record = 0;
     unsigned long long aliases = 0;
     unsigned long long shared_address = 0;
+    unsigned long long unrelated_unreadable = 0;  // pairings judged while some compiland they do not reference was unreadable
+    unsigned long long global_own = 0;            // global records at a pairing's RVA that the plan's own compiland contributes
+    unsigned long long global_unattributed = 0;   // global-unattributed: global records at an RVA no contribution holds
+    unsigned long long globals_unreadable = 0;    // the global symbols could not be read
     unsigned long long violations[3] = {0, 0, 0};  // not known (pairing, scope, determinism)
     unsigned long long known = 0;
     unsigned long long matched[std::size(fuzz::bind::kKnownFindings)] = {};
@@ -119,10 +128,14 @@ struct Counters {
         counts["inputs"] = inputs;
         counts["planned"] = planned;
         counts["violations"] = violations[0] + violations[1] + violations[2];
+        counts["unrelated_unreadable"] = unrelated_unreadable;
+        counts["global_own"] = global_own;
+        counts["global_unattributed"] = global_unattributed;
+        counts["globals_unreadable"] = globals_unreadable;
         for (std::size_t i = 0; i < std::size(fuzz::bind::kKnownFindings); ++i) {
             const fuzz::bind::KnownFinding& k = fuzz::bind::kKnownFindings[i];
-            std::fprintf(stderr, "WP71-KNOWN %s invariant=%s shape=%s patch=%s matched=%llu\n", k.item, k.invariant, k.shape, k.patch, matched[i]);
-            counts[std::string("known.") + k.item] += matched[i];
+            std::fprintf(stderr, "WP71-KNOWN %s key=%s invariant=%s shape=%s patch=%s matched=%llu\n", k.item, k.key, k.invariant, k.shape, k.patch, matched[i]);
+            counts[std::string("known.") + k.key] = matched[i];
         }
         fuzz::report("bind", counts);
     }
@@ -217,30 +230,10 @@ struct Subject {
     std::string proc;  // "-" for a record at file scope
 };
 
-// `?x@@3HA`: a decorated static of the global namespace (an identifier, then the empty scope list, then a variable).
-bool global_namespace_static(std::string_view name) {
-    if (name.size() < 4 || name[0] != '?') {
-        return false;
-    }
-    const std::size_t at = name.find('@', 1);
-    return at != std::string_view::npos && at > 1 && name.substr(at, 3) == "@@3";
-}
-
-std::string static_base(const std::string& name);  // below, with the other name helpers
-
+// bind_known_findings.h: every field of an entry is compared exactly (the reproducer's names).
 bool known_matches(const fuzz::bind::KnownFinding& k, Violation kind, const char* shape, const Subject& s) {
-    if (std::string_view(k.invariant) != to_string(kind) || std::string_view(k.shape) != shape || std::string_view(k.source) != s.source) {
-        return false;
-    }
-    const std::string_view patch(k.patch);
-    if (patch == "@global-namespace" ? !global_namespace_static(s.patch) : patch != s.patch) {
-        return false;
-    }
-    const std::string_view record(k.record);
-    if (record == "@same-name" ? s.record.empty() || s.record != static_base(s.patch) : record != s.record) {
-        return false;
-    }
-    return *k.proc == 0 || s.proc == k.proc;
+    return std::string_view(k.invariant) == to_string(kind) && std::string_view(k.shape) == shape && std::string_view(k.source) == s.source &&
+           s.patch == k.patch && s.record == k.record && s.proc == k.proc;
 }
 
 // `shape`: what makes it wrong (bind_known_findings.h lists the shapes); `subject`: what it is about.
@@ -431,6 +424,49 @@ std::string static_base(const std::string& name) {
     return base_identifier(name);
 }
 
+// Which of the records at a pairing's RVA the scope invariant judges: the records named like the static when the planner's record
+// (`mine`, record_of()) is itself so named (clang can record an inlined helper's static under one name in two procedures at one
+// address); `mine` alone when it is the only record there under another name (a guard the layout placed where a renamed record
+// sits); every record when there is no such record.
+std::vector<const pdb::SymbolView*> records_to_judge(const std::vector<const pdb::SymbolView*>& at_rva, const pdb::SymbolView* mine,
+                                                     const std::string& base) {
+    if (mine == nullptr) {
+        return at_rva;
+    }
+    if (base.empty() || last_of(mine->name) != base) {
+        return {mine};
+    }
+    std::vector<const pdb::SymbolView*> out;
+    for (const pdb::SymbolView* v : at_rva) {
+        if (last_of(v->name) == base) {
+            out.push_back(v);
+        }
+    }
+    return out;
+}
+
+// A check of records_to_judge() run once by every replay and fuzzing run: a renamed record that record_of() takes as the only one
+// at the RVA must be judged (review of 9fe0200: it was filtered out by the name, and the violation had no shape).
+void self_check_records_to_judge() {
+    pdb::SymbolView renamed;
+    renamed.name = "renamed";
+    pdb::SymbolView x_in_f;
+    x_in_f.name = "x";
+    pdb::SymbolView x_in_h;
+    x_in_h.name = "x";
+    pdb::SymbolView other;
+    other.name = "other";
+    const std::vector<const pdb::SymbolView*> only_renamed = {&renamed};
+    const std::vector<const pdb::SymbolView*> two_x = {&x_in_f, &other, &x_in_h};
+    const bool ok = records_to_judge(only_renamed, &renamed, "$TSS0") == std::vector<const pdb::SymbolView*>{&renamed} &&
+                    records_to_judge(two_x, &x_in_f, "x") == std::vector<const pdb::SymbolView*>{&x_in_f, &x_in_h} &&
+                    records_to_judge(two_x, nullptr, "x") == two_x && records_to_judge(only_renamed, &renamed, "") == only_renamed;
+    if (!ok) {
+        std::fprintf(stderr, "fuzz_bind: self-check of records_to_judge failed\n");
+        std::abort();
+    }
+}
+
 // bind_known_findings.h: the shape of a scope violation, from the patch's static and the record it was paired with.
 const char* scope_shape(const PatchScope& ps, const pdb::SymbolView& v) {
     const bool local = v.parent_proc != pdb::kNoSymbol;
@@ -592,25 +628,40 @@ void check_pairings(const BindPlan& plan, const pdb::PdbIndex& pdb, bool accepte
         const bool by_proof = proven.count(d.name) != 0 || d.source == BindSource::CompilandClosure || d.source == BindSource::CompilandInlineSite;
         const auto [lo, hi] = records.equal_range(rva);
         if (lo == hi) {
-            // No record of the compiland there: the whole PDB is searched, since a record of another compiland (or one of the
-            // global symbols only) would be a pairing with another translation unit's object.
+            // No record of the compiland there: the whole PDB is searched, since a record of another compiland (or a global
+            // record that another compiland contributes) would be a pairing with another translation unit's object. The
+            // compiland the pairing references is the one whose section contribution holds the RVA; only when that one (or the
+            // plan's own) cannot be read is the pairing unjudgeable. An unrelated unreadable compiland is a statistic.
             read_others();
+            const std::optional<std::uint32_t> owner = pdb.compiland_for_rva(rva);
+            const bool owner_unreadable = owner.has_value() && std::find(unreadable.begin(), unreadable.end(), *owner) != unreadable.end();
+            if (!unreadable.empty() && !owner_unreadable) {
+                ++c.unrelated_unreadable;
+            }
             const auto [olo, ohi] = others.equal_range(rva);
             std::string found;
             const pdb::SymbolView* first = olo != ohi ? olo->second : nullptr;
             for (auto r = olo; r != ohi; ++r) {
                 found += (found.empty() ? "" : ", ") + describe(*r->second) + " of compiland " + std::to_string(r->second->compiland);
             }
+            // Global records (S_GDATA32 / S_GTHREAD32: cml_pdb indexes no other kind of the globals stream) carry no compiland:
+            // attributed by the section contribution at the RVA. One of the plan's own compiland is no other TU's object.
             const std::string base = static_base(d.name);
-            bool global_unreadable = false;
             if (!base.empty()) {
                 const Result<std::vector<pdb::SymbolView>> globals = pdb.find_global_data(base);
                 if (!globals) {
-                    global_unreadable = true;
+                    ++c.globals_unreadable;
                 } else {
                     for (const pdb::SymbolView& g : *globals) {
-                        if (g.rva == rva) {
-                            found += (found.empty() ? "" : ", ") + std::string("global '") + std::string(g.name) + "'";
+                        if (g.rva != rva) {
+                            continue;
+                        }
+                        if (!owner.has_value()) {
+                            ++c.global_unattributed;  // global-unattributed: no contribution holds the RVA
+                        } else if (*owner == plan.compiland_index) {
+                            ++c.global_own;
+                        } else {
+                            found += (found.empty() ? "" : ", ") + std::string("global '") + std::string(g.name) + "' of compiland " + std::to_string(*owner);
                         }
                     }
                 }
@@ -630,11 +681,11 @@ void check_pairings(const BindPlan& plan, const pdb::PdbIndex& pdb, bool accepte
                              ", where its compiland has no record but the PDB has: " + found);
                 continue;
             }
-            if (!unreadable.empty() || global_unreadable) {
+            if (owner_unreadable) {
                 violated(Violation::Scope, "record-lookup-failed", subject_of(d, nullptr),
                          label + " " + verdict + " '" + d.name + "' is paired by " + to_string(d.source) + " with rva " + hex(rva) +
-                             ", which has no record in its compiland, and the records of " + std::to_string(unreadable.size()) + " other compiland(s)" +
-                             (global_unreadable ? " and the global symbols" : "") + " cannot be read to judge it");
+                             ", which has no record in its compiland and lies in the contribution of compiland " + std::to_string(*owner) +
+                             ", whose records cannot be read");
                 continue;
             }
             ++c.scope_no_record;
@@ -648,11 +699,15 @@ void check_pairings(const BindPlan& plan, const pdb::PdbIndex& pdb, bool accepte
         const char* shape = "";
         const pdb::SymbolView* judged = mine;
         const std::string base = static_base(d.name);
-        for (auto r = lo; r != hi && !same; ++r) {
-            const pdb::SymbolView& v = *r->second;
-            if (mine != nullptr && (base.empty() ? &v != mine : last_of(v.name) != base)) {
-                continue;
+        std::vector<const pdb::SymbolView*> at_rva_records;
+        for (auto r = lo; r != hi; ++r) {
+            at_rva_records.push_back(r->second);
+        }
+        for (const pdb::SymbolView* candidate : records_to_judge(at_rva_records, mine, base)) {
+            if (same) {
+                break;
             }
+            const pdb::SymbolView& v = *candidate;
             const bool local = v.parent_proc != pdb::kNoSymbol;
             same = local == ps.local && (!local || normalise_scope(v.parent_name) == normalise_scope(ps.function));
             theirs += (theirs.empty() ? "" : ", ") + describe(v);
@@ -660,6 +715,9 @@ void check_pairings(const BindPlan& plan, const pdb::PdbIndex& pdb, bool accepte
                 shape = scope_shape(ps, v);
                 judged = &v;
             }
+        }
+        if (!same && *shape == 0) {
+            shape = "unjudged";  // no record was compared: a harness error, never expected (bind_known_findings.h)
         }
         if (mode().verbose) {
             std::fprintf(stderr, "WP71-PAIR %s %s by %s rva %s scope=%s: %s\n", label.c_str(), d.name.c_str(), to_string(d.source), hex(rva).c_str(),
@@ -899,6 +957,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     static const bool quiet = [] {
         set_log_sink(&discard_log, nullptr);
         set_log_level(LogLevel::Off);
+        self_check_records_to_judge();
         return true;
     }();
     fuzz::use(quiet ? 1 : 0);

@@ -23,9 +23,10 @@ min inputs.wp66 27
 min planned.wp66 17
 min planned.synthetic 2
 min planned.found 2
-# Known findings (bind_known_findings.h) may match no more often than the unmodified inputs make them: a new case of the same
-# shape fails the replay. The WP that fixes an item lowers its line to 0 (and removes the item).
+# Known findings (bind_known_findings.h), one key per entry: no more often than the unmodified inputs make them (once each). The
+# WP that fixes an item removes its entries and these lines.
 max known.R-76(1) 1
 max known.R-83 1
-max known.R-84 2
+max known.R-84.made 1
+max known.R-84.calls 1
 max violations 0

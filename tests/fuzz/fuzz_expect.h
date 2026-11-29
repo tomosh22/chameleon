@@ -9,11 +9,13 @@
 //
 //   min <key> <n>     the count must be at least n
 //   max <key> <n>     the count must be at most n
+//   (a key the target does not count fails the line)
 //   # ...             a comment
 //
 // and prints `WP71-EXPECT target=<t> result=pass` or `WP71-EXPECT target=<t> result=fail` with one `WP71-EXPECT-FAILED ...` line per
-// unmet line (an unreadable file fails too). The ctest `fuzz.replay.<t>` passes only on the pass line (PASS_REGULAR_EXPRESSION),
-// and so does fuzz.yml's replay step. The files are tests/fuzz/expect/<t>.txt; a WP that changes what the seeds reach (a planner
+// unmet line (an unreadable file fails too). The ctest `fuzz.replay.<t>` runs the target through run_replay.cmake, which also
+// requires exit code 0 (the line is printed from a static destructor, before a sanitizer's exit handler can still fail the
+// process), and fuzz.yml's replay step checks both as well. The files are tests/fuzz/expect/<t>.txt; a WP that changes what the seeds reach (a planner
 // rule that makes a seed refuse, new unit triples) updates them in the same PR, from the WP71-COUNT lines of the replay.
 
 #include <cstdio>
@@ -73,7 +75,14 @@ inline void report(const char* target, const std::map<std::string, unsigned long
             continue;
         }
         const auto it = counts.find(key);
-        const unsigned long long have = it == counts.end() ? 0 : it->second;
+        if (it == counts.end()) {
+            // A key the target does not count: a misspelt or stale line would otherwise pass (a `max`) or fail for the wrong
+            // reason (a `min`).
+            std::fprintf(stderr, "WP71-EXPECT-FAILED target=%s unknown key '%s' in %s\n", target, key.c_str(), path.c_str());
+            pass = false;
+            continue;
+        }
+        const unsigned long long have = it->second;
         if (op == "min" ? have < want : have > want) {
             std::fprintf(stderr, "WP71-EXPECT-FAILED target=%s %s %s %llu: the replay reached %llu\n", target, op.c_str(), key.c_str(), want, have);
             pass = false;

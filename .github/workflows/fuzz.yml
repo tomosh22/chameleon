@@ -219,6 +219,22 @@ jobs:
             $invariants = @(Select-String -Path ci-logs/fuzz.log -Pattern '^WP71-INVARIANT' | Select-Object -First 20 | ForEach-Object { $_.Line })
             "WP-71 pairing findings: $found inputs in the artefact fuzz-findings-${{ matrix.target }}-${{ matrix.config }}`n``````n$($invariants -join "`n")`n``````" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           }
+          # WP-71: known entries this run matched more often than the replay of the unmodified inputs does (tests/fuzz/expect/bind.txt
+          # `max known.<key>`): mutated inputs that reproduce a filed item (its evidence is in findings/known/).
+          if ('${{ matrix.target }}' -eq 'bind') {
+            $baseline = @{}
+            Select-String -Path tests/fuzz/expect/bind.txt -Pattern '^max known\.(\S+) (\d+)$' | ForEach-Object { $baseline[$_.Matches[0].Groups[1].Value] = [long]$_.Matches[0].Groups[2].Value }
+            $above = @()
+            Select-String -Path ci-logs/fuzz.log -Pattern '^WP71-COUNT target=bind known\.(\S+)=(\d+)$' | ForEach-Object {
+              $key = $_.Matches[0].Groups[1].Value
+              $n = [long]$_.Matches[0].Groups[2].Value
+              $base = if ($baseline.ContainsKey($key)) { $baseline[$key] } else { 0 }
+              if ($n -gt $base) { $above += "known.$key matched $n times (replay baseline $base)" }
+            }
+            if ($above.Count -gt 0) {
+              "WP-71 known findings above the replay baseline:`n``````n$($above -join "`n")`n``````" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+            }
+          }
           # WP-71: the bind target must have reached the planner (its WP71-BIND line, with inputs that planned).
           if ($code -eq 0 -and '${{ matrix.target }}' -eq 'bind') {
             $line = Select-String -Path ci-logs/fuzz.log -Pattern '^WP71-BIND inputs=[1-9]\d* containers=[1-9]\d* opened=[1-9]\d* planned=[1-9]\d* ' | Select-Object -Last 1

@@ -176,36 +176,41 @@ foreach(_t IN LISTS CML_FUZZ_TARGETS)
     cml_target_core_style(${_exe})
     set_target_properties(${_exe} PROPERTIES FOLDER "tests/fuzz")
 
-    # The exit code decides: replay_main.cpp returns non-zero for no input at all, libFuzzer for a crash. Under CML_FUZZ the
-    # corpus files are passed one by one (-runs=0 replays them without mutating); an empty corpus is a configure-time error.
+    # The replay's inputs. Under CML_FUZZ the corpus files are passed one by one (-runs=0 replays them without mutating); an
+    # empty corpus is a configure-time error. WP-71: `bind` replays the generated seeds (fuzz.seeds.bind, below) and the
+    # checked-in reproducers.
     if(_t STREQUAL "bind")
-        # WP-71: the generated seeds (fuzz.seeds.bind, below) and the checked-in reproducers.
-        if(CML_FUZZ)
-            add_test(NAME fuzz.replay.${_t} COMMAND ${_exe} -runs=0 "${CML_FUZZ_BIND_SEEDS}" "${CMAKE_CURRENT_SOURCE_DIR}/corpus/${_t}")
-        else()
-            add_test(NAME fuzz.replay.${_t} COMMAND ${_exe} "${CML_FUZZ_BIND_SEEDS}" "${CMAKE_CURRENT_SOURCE_DIR}/corpus/${_t}")
-        endif()
-        set_tests_properties(fuzz.replay.${_t} PROPERTIES FIXTURES_REQUIRED cml_fuzz_bind_seeds)
+        set(_cml_replay_args "${CML_FUZZ_BIND_SEEDS}" "${CMAKE_CURRENT_SOURCE_DIR}/corpus/${_t}")
     elseif(CML_FUZZ)
-        file(GLOB _cml_fuzz_seeds CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/corpus/${_t}/*")
-        if(NOT _cml_fuzz_seeds)
+        file(GLOB _cml_replay_args CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/corpus/${_t}/*")
+        if(NOT _cml_replay_args)
             message(FATAL_ERROR "tests/fuzz/corpus/${_t} has no seed files")
         endif()
-        add_test(NAME fuzz.replay.${_t} COMMAND ${_exe} -runs=0 ${_cml_fuzz_seeds})
     else()
-        add_test(NAME fuzz.replay.${_t} COMMAND ${_exe} "${CMAKE_CURRENT_SOURCE_DIR}/corpus/${_t}")
+        set(_cml_replay_args "${CMAKE_CURRENT_SOURCE_DIR}/corpus/${_t}")
     endif()
-    # TIMEOUT: the slowest replay, `bind` (108 inputs, about 6 plans each), takes 0.3 s in RelWithDebInfo, 1.7 s under GCC's
-    # ThreadSanitizer and 7 s in a Debug ASan build on a 4-core Linux host (WP-71), far inside the limit.
-    set_tests_properties(fuzz.replay.${_t} PROPERTIES TIMEOUT 300)
-    # WP-71: a replay of these targets must also reach what tests/fuzz/expect/<target>.txt says (fuzz_expect.h), so that it cannot
-    # pass while exercising nothing: the test passes on the target's `WP71-EXPECT ... result=pass` line only (a crash prints none).
+    if(CML_FUZZ)
+        list(PREPEND _cml_replay_args -runs=0)
+    endif()
     if(_t STREQUAL "bind" OR _t STREQUAL "toolchain" OR _t STREQUAL "userhooks")
-        set_tests_properties(fuzz.replay.${_t} PROPERTIES
-            ENVIRONMENT "CML_FUZZ_EXPECT=${CMAKE_CURRENT_SOURCE_DIR}/expect/${_t}.txt"
-            PASS_REGULAR_EXPRESSION "WP71-EXPECT target=${_t} result=pass"
-            FAIL_REGULAR_EXPRESSION "WP71-EXPECT target=${_t} result=fail")
+        # WP-71: these replays must also reach what tests/fuzz/expect/<target>.txt says (fuzz_expect.h), so that they cannot pass
+        # while exercising nothing. run_replay.cmake requires both the target's `WP71-EXPECT ... result=pass` line and exit code 0
+        # (the line is printed from a static destructor, before a sanitizer's exit handler can still fail the process; a
+        # PASS_REGULAR_EXPRESSION would ignore the exit code).
+        string(REPLACE ";" "|" _cml_replay_joined "${_cml_replay_args}")
+        add_test(NAME fuzz.replay.${_t}
+                 COMMAND ${CMAKE_COMMAND} "-DEXE=$<TARGET_FILE:${_exe}>" "-DARGS=${_cml_replay_joined}" -DTARGET=${_t}
+                         "-DEXPECT=${CMAKE_CURRENT_SOURCE_DIR}/expect/${_t}.txt" -P "${CMAKE_CURRENT_SOURCE_DIR}/run_replay.cmake")
+    else()
+        # The exit code decides: replay_main.cpp returns non-zero for no input at all, libFuzzer for a crash.
+        add_test(NAME fuzz.replay.${_t} COMMAND ${_exe} ${_cml_replay_args})
     endif()
+    if(_t STREQUAL "bind")
+        set_tests_properties(fuzz.replay.${_t} PROPERTIES FIXTURES_REQUIRED cml_fuzz_bind_seeds)
+    endif()
+    # TIMEOUT: the slowest replay, `bind` (108 inputs, about 6 plans each), takes 0.2 s in RelWithDebInfo, 1.8 s under GCC's
+    # ThreadSanitizer and 6 s in a Debug ASan build on a 4-core Linux host (WP-71), far inside the limit.
+    set_tests_properties(fuzz.replay.${_t} PROPERTIES TIMEOUT 300)
 endforeach()
 
 # WP-71: the user-hook scanner's sources and headers live in the agent's tree.
@@ -223,6 +228,14 @@ endif()
 set_target_properties(cml_fuzz_gen_bind_seeds PROPERTIES FOLDER "tests/fuzz")
 add_test(NAME fuzz.seeds.bind COMMAND cml_fuzz_gen_bind_seeds "${PROJECT_SOURCE_DIR}/tests/unit/bind" "${CML_FUZZ_BIND_SEEDS}")
 set_tests_properties(fuzz.seeds.bind PROPERTIES FIXTURES_SETUP cml_fuzz_bind_seeds TIMEOUT 120)
+
+# WP-71: run_replay.cmake fails a target that prints its pass line and then exits non-zero (as after a sanitizer report): a
+# stand-in that does exactly that must fail the wrapper.
+add_test(NAME fuzz.replay.exit_code_check
+         COMMAND ${CMAKE_COMMAND} "-DEXE=${CMAKE_COMMAND}" "-DARGS=-P|${CMAKE_CURRENT_SOURCE_DIR}/replay_exit_check.cmake" -DTARGET=check
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/run_replay.cmake")
+set_tests_properties(fuzz.replay.exit_code_check PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "run_replay.cmake: [^\n]* exited with '1' \\(expected 0\\)")
 
 # WP-38: the length decoder's sources come from agent/src; with CML_ZYDIS_DIR the target also asks the reference.
 target_include_directories(cml_fuzz_lde PRIVATE "${PROJECT_SOURCE_DIR}/agent/src")
