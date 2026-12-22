@@ -183,14 +183,15 @@ public:
 
     // `tu_compiler`: the S_COMPILE3 version string of the TU's compiland (WP-52: the planner reads which compiler wrote it,
     // "clang version 18.1.3", "Microsoft (R) Optimizing Compiler"; the default names none it knows).
-    explicit SynthWorld(const std::string& tu_compiler = "Test Compiler 19.44", std::uint16_t tu_frontend_major = 19) {
+    // (WP-69: `tu_frontend_minor`, the minor version of its front end.)
+    explicit SynthWorld(const std::string& tu_compiler = "Test Compiler 19.44", std::uint16_t tu_frontend_major = 19, std::uint16_t tu_frontend_minor = 29) {
         spec.sections = {{".text", 0x1000, 0x1000, 0x1000, 0x60000020},
                          {".rdata", 0x800, 0x2000, 0x800, 0x40000040},
                          {".data", 0x800, 0x3000, 0x800, 0xC0000040}};
         tp::Module tu;
         tu.name = "C:\\proj\\obj\\logic.cpp.obj";
         tu.symbols.objname(tu.name);
-        tu.symbols.compile3(1, 0, 0xD0, tu_compiler, tu_frontend_major);
+        tu.symbols.compile3(1, 0, 0xD0, tu_compiler, tu_frontend_major, tu_frontend_minor);
         spec.modules.push_back(std::move(tu));
         tp::Module mn;
         mn.name = "C:\\proj\\obj\\main.cpp.obj";
@@ -210,6 +211,15 @@ public:
     tp::Spec spec;
 
     tp::Module& tu() { return spec.modules[0]; }
+    // WP-69 (review of 9ad84e7, item 2): an S_BUILDINFO for the TU, as clang-cl writes it: an LF_BUILDINFO whose CommandLine
+    // argument is no record (id 0) when `cmd` is empty. `cmd_id`, when not 0, is written as the CommandLine id as it is.
+    void tu_buildinfo(const std::string& cmd = "", std::uint32_t cmd_id = 0) {
+        const std::uint32_t cwd = spec.ipi.string_id("C:\\proj");
+        const std::uint32_t tool = spec.ipi.string_id("C:\\llvm\\bin\\clang-cl.exe");
+        const std::uint32_t src = spec.ipi.string_id("C:\\proj\\src\\logic.cpp");
+        const std::uint32_t c = cmd_id != 0 ? cmd_id : cmd.empty() ? 0 : spec.ipi.string_id(cmd);
+        tu().symbols.buildinfo(spec.ipi.buildinfo({cwd, tool, src, 0, c}));
+    }
     tp::Module& main_obj() { return spec.modules[1]; }
 
     // S_PUB32: code|function flags for functions.

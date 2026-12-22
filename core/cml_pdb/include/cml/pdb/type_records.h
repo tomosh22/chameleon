@@ -210,6 +210,12 @@ struct ProcStatic {
     bool site_known = false;
     std::uint32_t site_depth = 0;
     std::uint32_t site_inlinee = 0;
+    // WP-70 (R-77, R-78). `site_none`: the procedure was read completely and records no inline site at all (site_known is then
+    // false: whether that means "inlined nothing" or "compiled without /Zo" is decided per compiland, by the planner, from
+    // PdbIndex::compiland_inline_sites). `site_nest`: the inlinees (IPI indices) of the sites around the record, outermost
+    // first (site_nest.size() == site_depth, back() == site_inlinee).
+    bool site_none = false;
+    std::vector<std::uint32_t> site_nest;
 };
 
 // A procedure record (S_GPROC32 / S_LPROC32 and their _ID forms) of an object's `.debug$S` section. In an object the

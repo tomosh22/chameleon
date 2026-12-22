@@ -10,8 +10,11 @@
 // builtin/class/pointer kinds and the function scope of function-local statics; anything else makes
 // display_name() return the decorated name unchanged (never a wrong guess).
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 #include <string_view>
 
 namespace cml::core::bind {
@@ -100,6 +103,25 @@ struct LocalScopeKey {
 };
 // Empty when the name is not function-local, or when any part of the scope cannot be read (never a guess).
 std::optional<LocalScopeKey> local_scope_key(std::string_view decorated, bool guard_name_counted);
+
+// WP-69 (R-80; review of 9ad84e7): the chain of functions a function-local static's scope is local to, read by
+// local_scope_key's reader: the static's own function first, then the function its class or scope is local to, and so on.
+// Only the functions of that chain are frames; a closure in a template argument or a parameter type is part of a type. A frame
+// is a closure's call operator (`??R<lambda_...>`: the name back-reference, if any, written out), a closure's call operator
+// template (a generic lambda, `??$?R<arguments><lambda_...>`), or anything else. `rest` is the scope as local_scope_key's
+// `rest` spells it, and `pos` where a frame's decorated name starts in it. The reader also reads what local_scope_key does not:
+// an operator template's name and the template arguments `$E`, `$H`, `$I`, `$J` and `$M`. Empty when the name is not a static
+// of a function, or when any part of the scope cannot be read (never a guess).
+struct LambdaScopeFrame {
+    enum class Kind : std::uint8_t { LambdaOp, GenericLambdaOp, Other };
+    Kind kind = Kind::Other;
+    std::size_t pos = 0;
+};
+struct LambdaScope {
+    std::string rest;
+    std::vector<LambdaScopeFrame> frames;
+};
+std::optional<LambdaScope> lambda_scope(std::string_view decorated);
 
 // WP-56 (R-68): a qualified name with its name back-references written out, read with a back-reference table of its own
 // that starts empty: the name after ".?AV" in a type's unique name (".?AV<lambda_1>@?1???R0?1??f@@YAXXZ@QEBA@XZ@", where

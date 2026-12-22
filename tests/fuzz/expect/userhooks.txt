@@ -1,0 +1,7 @@
+# WP-71: what the replay of tests/fuzz/corpus/userhooks must reach (fuzz_expect.h): PE32+ headers found, hook records read and
+# kept, records selected over all kinds.
+min inputs 6
+min pe 6
+min with_records 5
+min records 22
+min selected 32

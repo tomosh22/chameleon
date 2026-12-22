@@ -69,3 +69,4 @@ add_subdirectory(jump_tables)         # WP-49 (switches: jump tables in the func
 add_subdirectory(cross_module_atomic) # WP-54 (a header edit over an exe and its DLL, the DLL's TU refused)
 add_subdirectory(inlined_owner_o2)    # WP-57 (/O2 /Ob2: an own static next to a std::sort with a lambda)
 add_subdirectory(guard_bits)          # WP-63 (/O2 /Ob2: an inline function keeps `static int n = 0;` and gains a dynamic static)
+add_subdirectory(norecord_o2)         # WP-69 (/O2 /Ob2, /OPT:REF: lambda statics cl records nowhere)

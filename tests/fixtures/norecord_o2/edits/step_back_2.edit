@@ -1,0 +1,11 @@
+--- a/norecord.cpp
++++ b/norecord.cpp
+@@ -17,7 +17,7 @@
+         static int count = 400000;  // constant initialiser: .data, no guard, no initialisation code
+         return count;
+     }();
+-    c += 2;
++    c += 1;
+     ++s_ticks;
+     return c;
+ }

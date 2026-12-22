@@ -13,21 +13,31 @@
 // control one line of every control-protocol shape
 // lde/    function entries as bytes for the hook installer's length decoder (WP-38): cl and clang-cl prologues, entries
 //         that begin with VEX and EVEX instructions, every legacy map, prefixes, and bytes the decoder must refuse
+// bind/   WP-71: a synthetic planner input (a PDB with a function-local and a file-scope static, the object that defines
+//         them) and an object alone; the real seeds of `bind` are written into the build tree by gen_bind_seeds.cpp
+// toolchain/  WP-71: every recorded command of tests/unit/toolchain/command_corpus.h (cl, clang-cl, cc1) with the corpus's
+//         response files, and some of them as compile_commands.json and as a PDB build environment
+// userhooks/  WP-71: modules as they lie in memory with `.cmlhk` sections (records, padding between contributions, two
+//         sections, records the scanner must reject), followed by the bytes that make patch images of them
 //
 // The seeds are small on purpose. Reproducers of bugs fuzzing found are NOT written here: they are added to the corpus by
-// hand next to a description in docs/wp/WP-28.md.
+// hand next to a description in docs/wp/WP-28.md (WP-71: docs/wp/WP-71.md).
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "cml/ipc/messages.h"
 #include "coff/obj_builder.h"
+#include "fuzz/bind_container.h"
 #include "pdb/pdb_builder.h"
 #include "pdb/type_builder.h"
 #include "pe/pe_builder.h"
+#include "toolchain/command_corpus.h"
 
 namespace fs = std::filesystem;
 
@@ -584,6 +594,208 @@ void lde_seeds(const fs::path& dir) {
     write_seed(dir, "one_byte.bin", B{0xC5});
 }
 
+// ---- WP-71: bind -------------------------------------------------------------------------------------------------------
+
+void bind_seeds(const fs::path& dir) {
+    using namespace cml::testpdb;
+    // The old module: `int f() { static int x; ... }` and `namespace { int s; }`, compiland logic.old.obj.
+    Spec spec;
+    spec.block_size = 512;
+    spec.sections = {{".text", 0x1000, 0x1000, 0x1000, 0x60000020}, {".bss", 0x100, 0x3000, 0, 0xC0000080}};
+    Module m;
+    m.name = "C:\\proj\\obj\\logic.old.obj";
+    m.symbols.objname(m.name);
+    m.symbols.proc(0x1110, "f", 1, 0x10, 0x20);
+    m.symbols.data(0x110C, "x", 2, 0x8);
+    m.symbols.end();
+    m.symbols.data(0x110C, "`anonymous namespace'::s", 2, 0x0);
+    spec.modules.push_back(std::move(m));
+    spec.symrec.pub32("?f@@YAHXZ", 2, 1, 0x10);
+    const Bytes pdb = build(spec);
+
+    ObjSpec o;
+    SectionSpec text;
+    text.name = ".text$mn";
+    text.characteristics = kTextChars;
+    text.data = Bytes{0x8B, 0x05, 0, 0, 0, 0, 0x03, 0x05, 0, 0, 0, 0, 0xC3};
+    text.relocs = {{2, 2, 4}, {8, 3, 4}};  // REL32 to x, to s
+    o.sections.push_back(text);
+    SectionSpec bss;
+    bss.name = ".bss";
+    bss.characteristics = 0x80u | 0x40000000u | 0x80000000u;
+    bss.bss_size = 16;
+    o.sections.push_back(bss);
+    o.symbols.push_back(sym("?f@@YAHXZ", 1, 0, 2, 0x20));
+    o.symbols.push_back(sym(".bss", 2, 0, 3));
+    o.symbols.push_back(sym("?x@?1??f@@YAHXZ@4HA", 2, 8, 3));
+    o.symbols.push_back(sym("?s@?A0x1234abcd@@3HA", 2, 0, 3));
+    const Bytes obj = build_object(o).bytes;
+    namespace fb = cml::fuzz::bind;
+    write_seed(dir, "synthetic_statics.bin", fb::make_container(fb::kFlagProveOwners, pdb, obj, {}, "logic.old.obj", "synthetic/statics"));
+    write_seed(dir, "synthetic_statics_trace.bin", fb::make_container(fb::kFlagProveOwners | fb::kFlagTrace, pdb, obj, {}, "logic.old.obj", "synthetic/statics_trace"));
+    write_seed(dir, "object_only.bin", obj);
+}
+
+// ---- WP-71: toolchain --------------------------------------------------------------------------------------------------
+
+using cml_corpus::Case;
+using cml_corpus::Kind;
+constexpr Case kCases[] = {
+#include "toolchain/command_corpus_cases.inc"
+#include "toolchain/command_corpus_ci.inc"
+};
+
+std::string json_string(std::string_view s) {
+    std::string out = "\"";
+    for (const char c : s) {
+        if (c == '"' || c == '\\') out += '\\';
+        out += c;
+    }
+    return out + "\"";
+}
+
+std::string toolchain_input(char what, const Case& c, std::string_view command) {
+    std::string out;
+    out += what;
+    out += c.pch_mode == 3 ? '3' : '1';
+    for (const std::string_view f : {std::string_view(c.compiler), std::string_view(c.cwd), std::string_view(c.source), command}) {
+        out += '\0';
+        out += f;
+    }
+    if (command.find('@') != std::string_view::npos) {
+        for (const cml_corpus::VirtualFile& v : cml_corpus::kResponseFiles) {
+            out += '\0';
+            out += v.path;
+            out += '\n';
+            out += v.text;
+        }
+    }
+    return out;
+}
+
+void toolchain_seeds(const fs::path& dir) {
+    for (const Case& c : kCases) {
+        const std::string compiler = c.compiler;
+        const std::string command = c.command;
+        char what = 'c';
+        if (command.rfind("-cc1", 0) == 0 || command.rfind("\"-cc1\"", 0) == 0) {
+            what = '1';
+        } else if (compiler.find("clang-cl") != std::string::npos) {
+            what = 'k';
+        }
+        write_text(dir, std::string(c.id) + ".txt", toolchain_input(what, c, command));
+    }
+    // compile_commands.json (a "command" entry and an "arguments" entry) and a build environment, for a few cases.
+    for (std::size_t i = 0; i < 6; ++i) {
+        const Case& c = kCases[i * 7 % std::size(kCases)];
+        const std::string program = std::string(c.compiler).find(' ') != std::string::npos ? "\"" + std::string(c.compiler) + "\"" : std::string(c.compiler);
+        const std::string json = "[{\"directory\": " + json_string(c.cwd) + ", \"file\": " + json_string(c.source) +
+                                 ", \"command\": " + json_string(program + " " + c.command) + "},\n {\"directory\": " + json_string(c.cwd) +
+                                 ", \"file\": \"other.cpp\", \"arguments\": [" + json_string(c.compiler) +
+                                 ", \"/c\", \"/Zi\", \"other.cpp\"], \"output\": \"other.obj\"}]";
+        write_text(dir, std::string("json_") + c.id + ".txt", toolchain_input('j', c, json));
+        write_text(dir, std::string("env_") + c.id + ".txt", toolchain_input('e', c, c.command));
+    }
+}
+
+// ---- WP-71: userhooks --------------------------------------------------------------------------------------------------
+
+void poke16(Bytes& b, std::size_t at, std::uint16_t v) {
+    b[at] = static_cast<std::uint8_t>(v);
+    b[at + 1] = static_cast<std::uint8_t>(v >> 8);
+}
+void poke32(Bytes& b, std::size_t at, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) b[at + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(v >> (8 * i));
+}
+void poke64(Bytes& b, std::size_t at, std::uint64_t v) {
+    for (int i = 0; i < 8; ++i) b[at + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(v >> (8 * i));
+}
+
+struct HookRecord {
+    std::uint32_t kind;
+    std::uint64_t fn;   // RVA (0 writes a null pointer)
+    std::uint64_t key;  // RVA of the key string (0 writes a null pointer)
+    std::size_t gap;    // bytes of padding before the record
+};
+
+// A module as it lies in memory at 0x140000000: headers, .text at 0x1000, one or two .cmlhk sections at 0x2000 (and 0x2800),
+// the keys at 0x3000 (0x80 apart), then `tail` (the bytes from which fuzz_userhooks makes patch images).
+Bytes hook_module(const std::vector<HookRecord>& records, bool two_sections, const std::vector<std::string>& keys, const Bytes& tail) {
+    constexpr std::uint64_t base = 0x140000000ull;
+    Bytes b(0x4000, 0);
+    b[0] = 'M';
+    b[1] = 'Z';
+    poke32(b, 0x3C, 0x80);
+    b[0x80] = 'P';
+    b[0x81] = 'E';
+    poke16(b, 0x84, 0x8664);
+    poke16(b, 0x86, static_cast<std::uint16_t>(two_sections ? 3 : 2));
+    poke16(b, 0x94, 0xF0);   // SizeOfOptionalHeader
+    poke16(b, 0x98, 0x20B);  // PE32+
+    std::size_t table = 0x98 + 0xF0;
+    const auto section = [&](const char* name, std::uint32_t rva, std::uint32_t size) {
+        std::memcpy(b.data() + table, name, std::strlen(name));
+        poke32(b, table + 8, size);
+        poke32(b, table + 12, rva);
+        table += 40;
+    };
+    section(".text", 0x1000, 0x100);
+    std::size_t at = 0x2000;
+    std::size_t first_end = 0;
+    const std::size_t half = two_sections ? records.size() / 2 : records.size();
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        if (two_sections && i == half) {
+            first_end = at;
+            at = 0x2800;
+        }
+        at += records[i].gap;
+        poke32(b, at, 0x4B484D43u);
+        poke32(b, at + 4, records[i].kind);
+        poke64(b, at + 8, records[i].fn == 0 ? 0 : base + records[i].fn);
+        poke64(b, at + 16, records[i].key == 0 ? 0 : base + records[i].key);
+        at += 24;
+    }
+    section(".cmlhk", 0x2000, static_cast<std::uint32_t>((two_sections ? first_end : at) - 0x2000));
+    if (two_sections) {
+        section(".cmlhk", 0x2800, static_cast<std::uint32_t>(at - 0x2800));
+    }
+    std::size_t k = 0x3000;
+    for (const std::string& key : keys) {
+        std::memcpy(b.data() + k, key.data(), key.size());
+        k += 0x80;
+    }
+    b.insert(b.end(), tail.begin(), tail.end());
+    return b;
+}
+
+void userhooks_seeds(const fs::path& dir) {
+    const std::vector<std::string> keys = {"C:\\proj\\src\\game.cpp|OnPrePatch", "..\\src\\Game.cpp|OnPostPatch", "game.cpp|OnCompileStart",
+                                           "D:/a/src/ui.cpp|[](){}", "ui.cpp|OnError", "noFile"};
+    const auto key = [](std::size_t i) { return 0x3000 + 0x80 * static_cast<std::uint64_t>(i); };
+    // fuzz_userhooks reads its last 16 bytes: 3 patch images, each {flags, record mask (2 bytes)}.
+    const Bytes patches = {3, 0x00, 0x3F, 0x00, 0x08, 0x05, 0x00, 0x10, 0x3F, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00};
+    std::vector<HookRecord> six;
+    for (std::uint32_t i = 0; i < 6; ++i) {
+        six.push_back(HookRecord{1 + i, 0x1000 + 0x10 * static_cast<std::uint64_t>(i), key(i), 0});
+    }
+    write_seed(dir, "six_kinds.bin", hook_module(six, false, keys, patches));
+    std::vector<HookRecord> padded = six;
+    padded[2].gap = 8;
+    padded[4].gap = 16;
+    write_seed(dir, "padded.bin", hook_module(padded, false, keys, patches));
+    write_seed(dir, "two_sections.bin", hook_module(six, true, keys, patches));
+    // Rejected: an unknown kind, a function outside the image, a key outside, a null key.
+    const std::vector<HookRecord> bad = {{9, 0x1000, key(0), 0}, {1, 0x9000000, key(0), 0}, {2, 0x1000, 0x9000000, 0}, {3, 0x1010, 0, 0},
+                                         {2, 0x1020, key(1), 0}};
+    write_seed(dir, "rejected.bin", hook_module(bad, false, keys, {}));
+    // The same identity twice (a header's hook in two objects), and a key that runs to the end of the image.
+    const std::vector<HookRecord> same = {{2, 0x1000, key(1), 0}, {2, 0x1010, key(1), 0}, {1, 0x1020, key(0), 8}, {4, 0x1030, 0x3FC0, 0}};
+    Bytes unterminated = hook_module(same, false, keys, {});
+    std::memset(unterminated.data() + 0x3FC0, 'k', 0x40);
+    write_seed(dir, "same_identity.bin", unterminated);
+    write_seed(dir, "headers_only.bin", truncated(hook_module(six, false, keys, {}), 0x200));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -598,5 +810,8 @@ int main(int argc, char** argv) {
     ipc_seeds(root / "ipc");
     control_seeds(root / "control");
     lde_seeds(root / "lde");
+    bind_seeds(root / "bind");
+    toolchain_seeds(root / "toolchain");
+    userhooks_seeds(root / "userhooks");
     return 0;
 }

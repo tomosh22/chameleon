@@ -32,6 +32,7 @@ cml_add_unit_test(bind
         test_guard_code.cpp  # WP-63: which statics an inline function's external guard guards, read from the code (R-69; wp63/)
         test_kept_helpers.cpp  # WP-64: a kept, inlined helper's static keeps the running object, or is refused (R-72; wp64/)
         test_cl_inline_sites.cpp  # WP-66: under cl a record's place among the inline sites proves whose static it is (R-65; wp66/)
+        test_cl_norecord.cpp  # WP-69: under cl a lambda's static recorded nowhere is refused, never reset (R-80; wp69/)
     LIBS cml_core)
 target_compile_definitions(cml_test_bind PRIVATE "CML_BIND_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/golden\""
                                                "CML_BIND_WP53_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/wp53\""
@@ -42,7 +43,9 @@ target_compile_definitions(cml_test_bind PRIVATE "CML_BIND_GOLDEN_DIR=\"${CMAKE_
                                                "CML_BIND_WP63_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/wp63\""
                                                "CML_BIND_WP64_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/wp64\""
                                                "CML_BIND_WP66_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/wp66\""
-                                               "CML_BIND_WP66_WORK=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+                                               "CML_BIND_WP66_WORK=\"${CMAKE_CURRENT_BINARY_DIR}\""
+                                               "CML_BIND_WP69_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/wp69\""
+                                               "CML_BIND_WP69_WORK=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 if(NOT MSVC)
     target_link_libraries(cml_test_bind PRIVATE Threads::Threads)
 endif()
