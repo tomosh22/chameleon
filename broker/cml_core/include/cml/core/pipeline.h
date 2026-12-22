@@ -74,6 +74,7 @@ struct ReloadOptions {
     // WP-20 (crash -> patch -> continue): the agent holds a thread that faulted in an enabled module only while a control
     // client listens for `exception` events AND crash_handler is on.
     bool crash_handler = true;
+    bool accept_layout_changes = false;        // WP-72: CML3103 and CML3105 are warnings (the program converts its objects itself)
     bool break_with_debugger = false;          // also hold the fault when a debugger is attached to the application
     // WP-50 (R-47): read the module file the reload compares function bodies with as soon as the module's index is ready, in the
     // background, instead of in the first reload's plan stage (the copy is kept for the module's state either way).

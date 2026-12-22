@@ -1801,6 +1801,9 @@ Result<Value> ReloadService::set_option(const Value& args) {
     if (name == "narrow_hooks") {
         previous = Value::boolean(o.narrow_hooks);
         error = want_bool(&o.narrow_hooks);
+    } else if (name == "accept_layout_changes") {  // WP-72
+        previous = Value::boolean(o.accept_layout_changes);
+        error = want_bool(&o.accept_layout_changes);
     } else if (name == "release_pdb_after_reload") {
         previous = Value::boolean(o.release_pdb_after_reload);
         error = want_bool(&o.release_pdb_after_reload);
@@ -1884,7 +1887,7 @@ Result<Value> ReloadService::set_option(const Value& args) {
         }
     } else {
         return bad_request("unknown option '" + name +
-                           "'; options: narrow_hooks, release_pdb_after_reload, track_system_headers, prefetch_module_image, cache_include_scan, max_parallel_compiles, "
+                           "'; options: narrow_hooks, accept_layout_changes, release_pdb_after_reload, track_system_headers, prefetch_module_image, cache_include_scan, max_parallel_compiles, "
                            "max_affected_compilands, agent_timeout_ms, "
                            "hooks_timeout_ms, reserve_block_mb, reserve_blocks, max_load_attempts, linker, linker_path, compile_on_save, crash_handler, break_with_debugger, log_level");
     }

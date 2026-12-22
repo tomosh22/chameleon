@@ -18,6 +18,7 @@
 #include <set>
 #include <thread>
 
+#include "../pdb/type_builder.h"
 #include "../bind/synth.h"
 #include "../bind/worlds.h"
 #include "../pdb/test_util.h"
@@ -80,7 +81,7 @@ public:
 // Object bytes of the patched TU: compute_value (hooked), reading g_tick and calling fixture_note (both bound to
 // the old image), optionally calling `callee` (a symbol the registry may know).
 // `const_fill` >= 0 also defines `g_const` (8 bytes of that value), data the old image owns (Rig(..., const_symbol = true)).
-std::vector<std::byte> make_object(const std::string& callee = {}, bool define_helper = false, const std::string& unknown_symbol = {}, int const_fill = -1) {
+std::vector<std::byte> make_object(const std::string& callee = {}, bool define_helper = false, const std::string& unknown_symbol = {}, int const_fill = -1, int rec_size = 0) {
     SynthObj o;
     auto f = o.function("?compute_value@@YAHXZ", true, 32);
     const std::uint32_t tick = o.undefined("?g_tick@@3HA");
@@ -104,6 +105,11 @@ std::vector<std::byte> make_object(const std::string& callee = {}, bool define_h
         for (std::byte& b : o.model().sections[sec - 1].data) {
             b = static_cast<std::byte>(const_fill);
         }
+    }
+    if (rec_size != 0) {  // WP-72: the object's debug information defines `struct Rec` of this size, without members
+        const std::uint8_t t[] = {4, 0, 0, 0, 26, 0, 0x05, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, static_cast<std::uint8_t>(rec_size), 0, 'R', 'e', 'c', 0, 0xF2, 0xF1};
+        const std::uint32_t sec = o.section(".debug$T", 0x42100040u, sizeof t);
+        std::transform(std::begin(t), std::end(t), o.model().sections[sec - 1].data.begin(), [](std::uint8_t v) { return static_cast<std::byte>(v); });
     }
     Built b = o.build();
     return std::vector<std::byte>(b.owned->bytes.begin(), b.owned->bytes.end());
@@ -203,6 +209,7 @@ struct Rig {
         if (const_symbol) {
             w.pub_data("?g_const@@3HB", 0x30, SynthWorld::kRdataSec);  // WP-25: data of the old image (RVA 0x2030, in the synthetic PE's .rdata)
         }
+        w.spec.tpi.record(testpdb::kLfPointer, testpdb::lf_pointer(testpdb::kTInt));  // WP-72: a PDB of a real program always has types
         w.spec.guid = kGuid;
         w.spec.age = 5;
         const std::string pdb = dir.file("app.pdb");
@@ -1045,6 +1052,41 @@ TEST_CASE("revert last, then last again, then nothing: LIFO, and CML5850 when no
     REQUIRE_FALSE(third.has_value());
     CHECK(third.error().id() == "CML5850");
     CHECK(rig.seen<ipc::InstallHooks>().size() == 4);  // two applied + two reverted; the refused third sent nothing
+}
+
+TEST_CASE("WP-72: a changed layout refuses the reload, accept_layout_changes warns instead, and a revert brings the old layout back") {
+    QuietLogs quiet;
+    Rig rig;
+    rig.enable();
+    rig.object = make_object({}, false, {}, -1, 4);  // Rec is new to the program: remembered
+    rig.changed();
+    Result<Value> first = rig.reload();
+    REQUIRE_MESSAGE(first.has_value(), first.error().format());
+    REQUIRE(rig.module->patched_types.types.count("Rec") == 1);
+    CHECK(rig.module->patched_types.types.at("Rec").size == 4);
+
+    rig.object = make_object({}, false, {}, -1, 8);
+    rig.changed();
+    Result<Value> refused = rig.reload();
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().id() == "CML3103");
+    CHECK(refused.error().message.find("'Rec': 4 -> 8 bytes") != std::string::npos);
+    CHECK(rig.module->generation == 1);
+    CHECK(rig.seen<ipc::LoadPatch>().size() == 1);  // nothing went to the process
+    CHECK(rig.module->patched_types.types.at("Rec").size == 4);
+
+    rig.option("accept_layout_changes", Value::boolean(true));
+    rig.option("narrow_hooks", Value::boolean(false));  // the code is the same; this test wants the patch
+    rig.changed();
+    Result<Value> accepted = rig.reload();
+    REQUIRE_MESSAGE(accepted.has_value(), accepted.error().format());
+    CHECK(rig.module->generation == 2);
+    CHECK(rig.module->patched_types.types.at("Rec").size == 8);
+
+    REQUIRE(revert_with(rig, "last").has_value());
+    CHECK(rig.module->patched_types.types.at("Rec").size == 4);
+    REQUIRE(revert_with(rig, "all").has_value());
+    CHECK(rig.module->patched_types.empty());
 }
 
 TEST_CASE("revert: the reload that follows recompiles the files again (the source baseline went back)") {

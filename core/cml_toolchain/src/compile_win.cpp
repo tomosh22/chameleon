@@ -93,6 +93,7 @@ Result<void> compile_tu(const CompileRequest& request, CompileOutcome& outcome) 
 
     // ---- private compiler PDB (PchDebugMode::KeepZiPrivatePdb) -----------------------------------
     if (!rw->pdb_copy_from.empty()) {
+        outcome.compiler_pdb_source = rw->pdb_copy_from;  // WP-72
         std::error_code ec;
         fs::copy_file(detail::to_path(rw->pdb_copy_from), detail::to_path(rw->pdb_copy_to), fs::copy_options::overwrite_existing, ec);
         if (ec) {

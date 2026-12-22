@@ -872,6 +872,7 @@ private:
         std::vector<AppliedHook> hook_table;  // old entry -> new entry, index-aligned with `hooks`
         std::vector<std::pair<std::uint64_t, std::shared_ptr<const CodeImage>>> code;  // WP-25 records, by patch address
         std::vector<std::pair<std::string, SymbolAddress>> symbols;  // new functions and globals: the registry entries
+        PatchedTypes introduced_types;       // WP-72: classes and variables the module's PDB does not know
         std::vector<Diag> layout_warnings;    // new functions / globals without an address (published when applied)
         // apply
         bool mapped = false;             // LoadPatch succeeded (the slice stays used, also after an unload)
@@ -1105,6 +1106,29 @@ private:
         }
         for (const Diag& w : plan.warnings) {
             warn(report, "plan", w);
+        }
+        // WP-72 (ADR-0051): does the new code fit the objects and variables the program has?
+        {
+            TypeLayoutInput li;
+            li.object = &s.object->object;
+            li.object_name = in.object_name;
+            li.module_pdb = &pdb;
+            li.plan = &plan;
+            li.compiler_pdb_source = u.outcome.compiler_pdb_source;
+            {
+                std::lock_guard<std::mutex> lock(module_.mutex);
+                li.patched = module_.patched_types;
+            }
+            TypeLayoutCheck layouts = check_type_layouts(li);
+            if (!layouts.changes.empty() && !options_.accept_layout_changes) {
+                return first_failure("plan", layouts.changes, layouts.changes.front());
+            }
+            for (const std::vector<Diag>* list : {&layouts.changes, &layouts.warnings}) {
+                for (const Diag& w : *list) {
+                    warn(report, "plan", w);
+                }
+            }
+            s.introduced_types = std::move(layouts.introduced);
         }
         const Clock::time_point plan_proved = Clock::now();
         // WP-36 evidence: image-relative references to old data in this object, and how many were proved displacements.
@@ -1874,6 +1898,7 @@ private:
             ++module_.generation;
             report.generation = module_.generation;
             ++report.patches;
+            applied.types = module_.patched_types.add(s.introduced_types);  // WP-72
         }
         for (const auto& c : s.code) {
             module_.record_code(c.first, c.second);  // WP-25; takes the module lock itself

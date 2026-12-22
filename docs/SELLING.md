@@ -23,6 +23,8 @@ What has to happen once, for every release, and for every customer. This file is
 6. **Publish the extensions** under your own publisher accounts, if you want them in the marketplaces: `integrations/vscode/package.json` and
    `integrations/vs/src/Chameleon.Vsix/source.extension.vsixmanifest` name the publisher `chameleon`. They are also in the package as `.vsix` files.
 7. Check that nobody else has a trademark on the name in your field.
+8. **Finish the product page:** `site/index.html` is a draft (one file, no scripts, any web host will do). What only you can fill in is marked with
+   `class="todo"`: price, checkout, download link, company, contact. Its claims were checked against the code and `docs/KNOWN_LIMITATIONS.md`; check them again when either changes.
 
 ### Signing secrets (one of the two)
 

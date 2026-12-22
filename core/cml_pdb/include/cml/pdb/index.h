@@ -227,6 +227,10 @@ public:
     // on the size: unknown; the first call that needs one walks the
     // TPI once and keeps a map of the definitions' sizes). nullopt when the size cannot be known.
     std::optional<std::uint64_t> type_size(std::uint32_t index) const;
+    // WP-72: the definitions (not forward references) of the class, struct or union with this exact unique name, or with this name for
+    // a compiler that writes no unique names (C under clang-cl). Several when translation units disagree on the type. The first
+    // call walks the TPI once and keeps a small table. CML1430 when the stream cannot be read.
+    Result<std::vector<std::uint32_t>> udt_definitions(std::string_view unique_or_name) const;
 
     // ---- Loading control -----------------------------------------------------------------
     Result<void> load_publics() const;

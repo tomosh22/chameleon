@@ -818,6 +818,7 @@ packages in parallel. WP-32 depends on the other three and merges last.
 | CML5990–5993 | WP-30 VS Code extension (client-side failures: no broker, pipe lost, unsupported broker) |
 | CML5994–5997 | WP-31 Visual Studio extension (same, plus re-attach failures) |
 | CML5987–5989, CML5998–5999 | Licensing (WP-32, ADR-0050) |
+| CML3103, CML3105–3106 | Layout comparison (WP-72, ADR-0051) |
 
 **Directories.** WP-29: `integrations/cmake/`, `cmake/` install and export rules, the top-level `CMakeLists.txt`
 (`project(... VERSION)`, install and export), and `tests/fixtures/CmlFixture.cmake`. WP-30: `integrations/vscode/`. WP-31:
@@ -1917,3 +1918,49 @@ developers, often behind firewalls or on machines without a network; the broker 
 a new key pair and a new release that carries both public keys. A leaked one means the same, with the old key dropped and customers' keys reissued.
 Ids: CML5987 (ends soon), CML5988 (not a key), CML5989 (cannot store it), CML5998 (refused), CML5999 (check failed). This
 replaces the statement in ADR-0038's WP-32 that a refusal ends the broker with exit code 1.
+
+---
+
+## ADR-0051 Layout changes are refused, by comparing types (WP-72, R-87)
+
+**Date:** 2026-12-22 · **Status:** Accepted
+
+**Context.** The planner pairs old and new by name. An edit that adds a member to a class, adds a virtual function or makes a global array
+longer produced a plan without a complaint, and the new code then ran on objects of the old shape: reads and writes past their end. The plan (§1)
+promised CML3103 for this; WP-07 and WP-18 deferred it because nothing could read type records then. WP-37, WP-46 and WP-66 have
+added those readers since.
+
+**Decision.**
+- After the bind plan and its proofs, `check_type_layouts` compares every class, struct and union **defined in the patch object** with the
+  definitions of the same exact unique name in the module's PDB. When translation units disagree on a type, any equal definition is enough. Compared: size, bases, data
+  members by name (offset, type), virtual functions the class introduces, and the length of its virtual function table (a base class may be defined elsewhere).
+- Every variable that keeps its old storage has its recorded type compared as well (CML3105).
+- **Types are compared as storage:** `const`, and an integer or enum of the same size, are no difference. A member that has only another name is none either.
+- **Refused, not warned.** The failure is memory corruption at some later time in code the user did not touch; a warning that scrolls past is not enough. The
+  way out for programs that convert their objects is an option of the session, `accept_layout_changes`.
+- The advice is a real build and start. Hot-restart starts the *old* build and then patches it, so its globals are of the old layout too.
+- What a patch introduces is remembered per module (`PatchedTypes`), compared with the next patch, and taken back by a revert.
+- **Never a guess:** no verdict on lambdas and unnamed types (their names count), on types the PDB only declares, or on records that cannot be read. With `/Zi` and a precompiled header the
+  object's types are in a copy of the target's compiler PDB, so only the types this compile appended are judged.
+
+**Consequences.** Adding a member to a struct that has no live object is refused as well; that cannot be seen from outside. The check costs
+0.6 s for a file with 20,000 classes and 20,000 variables in an unoptimised build, and is not measurable for usual files.
+
+---
+
+## ADR-0052 How the product is packaged, installed and signed (R-31, R-33, R-34)
+
+**Date:** 2026-12-22 · **Status:** Accepted
+
+**Decision.**
+- **One tree, two forms.** `tools/package/package.ps1` builds the tree once; the ZIP and the installer hold the same files. Whoever may not run installers can unpack.
+- **NSIS, for the current user, without administrator rights.** Developers often have none, and nothing Chameleon does needs them. NSIS is free, scriptable and preinstalled on
+  the CI image. Rejected: MSI/WiX (its strength, central deployment, is for a later enterprise request) and MSIX (its container
+  does not fit a program that starts other people's processes and loads a DLL into them).
+- **Everything that Windows loads is signed** and time-stamped: programs, DLLs, the uninstaller inside the installer, and the installer. `sign.ps1` takes a certificate file, a
+  thumbprint or Azure Artifact Signing. The secrets are taken out of the environment at the start and given to the signing tool only, so no compiler or build script sees them.
+- **A release cannot be half done.** `-Strict` fails without a licence public key; `-RequireSigned` fails without a certificate; the release workflow
+  makes a *draft* release that a person publishes.
+- **CI proves the package, not the build tree:** `package.yml` unpacks the ZIP into another directory, reloads with it, installs, uses and uninstalls it, with a key pair and
+  a self-signed certificate that exist only for that run.
+- **Crash dumps stay on the machine.** The broker and the application write a dump into the user's own folder and say where; sending it is the user's decision.

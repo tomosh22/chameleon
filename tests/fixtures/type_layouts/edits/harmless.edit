@@ -1,0 +1,27 @@
+--- a/logic.h
++++ b/logic.h
+@@ -3,7 +3,8 @@
+ // The program makes one Player on the heap and keeps it. main.cpp and logic.cpp both include this file.
+ struct Player {
+     int score;
+-    int lives;
++    int tries;  // was: lives
++    int twice() const { return tries * 2; }
+ };
+ 
+ const Player* advance();  // one more point for the one player
+--- a/logic.cpp
++++ b/logic.cpp
+@@ -14,10 +14,10 @@
+ 
+ int lives_of(const Player* player)
+ {
+-    return player->lives;
++    return player->twice() / 2;
+ }
+ 
+ int mark()
+ {
+-    return 2;
++    return 3;
+ }

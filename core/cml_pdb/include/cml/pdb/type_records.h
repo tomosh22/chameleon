@@ -106,6 +106,37 @@ std::optional<std::uint64_t> udt_definition_size(const TypeRecord& record);
 std::optional<std::uint64_t> type_size_of(const TypeSource& types, std::uint32_t index,
                                           const std::function<std::optional<std::uint64_t>(const std::string& unique)>& forward);
 
+// ---- WP-72: did an edit change what an existing object looks like? ----
+
+// A type as far as the bytes of an object go: canonical_type without const and volatile, an integer or enum as its size ("i4").
+// nullopt when a record it needs cannot be read (a type of a precompiled header, for example).
+std::optional<std::string> storage_type(const TypeSource& types, std::uint32_t type_index);
+
+struct UdtField {
+    enum class Kind : std::uint8_t { Base, VirtualBase, VtablePointer, Member, VirtualFunction, Override };
+    Kind kind = Kind::Member;
+    std::string name;
+    std::uint64_t offset = 0;  // VirtualFunction: its place in the table (only functions the class introduces); Override: 0
+    std::string type;          // storage_type; empty: could not be read, compares equal to anything
+};
+struct UdtShape {
+    std::string name;  // as the compiler displays it: "ns::Player"
+    std::uint64_t size = 0;
+    std::uint32_t slots = 0;  // entries of its virtual function table, inherited ones included (the base may be defined elsewhere); 0: none, or not recorded
+    std::vector<UdtField> fields;
+    bool complete = false;  // false: the field list could not be read, only the size counts
+};
+// The shape of a class, struct or union definition; nullopt for a forward reference or any other record.
+std::optional<UdtShape> udt_shape(const TypeSource& types, std::uint32_t index);
+
+struct ShapeDifference {
+    std::string layout;        // why objects of the old shape are not objects of the new one, for people; empty: they are
+    bool own = false;          // the class itself was edited (a member came, went or changed), not only moved by another type
+    std::string new_override;  // layout empty: a virtual function this class did not override before (objects keep the old table)
+};
+// A member that was only renamed is no difference; one that changed places with another is.
+ShapeDifference compare_shapes(const UdtShape& before, const UdtShape& after);
+
 // ---- objects ---------------------------------------------------------------------------------------------------------
 
 // What LF_TYPESERVER2 says: the compiler PDB that holds the object's types.
@@ -173,6 +204,8 @@ public:
     // GUID and age of the PDB info stream (what LF_TYPESERVER2 records).
     const PdbId& id() const noexcept;
     const std::string& path() const noexcept;
+    // One past the last type index (WP-72: what a later compile appends to a copy of this file starts here).
+    std::uint32_t type_end() const noexcept;
 
     struct Impl;
 
@@ -264,6 +297,14 @@ Result<void> read_c13_inlinees(std::span<const std::uint8_t> subsections, C13Inl
 // for it, entries naming different files, more than one checksum subsection, an entry outside the checksum subsection, or any
 // of its files recorded without a checksum (kind 0).
 std::optional<std::vector<FileChecksum>> inlinee_files(const C13Inlinees& c13, std::uint32_t inlinee);
+
+// WP-72: every named variable of a `.debug$S` section (S_LDATA32 / S_GDATA32 and the thread-local forms), file scope and function-local.
+struct ObjectVariable {
+    std::string name;
+    std::uint32_t type_index = 0;
+    std::uint32_t offset_field = 0;  // where the record's 32-bit offset is; its SECREL relocation names the variable
+};
+Result<std::vector<ObjectVariable>> read_object_variables(std::span<const std::uint8_t> section);
 
 // Statistics of the lazily read type streams of a PdbIndex / TypeServerPdb (logs, tests, the benchmark).
 struct TypeStreamStats {

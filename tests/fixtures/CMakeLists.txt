@@ -44,6 +44,7 @@ endforeach()
 # Wave 10 fixture directories (ADR-0042), one line per work package.
 add_subdirectory(static_overloads)  # WP-37
 add_subdirectory(lambda_statics)    # WP-37
+add_subdirectory(type_layouts)      # WP-72
 
 # Wave 7 fixture directories (ADR-0035, ADR-0036), built only once a work package adds them.
 foreach(_cml_m7 crash_reexecute perf inject static_lib c_statics)

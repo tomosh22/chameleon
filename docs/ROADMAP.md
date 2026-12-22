@@ -46,7 +46,7 @@ fixtures" to "works on your project".
 | R-20 | **Unreal Engine.** Unreal ships Live++ as its built-in "Live Coding" *(verify current terms)*, so Unreal is Live++'s largest user base. Chameleon has no Unreal integration. | Needs: a decision whether to target Unreal at all (licensing and competing with a bundled tool); then an Unreal plugin, Unreal Build Tool support (response files, unity files, adaptive non-unity), very large PDBs (R-13), and module DLL hot-reload interplay. | User (decide), Eng |
 | R-21 | **Platforms beyond Windows x64.** Live++ supports consoles and more *(verify)*; Chameleon is Windows x64 only. | Plan §12 sketches ARM64 Windows, Linux x64 (ELF/DWARF), macOS arm64, consoles (PS5, Xbox, Switch via platform programmes: register early, approval takes months), Rust/Zig. Pick the next platform from R-30 positioning. | User (console programmes), Eng |
 | R-22 | **Build-system breadth.** Compile commands come from the PDB (`S_ENVBLOCK`) or `compile_commands.json`; only CMake has an integration (WP-29). | Validate and document FASTBuild, Incredibuild/distributed builds, MSBuild without CMake, unity/jumbo builds (header-change fan-out and the 64-compiland cap, CML5551). | Eng |
-| R-23 | **Struct/class layout changes** are refused (CML3103), as Live++ also does *(verify)*. Plan §12 lists layout migration and on-stack replacement as research after GA. | Research item; a differentiator if solved. | Eng (research) |
+| R-23 | **Struct/class layout changes** are refused (CML3103; WP-72 made this true: until then they were accepted silently). Live++ does not migrate objects either *(verify)*. Plan §12 lists layout migration and on-stack replacement as research after GA. | Research item; a differentiator if solved. | Eng (research) |
 
 ## 4. Commercial readiness (User, with Eng support)
 
@@ -111,6 +111,8 @@ fixtures" to "works on your project".
 | R-84 | A namespace-scope static is paired by its qualified name with a record that a **damaged** PDB nests inside a procedure (found by the planner fuzzer). | `tests/fuzz/corpus/bind/found_f71_1_namespace_static_in_a_procedure.bin` |
 | R-85 | `by_closure_name` (WP-40) reads a closure key it cannot resolve as written, so such a record may be taken for another function's lambda; clang-cl too. Failing it closed needs care: `closure_of` gives a tail for any member function. | WP-70 (#103) |
 | R-86 | clang-cl with LTO: does lld write empty command lines into its compilands' `S_BUILDINFO`, and does it set the LTCG flag? WP-69's exemption (a) takes an empty command line for clang-cl without LTO. | WP-69 (#104) |
+
+| R-87 | **Done (WP-72, ADR-0051).** An edit that changed the layout of a class in use, or the length of a global array, was accepted without a word and new code ran on the old objects (found while checking the product page against the code; CML3103 had been reserved since WP-07 and never implemented). Now CML3103, CML3105, CML3106. | ADR-0051 |
 
 ---
 

@@ -28,6 +28,7 @@ add_library(cml_core STATIC
     "${PROJECT_SOURCE_DIR}/agent/src/hook/length_decoder.cpp"
     # WP-12: the reload pipeline (portable; the compiler and linker are behind PipelineEnv)
     src/hook_narrowing.cpp
+    src/type_layouts.cpp  # WP-72: CML3103, CML3105, CML3106
     src/module_symbols.cpp
     src/patch_image.cpp
     src/source_baseline.cpp

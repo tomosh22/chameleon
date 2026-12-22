@@ -782,12 +782,35 @@ raises `CML5987` to `CML5989`, `CML5998` and `CML5999`; `cml_broker license` sho
   Other variants of the advice: Move the thread_local to an unchanged source file, or hot-restart.  
 - **Raised by:** `broker/cml_core/include/cml/core/bind_diag_ids.h`
 
+### CML3103
+
+- **Cause:** The edit changed what objects of a class, struct or union look like: a member came, went, moved or changed its type, a base class changed, or a virtual function was added or removed. Objects that the running program made before are still the old ones; new code would read and write past their end or call the wrong function.  
+- **Message:** `The layout of a type changed: 'Player': member 'armour' was added; 12 -> 16 bytes. Objects in the running program still have the old layout, and the new code would misread them.`  
+- **What to do:** Undo that part of the edit, or build the program and start it again. A hot-restart does not help: it starts the build you had. If your CML_POSTPATCH_HOOK converts the existing objects, allow such edits with `set-option accept_layout_changes true`; this id is then a warning.  
+- **Not refused:** a member that is only renamed, a new member function that is not virtual, a new static member, `const`, and another integer or enum type of the same size.  
+- **Raised by:** `broker/cml_core/include/cml/core/layout_diag_ids.h`
+
 ### CML3104
 
 - **Cause:** Per function, raised at reload time.  
 - **Message:** `Compiland <...> of <...> is optimised with inlining and <...> small changed function(s) (<...>) may be inlined into their callers: a caller that is still executing, or whose own code did not change, keeps the old code.`  
 - **What to do:** Build iterated modules with /Ob0 or /Od, or hot-restart.  
 - **Raised by:** `broker/cml_core/include/cml/core/module_audit.h`
+
+
+### CML3105
+
+- **Cause:** A variable that the program has already, global or `static`, has another type now, for example an array with more entries. The running program keeps the variable's old storage, which is too small or means something else.  
+- **Message:** `The type of a variable changed: 'g_table' (16 -> 32 bytes). The running program keeps the old storage and its value, which do not fit the new type.`  
+- **What to do:** Give the variable another name (it is then new, and starts with its initial value), undo that part of the edit, or build the program and start it again. `set-option accept_layout_changes true` makes this id a warning.  
+- **Raised by:** `broker/cml_core/include/cml/core/layout_diag_ids.h`
+
+### CML3106
+
+- **Cause:** A class overrides a virtual function that it only inherited in the running program (warning; the reload is applied).  
+- **Message:** `'Square' now overrides 'sides'. Objects that exist already keep calling the inherited function; objects made from now on call the new one.`  
+- **What to do:** Nothing to do if that is enough. Otherwise make the objects again, or build the program and start it again.  
+- **Raised by:** `broker/cml_core/include/cml/core/layout_diag_ids.h`
 
 
 ## CML3200 to CML3299

@@ -189,3 +189,5 @@ half-written TICK line. New findings: R-80b, R-82..R-86.
 **Ready to sell, engineering part (2026-12-22, ADR-0050):** offline licences and a trial (R-32), the application in the package (R-34), an installer (R-35), signing and a release
 workflow (R-33), local crash dumps, a support bundle, HTML documents, a draft EULA (R-31) and a privacy statement. What only the owner can do is in `docs/SELLING.md`.
 
+**WP-72 (2026-12-22, ADR-0051):** layout changes are refused (CML3103), so are variables whose type changed (CML3105); a new override warns (CML3106). Until now all of these
+were accepted silently. Tests: `tests/unit/bind/test_type_layouts.cpp` on real clang-cl inputs, scenario `type_layouts` for both compilers.
