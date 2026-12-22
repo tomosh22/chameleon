@@ -2,9 +2,9 @@
 +++ b/logic.h
 @@ -4,6 +4,7 @@
  struct Player {
-     int score;
-     int tries;  // was: lives
-+    int unused;  // the object is too short for it: no code of this fixture touches it
+     int score = 0;
+     int tries = 3;  // was: lives
++    int unused = 0;  // the object is too short for it: no code of this fixture touches it
      int twice() const { return tries * 2; }
  };
  

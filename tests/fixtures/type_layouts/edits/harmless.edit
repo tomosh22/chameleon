@@ -3,9 +3,9 @@
 @@ -3,7 +3,8 @@
  // The program makes one Player on the heap and keeps it. main.cpp and logic.cpp both include this file.
  struct Player {
-     int score;
--    int lives;
-+    int tries;  // was: lives
+     int score = 0;
+-    int lives = 3;
++    int tries = 3;  // was: lives
 +    int twice() const { return tries * 2; }
  };
  

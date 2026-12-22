@@ -6,7 +6,7 @@ Player* g_player = nullptr;
 const Player* advance()
 {
     if (g_player == nullptr) {
-        g_player = new Player{0, 3};
+        g_player = new Player;
     }
     g_player->score += g_table[g_player->score % 4];
     return g_player;

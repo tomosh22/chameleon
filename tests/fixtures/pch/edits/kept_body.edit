@@ -1,0 +1,9 @@
+--- a/kept.cpp
++++ b/kept.cpp
+@@ -14,5 +14,5 @@
+ 
+ int pch_kept()
+ {
+-    return g_pch_kept.first + g_pch_kept.last.x + g_pch_kept.last.y + g_pch_table[1];
++    return 1000 + g_pch_kept.first + g_pch_kept.last.x + g_pch_kept.last.y + g_pch_table[1];
+ }
