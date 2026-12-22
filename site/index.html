@@ -48,12 +48,12 @@ footer{border-top:1px solid var(--line);margin-top:4rem;padding:1.5rem 0 3rem;co
 </div></div>
 
 <div class="w">
-<figure class="shot"><img src="screenshot.png" width="1020" height="720" alt="The Chameleon window after a reload: the connected program on the left, the reload's output on the right"><figcaption>The application after a reload. Visual Studio and VS Code have extensions with the same commands.</figcaption></figure>
+<figure class="shot"><img src="screenshot.png" width="1006" height="713" alt="The Chameleon window after a reload: the connected program on the left, the reload's output on the right"><figcaption>The application after a reload. Visual Studio and VS Code have extensions with the same commands.</figcaption></figure>
 
 <h2 id="works">What works</h2>
 <div class="two">
   <div><h3>MSVC and clang-cl</h3><p>Both are first-class: every change to Chameleon is tested with Visual Studio's compiler and with clang-cl, in Debug and RelWithDebInfo.</p></div>
-  <div><h3>Your build stays yours</h3><p>The compiler command comes from your PDB. With CMake, one line, <code>chameleon_enable(app)</code>, sets the flags; there is no project format to adopt.</p></div>
+  <div><h3>Your build stays yours</h3><p>The compiler command comes from your PDB. With CMake, <code>chameleon_enable(app)</code> sets the flags; there is no project format to adopt.</p></div>
   <div><h3>State survives</h3><p>Globals and statics keep their live values. When several old variables could belong to a static, Chameleon refuses the reload instead of guessing. The documentation lists the few cases where a value does start over.</p></div>
   <div><h3>A reload applies whole, or not at all</h3><p>If one file of an edit cannot be patched, nothing in that process changes. A reload can be taken back with one command.</p></div>
   <div><h3>Crash, fix, continue</h3><p>After an access violation in your code the thread is held instead of lost. In an unoptimised build you can fix the function, reload, and run it again.</p></div>
@@ -62,10 +62,14 @@ footer{border-top:1px solid var(--line);margin-top:4rem;padding:1.5rem 0 3rem;co
   <div><h3>Nothing leaves your computer</h3><p>No telemetry, no licence server, no update check. The licence key is checked offline.</p></div>
 </div>
 
-<h2>Three lines to try it</h2>
+<h2>What you add to a project</h2>
+<p>Two lines of CMake:</p>
 <pre>find_package(Chameleon REQUIRED)
-add_executable(app main.cpp logic.cpp)
 chameleon_enable(app)</pre>
+<p>And three in your program, with <code>#include "Chameleon_API.h"</code>. They do nothing until Chameleon runs:</p>
+<pre>const std::wstring exe = cml::GetCurrentModulePath();   // at the start of main
+cml::Agent agent = cml::CreateDefaultAgent(std::filesystem::path(exe).parent_path().c_str());
+agent.EnableModule(exe);</pre>
 
 <h2 id="limits">What does not</h2>
 <p>Better to know before you download:</p>

@@ -146,7 +146,24 @@ find_package(Chameleon REQUIRED)
 chameleon_enable(my_target)
 ```
 
-and configure with `-DCMAKE_PREFIX_PATH=<path to the unzipped package>`. In your program, include `Chameleon_API.h`,
-create the agent with `cml::CreateDefaultAgent(<directory of cml_agent.dll>)` and call `EnableModule` for the
-executable and DLLs you want to reload (see the header's comments). Ship `cml_agent.dll` only with development builds.
+and configure with `-DCMAKE_PREFIX_PATH=<path to the unzipped package>`. In your program, start the agent
+and name the modules you want to reload:
+
+```cpp
+#include <filesystem>
+#include "Chameleon_API.h"
+
+int main() {
+    // chameleon_enable has put cml_agent.dll beside the program. Without it, or without the broker, these calls do nothing.
+    const std::wstring exe = cml::GetCurrentModulePath();
+    cml::Agent agent = cml::CreateDefaultAgent(std::filesystem::path(exe).parent_path().c_str());
+    agent.EnableModule(exe);
+
+    run_your_program();
+
+    cml::DestroyAgent(agent);
+}
+```
+
+Call `EnableModule` for each of your DLLs too, with its path (see the header's comments). Ship `cml_agent.dll` only with development builds.
 Without CMake, apply the flags of `docs\BUILD_REQUIREMENTS.md` by hand.
