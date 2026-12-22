@@ -34,6 +34,7 @@ public static class CmlUiWindow {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr w, out Rect r);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr w, uint attribute, out Rect r, uint size);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr w, int x, int y, int width, int height, bool repaint);
     [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr w, uint m, IntPtr a, IntPtr b, uint flags, uint ms, out IntPtr result);
@@ -42,6 +43,9 @@ public static class CmlUiWindow {
 function Save-Shot([string]$name) {
     $r = New-Object CmlUiWindow+Rect
     if (-not [CmlUiWindow]::GetWindowRect($script:window, [ref]$r)) { throw 'no window' }
+    # The rectangle above has invisible borders, through which the desktop shows; DWMWA_EXTENDED_FRAME_BOUNDS (9) is what one sees.
+    $seen = New-Object CmlUiWindow+Rect
+    if ([CmlUiWindow]::DwmGetWindowAttribute($script:window, 9, [ref]$seen, 16) -eq 0 -and $seen.Right -gt $seen.Left) { $r = $seen }
     $bitmap = New-Object System.Drawing.Bitmap(($r.Right - $r.Left), ($r.Bottom - $r.Top))
     $g = [System.Drawing.Graphics]::FromImage($bitmap)
     try { $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bitmap.Size) } finally { $g.Dispose() }

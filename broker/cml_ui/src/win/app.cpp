@@ -43,6 +43,22 @@ constexpr int kMenuShow = 1001;
 constexpr int kMenuReload = 1002;
 constexpr int kMenuExit = 1003;
 
+// Windows' own user interface font. Without the file ImGui's built-in one stays (AddFontFromFileTTF would assert).
+void load_system_font() {
+    wchar_t windows[MAX_PATH] = {};
+    const UINT length = GetWindowsDirectoryW(windows, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) {
+        return;
+    }
+    const std::wstring file = std::wstring(windows, length) + L"\\Fonts\\segoeui.ttf";
+    if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    if (ImGui::GetIO().Fonts->AddFontFromFileTTF(proc::utf8_from_wide(file).c_str(), 17.0f) != nullptr) {
+        ImGui::GetStyle().FontSizeBase = 17.0f;
+    }
+}
+
 const ImVec4 kColorError(1.00f, 0.42f, 0.42f, 1.0f);
 const ImVec4 kColorWarning(1.00f, 0.80f, 0.35f, 1.0f);
 const ImVec4 kColorInfo(0.80f, 0.82f, 0.85f, 1.0f);
@@ -1389,6 +1405,7 @@ int App::run() {
     const float scale = ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd_);
     ImGui::GetStyle().ScaleAllSizes(scale);
     ImGui::GetStyle().FontScaleDpi = scale;
+    load_system_font();
     ImGui_ImplWin32_Init(hwnd_);
     ImGui_ImplDX11_Init(device_, context_);
 

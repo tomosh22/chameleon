@@ -67,6 +67,9 @@ TEST_CASE("patch_applied creates history; a reload result attaches the timings")
     CHECK_FALSE(vm.patches()[0].timing.present);
     CHECK(vm.patches()[0].hooks == 4);
     CHECK(vm.patches()[0].when_ms == 1000);
+    REQUIRE(vm.output().size() == 1);  // the default view says that the reload worked
+    CHECK(vm.output()[0].text == "g.exe patched: 4 functions replaced, 1 new (generation 3)");
+    CHECK(vm.output()[0].severity == OutputSeverity::Info);
     CHECK(vm.generation() == 3);
     ReloadSummary r;
     r.generation = 3;

@@ -19,6 +19,15 @@ struct Run {
     std::string err;
 };
 
+std::FILE* scratch() {
+#if defined(_MSC_VER)  // where std::tmpfile is an error (C4996)
+    std::FILE* f = nullptr;
+    return tmpfile_s(&f) == 0 ? f : nullptr;
+#else
+    return std::tmpfile();
+#endif
+}
+
 std::string drain(std::FILE* f) {
     std::string text;
     std::rewind(f);
@@ -30,8 +39,8 @@ std::string drain(std::FILE* f) {
 }
 
 Run run(const std::vector<std::string>& args) {
-    std::FILE* out = std::tmpfile();
-    std::FILE* err = std::tmpfile();
+    std::FILE* out = scratch();
+    std::FILE* err = scratch();
     REQUIRE(out != nullptr);
     REQUIRE(err != nullptr);
     Run r;
