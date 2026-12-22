@@ -9,6 +9,14 @@ target_include_directories(cml_third_party_xxhash SYSTEM INTERFACE "${CMAKE_CURR
 add_library(cml_third_party_doctest INTERFACE)
 target_include_directories(cml_third_party_doctest SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/doctest")
 
+# --- Monocypher (BSD-2-Clause or CC0): Ed25519, for licence keys (core/cml_license) ----------------
+# The project enables C++ only; Monocypher is written to compile as either. Its headers keep C linkage.
+add_library(cml_third_party_monocypher STATIC monocypher/monocypher.c monocypher/monocypher-ed25519.c)
+set_source_files_properties(monocypher/monocypher.c monocypher/monocypher-ed25519.c PROPERTIES LANGUAGE CXX)
+target_include_directories(cml_third_party_monocypher SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/monocypher")
+cml_apply_relaxed_warnings(cml_third_party_monocypher)
+set_target_properties(cml_third_party_monocypher PROPERTIES FOLDER "third_party")
+
 # --- raw_pdb (BSD-2-Clause) --------------------------------------------------------------------
 file(GLOB _cml_raw_pdb_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/raw_pdb/src/*.cpp")
 add_library(cml_third_party_raw_pdb STATIC ${_cml_raw_pdb_sources})

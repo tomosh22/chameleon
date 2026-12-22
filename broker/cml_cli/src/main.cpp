@@ -2,6 +2,7 @@
 //
 //   cml_broker --version | --help
 //   cml_broker check [--json] [--verbose] [--pdb-dir DIR] <module>     (WP-18: offline audit of one module)
+//   cml_broker license [status|install <file|key>|remove] [--json]     (ADR-0050)
 //   cml_broker --headless [--pipe NAME] [--control-pipe NAME] [--exit-when-idle MS] [--startup-timeout MS]
 //                         [--log FILE] [--verbose]
 //
@@ -16,9 +17,11 @@
 #include <vector>
 
 #include "cml/core/check_command.h"
+#include "cml/core/license_command.h"
+#include "cml/core/license_gate.h"
 #include "cml/core/restart.h"
 #include "cml/core/version.h"
-#include "cml/license/license.h"
+#include "cml/license/commercial.h"
 #include "cml/util/log.h"
 #include "cml/util/path.h"
 
@@ -45,6 +48,7 @@ void print_usage(std::FILE* out) {
     std::fputs(
         "usage: cml_broker --version | --help\n"
         "       cml_broker check [--json] [--verbose] [--pdb-dir DIR]... <module.exe|module.dll>\n"
+        "       cml_broker license [status | install <key file> | remove] [--json]\n"
         "       cml_broker --headless [--pipe NAME] [--control-pipe NAME] [--exit-when-idle MS]\n"
         "                             [--startup-timeout MS]\n"
         "                             [--log FILE] [--log-format text|json] [--verbose] [--session-dir DIR]\n"
@@ -52,6 +56,7 @@ void print_usage(std::FILE* out) {
         "\n"
         "  check                 audit one module against the build requirements, offline; exit code 1 on any FAIL\n"
         "                        (cml_broker check --help)\n"
+        "  license               show, install or remove the licence of this user; exit code 1 when reloads are refused\n"
         "  --headless            run without a GUI and serve agents on the broker pipe\n"
         "  --pipe NAME           full pipe name (default: CML_PIPE_NAME, else\n"
         "                        \\\\.\\pipe\\cml_broker_<logon session SID>)\n"
@@ -228,19 +233,21 @@ int run_headless(const Options& options) {
     CML_LOG(Info, "cml_broker %s pid=%u pipe=%s", cml::core::version_string(),
             cml::proc::current_process_id(), pipe_name->c_str());
 
-    // WP-32: the licensing hook, asked once. The shipped provider always allows; a refusal (CML5998) stops the
-    // broker, a check that could not be completed (CML5999) is logged and does not.
+    // ADR-0050: a broker without a valid licence runs and answers, so that the editors can say what is wrong; it refuses reload and
+    // restart (CML5998) until there is one.
+    cml::core::LicenseGate license(cml::core::licence_check(true));
     {
-        cml::license::Context license_context;
-        license_context.product_version = cml::core::version_string();
-        const cml::license::Status license = cml::license::check(license_context);
-        if (license.allowed()) {
-            CML_LOG(Info, "%s", cml::license::describe(license).c_str());
-        } else if (license.verdict == cml::license::Verdict::Refused) {
-            CML_LOG(Error, "%s", cml::license::describe(license).c_str());
-            return 1;
+        const cml::license::Status status = license.status();
+        const std::string text = cml::license::describe(status);
+        if (status.verdict == cml::license::Verdict::Refused) {
+            CML_LOG(Error, "%s", text.c_str());
+        } else if (status.verdict == cml::license::Verdict::Failed) {
+            CML_LOG(Warn, "%s", text.c_str());
         } else {
-            CML_LOG(Warn, "%s", cml::license::describe(license).c_str());
+            CML_LOG(Info, "%s", text.c_str());
+        }
+        if (status.notice.valid()) {
+            CML_LOG(Warn, "%s", status.notice.format().c_str());
         }
     }
 
@@ -264,6 +271,7 @@ int run_headless(const Options& options) {
         server_options.control_pipe_optional = !control_requested;
         CML_LOG(Info, "control pipe=%s%s", control_name->c_str(), control_requested ? "" : " (default name)");
     }
+    server_options.license = cml::license::enforced() ? &license : nullptr;
     server_options.session_dir = options.session_dir;
     server_options.compile_on_save = options.compile_on_save;
 #if defined(CML_FAULT_INJECTION)
@@ -311,6 +319,9 @@ int main(int argc, char** argv) {
 #endif
         if (all.size() >= 2 && all[1] == "check") {
             return cml::core::run_check_command(std::vector<std::string>(all.begin() + 2, all.end()), stdout, stderr);
+        }
+        if (all.size() >= 2 && all[1] == "license") {
+            return cml::core::run_license_command(std::vector<std::string>(all.begin() + 2, all.end()), stdout, stderr);
         }
     }
     Options options;

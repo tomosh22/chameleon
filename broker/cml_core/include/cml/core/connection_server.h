@@ -16,6 +16,7 @@
 
 namespace cml::core {
 
+class LicenseGate;
 struct PipelineEnv;
 
 struct ServerOptions {
@@ -38,6 +39,7 @@ struct ServerOptions {
     // Empty: persist is refused (CML5984). Read once at start: what it holds is armed again. Only in a build with failure injection.
     std::string fault_state_file;
 #endif
+    LicenseGate* license = nullptr;  // ADR-0050; null = not licensed software (tests): everything is allowed
     std::uint32_t exit_when_idle_ms = 0;     // 0 = never; else exit this long after the last agent left
     std::uint32_t startup_timeout_ms = 0;     // 0 = never; else exit if no agent ever connected in time
     // Optional manual-reset event handle owned by the caller (never closed by the server). Setting

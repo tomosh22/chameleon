@@ -83,8 +83,17 @@ for /d %d in (chameleon-*-win64) do set CML=C:\chameleon-demo\%d
 %CML%\bin\cml_broker.exe --headless --verbose
 ```
 
-It prints `cml_broker 0.1.0 pid=... pipe=...` and `licence check: allowed (no-op licence provider: all features enabled)`, then
-waits for programs.
+It prints `cml_broker 0.1.0 pid=... pipe=...` and `licence check: allowed (trial until <day> (<n> days left))`, then waits for
+programs. The first start begins a 30-day trial with every feature; nothing has to be registered, and Chameleon never contacts a
+server. If you have a licence key, install it once (from any prompt, also while the broker runs):
+
+```bat
+%CML%\bin\cml_broker.exe license install C:\path\to\license.key
+%CML%\bin\cml_broker.exe license
+```
+
+The second command shows who the licence is for and how long it lasts. On a build machine set the environment variable
+`CML_LICENSE_KEY` to the key instead.
 
 ## 4. Start the program
 
@@ -119,6 +128,7 @@ Instead of `cml-reload.ps1` you can use the VS Code or Visual Studio extension (
 ## 6. If something does not work
 
 * Every failure has an id such as `CML5300`. Look it up in `%CML%\docs\TROUBLESHOOTING.md` (cause, message, what to do).
+* `CML5998` means that the trial or the licence has ended: see "Start the broker" above for installing a key.
 * The broker window (run with `--verbose`) shows why. `--log broker.log` writes it to a file.
 * `cml_broker check <your.exe>` tells you whether your build settings are acceptable.
 * Not everything can be patched in place; see `%CML%\docs\KNOWN_LIMITATIONS.md`.

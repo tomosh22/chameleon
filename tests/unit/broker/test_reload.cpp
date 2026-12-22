@@ -24,6 +24,7 @@
 #include "../pe/pe_builder.h"
 #include "cml/core/control_server.h"
 #include "cml/core/process_registry.h"
+#include "cml/core/license_gate.h"
 #include "cml/core/reload_service.h"
 #include "cml/core/restart.h"
 #include "cml/core/revert.h"
@@ -6285,3 +6286,113 @@ TEST_CASE("WP-45 review 4: a broker that shuts down while the re-apply worker re
     CHECK(count_diag_id(rig, "CML5600") == 0);
 }
 #endif  // _WIN32
+
+// --- ADR-0050: the licence gate ------------------------------------------------------------------------------------
+
+namespace {
+
+license::Status refused_licence() {
+    license::Status s;
+    s.verdict = license::Verdict::Refused;
+    s.state = "refused";
+    s.diag = Diag::make(5998, "the trial has ended", "Install a licence.");
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("licence gate: it asks again only while the answer is no, and a yes is kept for good") {
+    int asked = 0;
+    license::Status answer = refused_licence();
+    LicenseGate gate([&] {
+        ++asked;
+        return answer;
+    });
+    CHECK(asked == 1);
+    REQUIRE(gate.refusal().has_value());
+    CHECK(gate.refusal()->id() == "CML5998");
+    CHECK(asked == 3);
+    CHECK(gate.status().state == "refused");
+    CHECK(asked == 4);  // so that the editors see a new licence before the next reload
+
+    answer = license::Status{};
+    answer.state = "licensed";
+    CHECK_FALSE(gate.refusal().has_value());
+    CHECK(gate.status().state == "licensed");
+    answer = refused_licence();  // the licence runs out during the session
+    CHECK_FALSE(gate.refusal().has_value());
+    CHECK(gate.status().state == "licensed");
+    CHECK(asked == 5);
+}
+
+TEST_CASE("licence gate: a check that could not be completed lets the broker work") {
+    license::Status failed;
+    failed.verdict = license::Verdict::Failed;
+    failed.diag = Diag::make(5999, "cannot write the trial file", "");
+    LicenseGate gate([&] { return failed; });
+    CHECK_FALSE(gate.refusal().has_value());
+}
+
+TEST_CASE("reload without a licence: refused before anything runs, answered and (for a save) published; revert still works") {
+    QuietLogs quiet;
+    Rig rig;
+    rig.enable();
+    apply_two_patches(rig);
+    const int compiled = rig.compile_calls;
+    const std::uint64_t generation = rig.service->generation();
+    bool licensed = false;
+    LicenseGate gate([&] { return licensed ? license::Status{} : refused_licence(); });
+    rig.service->set_gate([&] { return gate.refusal(); });
+
+    ControlContext context;
+    context.service = rig.service.get();
+    context.license = &gate;
+    const auto call = [&](const std::string& line) {
+        Result<Value> parsed = ipc::json::parse(handle_control_line(line, context));
+        REQUIRE(parsed.has_value());
+        return *parsed;
+    };
+    const Value refused = call(R"({"id":1,"cmd":"reload"})");
+    CHECK_FALSE(refused.get_bool("ok"));
+    REQUIRE(refused.find("diag") != nullptr);
+    CHECK(refused.find("diag")->get_string("id") == "CML5998");
+
+    CHECK(rig.service->reload_for_save() == SaveWatcherHooks::ReloadResult::Failed);
+    const std::vector<std::string> ids = rig.events->diag_ids();
+    CHECK(std::count(ids.begin(), ids.end(), "CML5998") == 1);  // the save's; the answered request publishes none
+
+    CHECK(rig.compile_calls == compiled);
+    CHECK(rig.service->generation() == generation);
+    CHECK(call(R"({"id":2,"cmd":"revert","args":{"scope":"last"}})").get_bool("ok"));
+
+    licensed = true;  // `cml_broker license install`: the same broker goes on
+    CHECK(call(R"({"id":3,"cmd":"reload"})").get_bool("ok"));
+}
+
+TEST_CASE("status: the licence is reported when this build enforces one, and read back by the clients' parser") {
+    license::Status s;
+    s.state = "trial";
+    s.holder = "";
+    s.ends = "2027-01-20";
+    s.days_left = 5;
+    s.notice = Diag::make(5987, "the trial ends in 5 days", "Buy a licence.");
+    LicenseGate gate([&] { return s; });
+    ControlContext context;
+    context.version = "0.1.0";
+    context.license = &gate;
+    Result<Value> answer = ipc::json::parse(handle_control_line(R"({"id":1,"cmd":"status"})", context));
+    REQUIRE(answer.has_value());
+    REQUIRE(answer->find("result") != nullptr);
+    const Result<ipc::StatusReport> report = ipc::status_from_json(*answer->find("result"));
+    REQUIRE(report.has_value());
+    REQUIRE(report->license.has_value());
+    CHECK(report->license->state == "trial");
+    CHECK(report->license->ends == "2027-01-20");
+    CHECK(report->license->days_left == 5);
+    CHECK(report->license->message == "the trial ends in 5 days");
+
+    context.license = nullptr;
+    answer = ipc::json::parse(handle_control_line(R"({"id":1,"cmd":"status"})", context));
+    REQUIRE(answer.has_value());
+    CHECK(answer->find("result")->find("license") == nullptr);
+}

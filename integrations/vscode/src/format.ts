@@ -186,6 +186,8 @@ export interface StatusBarInput {
   missing: string[]; // capabilities the broker lacks among the ones the extension uses
   brokerVersion: string | undefined;
   problem: string | undefined; // last connection problem, with its id
+  /** ADR-0050: the broker refuses reloads, or the licence ends soon. */
+  license?: { refused: boolean; message: string };
 }
 
 export interface StatusBarModel {
@@ -210,6 +212,14 @@ export function statusBarModel(s: StatusBarInput): StatusBarModel {
   if (s.reloading) {
     return { text: "$(sync~spin) Chameleon: reloading", tooltip: "A reload is running.", command: "chameleon.showOutput", warning: false };
   }
+  if (s.license?.refused) {
+    return {
+      text: "$(key) Chameleon: no licence",
+      tooltip: `${s.license.message}\nInstall a licence with: cml_broker license install <key file>. Then click to reload.`,
+      command: "chameleon.reload",
+      warning: true,
+    };
+  }
   const bits: string[] = [];
   if (s.lastResult) {
     bits.push(s.lastResult);
@@ -229,6 +239,9 @@ export function statusBarModel(s: StatusBarInput): StatusBarModel {
   }
   if (s.missing.length > 0) {
     tip.push(`This broker lacks: ${s.missing.join(", ")} (those commands are unavailable, CML5992).`);
+  }
+  if (s.license?.message) {
+    tip.push(`Licence: ${s.license.message}.`);
   }
   tip.push("Click to reload.");
   return { text: `${icon} Chameleon: ${bits.join(", ")}`, tooltip: tip.join("\n"), command: "chameleon.reload", warning: s.lastFailed };

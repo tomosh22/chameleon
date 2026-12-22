@@ -33,6 +33,7 @@ add_library(cml_core STATIC
     src/source_baseline.cpp
     src/module_audit.cpp
     src/check_command.cpp
+    src/license_command.cpp  # ADR-0050
     src/include_scan.cpp  # WP-15: header dependencies
     src/module_index.cpp
     src/module_state.cpp
@@ -61,7 +62,7 @@ target_include_directories(cml_core PUBLIC
 # Only imgrel_site.cpp and guard_code.cpp see the agent's source directory (for "hook/length_decoder.h"); nothing else of
 # the agent is used.
 set_source_files_properties(src/imgrel_site.cpp src/guard_code.cpp PROPERTIES INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/agent/src")
-target_link_libraries(cml_core PUBLIC cml_util cml_ipc cml_coff cml_pdb cml_pe cml_toolchain cml_watch)
+target_link_libraries(cml_core PUBLIC cml_util cml_ipc cml_license cml_coff cml_pdb cml_pe cml_toolchain cml_watch)
 if(NOT MSVC)
     find_package(Threads REQUIRED)
     target_link_libraries(cml_core PUBLIC Threads::Threads)

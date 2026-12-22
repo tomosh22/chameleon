@@ -817,7 +817,7 @@ packages in parallel. WP-32 depends on the other three and merges last.
 | CML1700–1749 | WP-29 CMake integration (configure-time messages of `chameleon_enable`) |
 | CML5990–5993 | WP-30 VS Code extension (client-side failures: no broker, pipe lost, unsupported broker) |
 | CML5994–5997 | WP-31 Visual Studio extension (same, plus re-attach failures) |
-| CML5998–5999 | WP-32 licensing hook |
+| CML5987–5989, CML5998–5999 | Licensing (WP-32, ADR-0050) |
 
 **Directories.** WP-29: `integrations/cmake/`, `cmake/` install and export rules, the top-level `CMakeLists.txt`
 (`project(... VERSION)`, install and export), and `tests/fixtures/CmlFixture.cmake`. WP-30: `integrations/vscode/`. WP-31:
@@ -1886,3 +1886,34 @@ cl only. Review: high.
 
 WP-68, WP-69 and WP-70 share `bind_plan.cpp`: whoever merges second merges main and re-runs CI. R-64 (the build tree's `.obj` as identity
 evidence) waits until R-76/R-80 show which over-refusals remain. Rules as in ADR-0043.
+
+---
+
+## ADR-0050 Licensing: offline signed keys, a trial that starts by itself, and what a refusal may touch (R-32)
+
+**Date:** 2026-12-22 · **Status:** Accepted (the commercial terms are the owner's: `docs/SELLING.md`)
+
+**Context.** `core/cml_license` was a seam with a provider that always allows, so a package could not be sold. The users are C++
+developers, often behind firewalls or on machines without a network; the broker sits in their edit loop, and the agent in their process.
+
+**Decision.**
+- **Offline keys.** A key is `CML1.<payload>.<signature>`: JSON signed with Ed25519. The broker holds the public key only
+  (`CML_LICENSE_PUBLIC_KEYS`, a list, so that the key can be rotated); the vendor issues keys with `tools/licensing/license.mjs`.
+  No activation, no server, nothing leaves the machine. Rejected: online activation (a service that must never be down, and a privacy
+  question), and floating seats (needs a server at the customer). Seats are stated in the key and agreed in the contract, not counted.
+- **Two kinds.** `expires` is a subscription: it works until that day plus 14 days of grace. `updates_until` is perpetual: it works
+  without an end for every release made up to that day (`CML_RELEASE_DATE` is compiled in, the customer's clock is not asked).
+- **Trial.** 30 days with every feature, from the first start of a broker. The day is kept in `%APPDATA%\Chameleon\trial.json`, in the
+  open. Deleting the file starts another trial; hiding it better would cost honest users trust and stop nobody who is determined.
+- **What a refusal does.** The broker starts, answers `status` and says why; it refuses `reload` and `restart` with CML5998. It asks again
+  at every request while it refuses, so that `cml_broker license install` works without restarting anything. Once it has allowed, it allows until it ends: a licence that runs out
+  never stops a session. `revert`, the crash dialog and everything the agent does by itself are never refused.
+- **When the check itself fails** (the trial's day cannot be written): CML5999, a warning, and the broker works.
+- **Development builds** have no public key, use the no-op provider and enforce nothing; no test depends on a licence. `status` then has
+  no `license` member. `package.ps1 -Strict` fails without a key, so that an unlicensed build cannot be released by accident.
+- **Monocypher 4.0.3** (BSD-2-Clause or CC0) is vendored for the check: two source files, no allocation, audited.
+
+**Consequences.** Anyone who patches the broker can remove the check; that is true of every offline scheme and accepted. A lost private key means
+a new key pair and a new release that carries both public keys. A leaked one means the same, with the old key dropped and customers' keys reissued.
+Ids: CML5987 (ends soon), CML5988 (not a key), CML5989 (cannot store it), CML5998 (refused), CML5999 (check failed). This
+replaces the statement in ADR-0038's WP-32 that a refusal ends the broker with exit code 1.

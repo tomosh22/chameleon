@@ -70,4 +70,6 @@ powershell -File tools\package\package.ps1 -OutDir build\package
 builds RelWithDebInfo with `CML_FAULT_INJECTION=OFF` and `CML_BUILD_TESTS=OFF`, installs, adds the two `.vsix` files, the
 docs and the third-party licences, writes `MANIFEST.txt` (SHA-256 of every file), checks the content (required files, no
 debug-only or fault-injection strings) and zips it. `tools\package\smoke.ps1 -Root <unzipped>` then builds the example against
-the unzipped tree and does one reload. The licensing hook is `core/cml_license` (a no-op provider; ids CML5998/5999).
+the unzipped tree and does one reload. Licensing is
+`core/cml_license` (ADR-0050): a build configured without `CML_LICENSE_PUBLIC_KEYS`, which is every development build, enforces nothing.
+How to issue keys and make a release is in `docs/SELLING.md`.

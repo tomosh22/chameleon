@@ -1288,6 +1288,9 @@ void App::draw_modals() {
     if (ImGui::BeginPopupModal("About Chameleon", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Text("Chameleon broker UI");
         ImGui::Text("Broker: %s", vm_.broker_version().empty() ? "(not connected)" : vm_.broker_version().c_str());
+        if (const std::string licence = vm_.license_summary(); !licence.empty()) {
+            ImGui::Text("%s", licence.c_str());
+        }
         ImGui::Text("Dear ImGui %s (MIT)", ImGui::GetVersion());
         ImGui::Separator();
         if (ImGui::Button("Close")) {
@@ -1307,6 +1310,15 @@ void App::draw_frame() {
     draw_menu_bar();
     draw_toolbar();
     ImGui::Separator();
+    if (const std::string banner = vm_.license_banner(); !banner.empty()) {  // ADR-0050
+        ImGui::PushStyleColor(ImGuiCol_Text, vm_.license_refused() ? kColorError : kColorWarning);
+        ImGui::TextWrapped("%s", banner.c_str());
+        if (vm_.license_refused()) {
+            ImGui::TextWrapped("Install a licence with: cml_broker license install <key file>. It takes effect at the next reload.");
+        }
+        ImGui::PopStyleColor();
+        ImGui::Separator();
+    }
 
     const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
     ImGui::BeginChild("left", ImVec2(ImGui::GetContentRegionAvail().x * 0.34f, -footer), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeX);

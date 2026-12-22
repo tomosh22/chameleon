@@ -199,6 +199,15 @@ describe("statusBarModel", () => {
   it("names the capabilities a broker lacks", () => {
     assert.match(statusBarModel({ ...base, missing: ["revert"] }).tooltip, /lacks: revert/);
   });
+  it("shows a missing licence instead of the last result, and an ending one only in the tooltip (ADR-0050)", () => {
+    const refused = statusBarModel({ ...base, lastResult: "reload failed CML5998", lastFailed: true, license: { refused: true, message: "the trial ended on 2027-01-20" } });
+    assert.match(refused.text, /no licence/);
+    assert.match(refused.tooltip, /the trial ended on 2027-01-20[^]*license install/);
+    assert.equal(refused.warning, true);
+    const soon = statusBarModel({ ...base, license: { refused: false, message: "the trial ends on 2027-01-20 (3 days left)" } });
+    assert.match(soon.tooltip, /3 days left/);
+    assert.equal(soon.warning, false);
+  });
 });
 
 describe("package.json", () => {

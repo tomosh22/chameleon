@@ -113,6 +113,8 @@ cml_add_unit_test(broker_core
         broker/test_restart.cpp
         # WP-20: crash -> patch -> continue (broker side)
         broker/test_exceptions.cpp
+        # ADR-0050: `cml_broker license`
+        broker/test_license_command.cpp
     LIBS cml_core)
 # WP-49: hook narrowing on switch objects of this cell's compiler at /Od and /O2 (broker/jump_tables/objects.cmake). Local
 # override for portable syntax-check builds: CML_TEST_JUMP_TABLE_OBJECTS = a directory holding switches_<Od|O2>_<plain|swapped>.obj.

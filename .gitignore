@@ -30,6 +30,11 @@ compile_commands.json
 *.log
 ci-logs/
 
+# Licence keys and the vendor's signing key (ADR-0050): never in the repository
+private.pem
+*.pfx
+license.key
+
 # WP-03 spike working directory
 /spike-work/
 __pycache__/

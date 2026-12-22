@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "cml/core/exception_service.h"
+#include "cml/core/license_gate.h"
 #include "cml/core/process_registry.h"
 #include "cml/core/reload_service.h"
 #include "cml/ipc/control.h"
@@ -32,6 +33,8 @@ struct ControlContext {
     ReloadService* service = nullptr;
     // WP-20: crash -> patch -> continue (`exception-action`, `exceptions`; capability "exceptions"). Null: not provided.
     ExceptionService* exceptions = nullptr;
+    // ADR-0050: reported by `status` when this build enforces licences. Null: not reported.
+    LicenseGate* license = nullptr;
     // Set per connection by the server: subscribes the connection to the given events (empty = all). Null
     // (handle_control_line used without a connection): `subscribe` is answered with an empty subscription.
     std::function<void(const std::set<std::string>& events)> subscribe;

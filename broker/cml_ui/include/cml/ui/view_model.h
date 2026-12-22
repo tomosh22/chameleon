@@ -154,6 +154,13 @@ public:
     std::uint64_t generation() const { return generation_; }
     bool broker_reload_running() const { return reload_running_; }
     bool status_truncated() const { return status_truncated_; }
+    // ADR-0050: what the broker reported about its licence; nothing from a broker that enforces none.
+    const std::optional<ipc::StatusLicense>& license() const { return license_; }
+    // "Trial, 12 days left", "Licensed to Example Ltd until 2027-12-31": for the About box. "" when nothing was reported.
+    std::string license_summary() const;
+    // What the user has to act on (refused, grace period, ends soon): the broker's sentence, shown above the panels. "" when all is well.
+    std::string license_banner() const;
+    bool license_refused() const { return license_.has_value() && license_->state == "refused"; }
 
     // --- events -------------------------------------------------------------------------------------------------
     // Returns false for events the UI does not know (they are counted, not shown).
@@ -261,6 +268,7 @@ private:
     bool reload_running_ = false;
     bool reload_in_flight_ = false;
     bool status_truncated_ = false;
+    std::optional<ipc::StatusLicense> license_;
     std::string status_message_;
     StatusSeverity status_severity_ = StatusSeverity::Info;
     std::deque<OutputLine> output_;

@@ -1070,6 +1070,11 @@ void ReloadService::cancel() {
 }
 
 Result<Value> ReloadService::restart(const Value& args, const std::function<bool()>& client_gone) {
+    if (gate_) {
+        if (std::optional<Diag> refused = gate_()) {
+            return *refused;
+        }
+    }
     std::shared_ptr<RestartCoordinator> coordinator;  // held for the whole call: set_process_host may replace it meanwhile
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1217,6 +1222,15 @@ Result<Value> ReloadService::run_reload(const Value& args, bool automatic, bool 
 
     std::optional<ExclusiveRun> exclusive;  // WP-21: a restart holds the run lock itself (lock_reloads) and calls reload_locked()
     if (!lock_held) {
+        // Not for lock_held: a restart was let through already, and the edits it carries over must not be lost half way.
+        if (gate_) {
+            if (std::optional<Diag> refused = gate_()) {
+                if (automatic && events_ != nullptr) {
+                    events_->publish(make_diag_event(*refused, "error", "license"));  // a save: nobody waits for an answer
+                }
+                return *refused;
+            }
+        }
         exclusive.emplace(reload_mutex_, running_);
         // WP-45: re-applying the edits of a module that was enabled again is part of its enable: a reload the user asks for meanwhile
         // waits for it (within its timeout) instead of being refused busy. A save's reload stays quiet and retries.

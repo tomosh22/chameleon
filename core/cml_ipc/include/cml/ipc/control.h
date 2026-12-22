@@ -129,6 +129,17 @@ struct StatusProcess {
     bool modules_truncated = false;  // the broker left modules out to keep the response small
 };
 
+// ADR-0050: the licence of a broker that enforces one. Never the key.
+struct StatusLicense {
+    std::string state;    // trial | licensed | grace | refused | unknown
+    std::string id;
+    std::string holder;
+    std::string plan;
+    std::string ends;     // YYYY-MM-DD or ""
+    int days_left = -1;   // -1: does not end
+    std::string message;  // why it is refused, or what the user should do soon; else ""
+};
+
 struct StatusReport {
     std::string version;
     std::vector<std::string> capabilities;
@@ -137,6 +148,7 @@ struct StatusReport {
     bool control_pipe_healthy = true;    // false while the broker's control accept loop is recovering
     bool reload_running = false;         // a reload is in progress (WP-12)
     std::uint64_t generation = 0;        // patches applied so far by this broker (WP-12)
+    std::optional<StatusLicense> license;  // absent: this broker does not enforce licences (or is older)
 
     bool has_capability(std::string_view name) const;
     // The process with this pid, or nullptr.

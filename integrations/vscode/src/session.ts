@@ -32,6 +32,25 @@ export interface StatusInfo {
   processes: ProcessInfo[];
   generation: number;
   reloadRunning: boolean;
+  /** ADR-0050: only from a broker that enforces licences. */
+  license?: LicenseInfo;
+}
+
+export interface LicenseInfo {
+  state: string; // trial | licensed | grace | refused | unknown
+  holder: string;
+  ends: string;
+  daysLeft: number; // -1: does not end
+  message: string; // what the user has to act on; "" when all is well
+}
+
+function parseLicense(value: unknown): LicenseInfo | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  const o = value as JsonObject;
+  const text = (v: unknown): string => (typeof v === "string" ? v : "");
+  return { state: text(o.state), holder: text(o.holder), ends: text(o.ends), daysLeft: typeof o.days_left === "number" ? o.days_left : -1, message: text(o.message) };
 }
 
 export function parseStatus(result: JsonObject): StatusInfo {
@@ -59,6 +78,7 @@ export function parseStatus(result: JsonObject): StatusInfo {
     processes,
     generation: typeof result.generation === "number" ? result.generation : 0,
     reloadRunning: result.reload_running === true,
+    license: parseLicense(result.license),
   };
 }
 

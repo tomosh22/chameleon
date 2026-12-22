@@ -247,6 +247,38 @@ TEST_CASE("a command failure and its diag event show the diagnostic once, in eit
     }
 }
 
+TEST_CASE("licence (ADR-0050): shown as the broker reports it; the banner only when there is something to do") {
+    ViewModel vm;
+    fixed_clock(vm);
+    cml::ipc::StatusReport report;
+    vm.apply_status(report);
+    CHECK(vm.license_summary().empty());
+    CHECK(vm.license_banner().empty());
+
+    cml::ipc::StatusLicense licence;
+    licence.state = "trial";
+    licence.days_left = 1;
+    report.license = licence;
+    vm.apply_status(report);
+    CHECK(vm.license_summary() == "Trial, 1 day left");
+    CHECK(vm.license_banner().empty());
+
+    licence.state = "licensed";
+    licence.holder = "Example Ltd";
+    licence.ends = "2027-12-31";
+    report.license = licence;
+    vm.apply_status(report);
+    CHECK(vm.license_summary() == "Licensed to Example Ltd until 2027-12-31");
+
+    licence.state = "refused";
+    licence.message = "the trial ended on 2027-01-20";
+    report.license = licence;
+    vm.apply_status(report);
+    CHECK(vm.license_refused());
+    CHECK(vm.license_summary() == "No valid licence");
+    CHECK(vm.license_banner() == "the trial ended on 2027-01-20");
+}
+
 TEST_CASE("connection loss clears the broker's reload flag") {
     ViewModel vm;
     fixed_clock(vm);

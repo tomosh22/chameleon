@@ -2,12 +2,14 @@
 
 #include <cstdint>
 
-// Diagnostic ids of the licensing hook (WP-32). ADR-0038 reserves CML5998..CML5999 for it. Chameleon ships with a
-// no-op implementation that always allows, so neither id is raised by the open build; they exist for a commercial
-// build that plugs in its own cml::license::Provider.
+// Diagnostic ids of licensing (WP-32, ADR-0050). A build configured without CML_LICENSE_PUBLIC_KEYS (every development build)
+// uses the no-op provider and raises none of them.
 namespace cml::license::diag {
 
-inline constexpr std::uint32_t kLicenseRefused = 5998;  // the licence check completed and says this installation may not run
-inline constexpr std::uint32_t kLicenseCheckFailed = 5999;  // the licence check could not be completed (no answer, unreadable licence file)
+inline constexpr std::uint32_t kLicenseNotice = 5987;      // the licence or the trial ends soon, or the grace period runs (warning)
+inline constexpr std::uint32_t kLicenseKeyInvalid = 5988;  // the text is not a licence key, or the vendor did not sign it
+inline constexpr std::uint32_t kLicenseStore = 5989;       // the licence file cannot be written or removed
+inline constexpr std::uint32_t kLicenseRefused = 5998;     // the check completed: this installation may not reload or restart
+inline constexpr std::uint32_t kLicenseCheckFailed = 5999;  // the check could not be completed (the broker runs all the same)
 
 }  // namespace cml::license::diag

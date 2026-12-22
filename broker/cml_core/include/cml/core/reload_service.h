@@ -86,6 +86,11 @@ public:
     ReloadService(const ReloadService&) = delete;
     ReloadService& operator=(const ReloadService&) = delete;
 
+    // ADR-0050: asked before every reload (compile-on-save included) and restart; a diagnostic refuses the request. Reverting,
+    // waiting, options and the crash dialog are never refused. Set before the service is used by other threads.
+    using Gate = std::function<std::optional<Diag>()>;
+    void set_gate(Gate gate) { gate_ = std::move(gate); }
+
     // ---- connections ----
     void attach(std::shared_ptr<AgentLink> link);
     void on_session_changed(std::uint64_t agent_id);
@@ -331,6 +336,7 @@ private:
 
     std::mutex reload_mutex_;  // one reload at a time
     std::atomic<bool> running_{false};
+    Gate gate_;  // set_gate; constant afterwards
     std::atomic<std::uint64_t> generation_{0};
     std::atomic<std::uint64_t> reload_counter_{0};  // WP-22: numbers the reload commands (PatchBatch::reload_id)
 };

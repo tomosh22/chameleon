@@ -190,6 +190,7 @@ void ViewModel::apply_status(const ipc::StatusReport& report) {
     generation_ = report.generation;
     reload_running_ = report.reload_running;
     status_truncated_ = report.truncated;
+    license_ = report.license;
     processes_.clear();
     for (const ipc::StatusProcess& p : report.processes) {
         ProcessRow row;
@@ -206,6 +207,30 @@ void ViewModel::apply_status(const ipc::StatusReport& report) {
         }
         processes_.push_back(std::move(row));
     }
+}
+
+std::string ViewModel::license_summary() const {
+    auto guard = lock();
+    if (!license_) {
+        return {};
+    }
+    const ipc::StatusLicense& l = *license_;
+    if (l.state == "trial") {
+        return "Trial, " + std::to_string(l.days_left) + (l.days_left == 1 ? " day left" : " days left");
+    }
+    if (l.state == "licensed" || l.state == "grace") {
+        std::string text = "Licensed to " + (l.holder.empty() ? "(unnamed)" : l.holder);
+        if (!l.ends.empty()) {
+            text += (l.state == "grace" ? ", ended " : " until ") + l.ends;
+        }
+        return text;
+    }
+    return l.state == "refused" ? "No valid licence" : "Licence state: " + l.state;
+}
+
+std::string ViewModel::license_banner() const {
+    auto guard = lock();
+    return license_ ? license_->message : std::string();
 }
 
 // --- events ----------------------------------------------------------------------------------------------------

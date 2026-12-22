@@ -86,8 +86,8 @@ revert, restart).
 ## Ids raised by the integrations
 
 The CMake helper (`CML1700` to `CML1749`), the VS Code extension (`CML5990` to `CML5993`) and the Visual Studio extension
-(`CML5994` to `CML5997`) raise their own ids outside the C++ code; their entries are at the end of this document. The
-licensing hook (`CML5998`, `CML5999`) is never raised by the shipped build.
+(`CML5994` to `CML5997`) raise their own ids outside the C++ code; their entries are at the end of this document. Licensing
+raises `CML5987` to `CML5989`, `CML5998` and `CML5999`; `cml_broker license` shows the state at any time.
 
 ## The entries
 
@@ -3271,19 +3271,39 @@ licensing hook (`CML5998`, `CML5999`) is never raised by the shipped build.
 - **What to do:** follow the advice printed after the message (`What to do:`); if it does not resolve the problem, re-run with `--verbose` and read the log lines before this diagnostic.  
 - **Raised by:** `core/cml_ipc/include/cml/ipc/control_ids.h`
 
+### CML5987
+
+- **Cause:** (warning) The trial ends within 7 days, the subscription ends within 14 days, or it has ended and the 14 days of grace run. Everything still works.
+- **Message:** `the trial ends on <day> (<n> days left)`, `the licence <id> expires on <day> (<n> days left)`, or `the licence <id> expired on <day>; Chameleon keeps working for <n> days more`
+- **What to do:** Buy or renew a licence and install it with `cml_broker license install <key file>`. Neither the broker nor your program has to be restarted.
+- **Raised by:** `core/cml_license/include/cml/license/license_diag_ids.h`
+
+### CML5988
+
+- **Cause:** The text is not a licence key (cut off, or changed on the way), or it was not signed for this product.
+- **Message:** `'<text>' is neither a licence key nor a file that can be read`, or the reason why the key cannot be used
+- **What to do:** Install the key file exactly as you received it. A key is one word that starts with `CML1.`; line breaks a mail program put into it do no harm, missing characters do. If the file is unchanged, ask the vendor for a new one and name the licence id.
+- **Raised by:** `core/cml_license/include/cml/license/license_diag_ids.h`
+
+### CML5989
+
+- **Cause:** `cml_broker license install` or `remove` could not write or delete the key file (`%APPDATA%\Chameleon\license.key`), or this is a development build of Chameleon, which has no licences.
+- **Message:** `cannot write the licence file '<path>': <reason>`, `cannot remove the licence file '<path>': <reason>`, `this user has no application data folder for the licence`, or `this is a development build of Chameleon: it needs no licence and cannot check one`
+- **What to do:** Make the folder writable, or put the key file anywhere and set `CML_LICENSE_FILE` to its path (build machines: `CML_LICENSE_KEY` holds the key itself).
+- **Raised by:** `core/cml_license/include/cml/license/license_diag_ids.h`
 
 ### CML5998
 
-- **Cause:** The licence check completed and refused this installation. The open build of Chameleon ships a no-op provider that always allows, so this id is only raised by a build that installs its own `cml::license::Provider`.  
-- **Message:** `the licence check refused this installation: <reason>`  
-- **What to do:** Install a valid licence for this version of Chameleon, or contact the vendor. The broker exits with code 1 after logging this diagnostic.  
+- **Cause:** There is no licence that covers this installation: the 30-day trial has ended, a subscription ended more than 14 days ago, this release is newer than a perpetual licence covers, or the licence file cannot be read. The broker runs and answers, but refuses `reload` (compile-on-save included) and `restart`. Your program is not touched, patches that are loaded stay, and `revert` works. A broker that was allowed to reload when it started never begins to refuse while it runs.
+- **Message:** the reason, for example `the 30-day trial ended on <day>`, `the licence <id> of <holder> expired on <day>`
+- **What to do:** Run `cml_broker license install <key file>` with a valid key; the running broker takes it at the next request. If the licence does not cover this release, install the older release it covers, or renew. `cml_broker license` shows what was found.
 - **Raised by:** `core/cml_license/include/cml/license/license_diag_ids.h`
 
 ### CML5999
 
-- **Cause:** The licence check could not be completed (no answer from the licence service, unreadable licence file). Same condition as CML5998: only a build with a non-default provider raises it.  
-- **Message:** `the licence check could not be completed: <reason>`  
-- **What to do:** Check that the licence file or service is reachable and run the broker again. The broker logs this as a warning and keeps running.  
+- **Cause:** (warning) The licence check could not be completed: the day the trial began cannot be read or recorded (`%APPDATA%\Chameleon\trial.json`). The broker runs and reloads all the same.
+- **Message:** `the licence check could not be completed: <reason>`
+- **What to do:** Check that `%APPDATA%\Chameleon` exists and that you may write there, or install a licence.
 - **Raised by:** `core/cml_license/include/cml/license/license_diag_ids.h`
 
 ### CML1700
