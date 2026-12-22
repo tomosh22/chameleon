@@ -1,0 +1,116 @@
+# Scenario `type_layouts` (WP-72, ADR-0051): the running program keeps one Player on the heap and an array of four entries. An edit that they do
+# not fit (a member in the middle, a longer array) is refused and the program runs on; a renamed member and a new member function
+# reload; with accept_layout_changes the refusal is a warning. The score only ever grows and `lives` stays 3: nobody misread the object.
+name = "type_layouts"
+description = "fixture type_layouts: a new member is CML3103, a longer array CML3105, a rename reloads, accept_layout_changes warns"
+fixture = "type_layouts"
+timeout_s = 300
+
+[[step]]
+kind = "launch"
+
+[[step]]
+kind = "expect_stdout"
+regex = "TICK n=\\d+ mark=1 score=\\d+ lives=3"
+within_s = 10
+
+[[step]]
+kind = "expect_module_enabled"
+module = "fixture_type_layouts.exe"
+within_s = 15
+
+[[step]]
+kind = "edit"
+patch = "edits/mark_2.edit"
+
+[[step]]
+kind = "reload"
+within_s = 90
+
+[[step]]
+kind = "expect_stdout"
+regex = "TICK n=\\d+ mark=2 score=\\d+ lives=3"
+within_s = 10
+
+[[step]]
+kind = "edit"
+patch = "edits/member.edit"
+
+[[step]]
+kind = "reload"
+within_s = 90
+expect_error = "CML3103"
+
+[[step]]
+kind = "expect_stdout"
+regex = "TICK n=\\d+ mark=2 score=\\d+ lives=3"
+within_s = 10
+
+[[step]]
+kind = "edit"
+patch = "edits/member_undo.edit"
+
+[[step]]
+kind = "edit"
+patch = "edits/array.edit"
+
+[[step]]
+kind = "reload"
+within_s = 90
+expect_error = "CML3105"
+
+[[step]]
+kind = "expect_stdout"
+regex = "TICK n=\\d+ mark=2 score=\\d+ lives=3"
+within_s = 10
+
+[[step]]
+kind = "edit"
+patch = "edits/array_undo.edit"
+
+[[step]]
+kind = "edit"
+patch = "edits/harmless.edit"
+
+[[step]]
+kind = "reload"
+within_s = 90
+
+[[step]]
+kind = "expect_stdout"
+regex = "TICK n=\\d+ mark=3 score=\\d+ lives=3"
+within_s = 10
+
+[[step]]
+kind = "set_option"
+option = "accept_layout_changes"
+value = true
+
+[[step]]
+kind = "edit"
+patch = "edits/accepted.edit"
+
+[[step]]
+kind = "reload"
+within_s = 90
+
+[[step]]
+kind = "expect_diag"
+id = "CML3103"
+within_s = 10
+expect_text = "'Player': member 'unused' was added"
+
+[[step]]
+kind = "expect_stdout"
+regex = "TICK n=\\d+ mark=4 score=\\d+ lives=3"
+within_s = 10
+
+[[step]]
+kind = "expect_stdout"
+regex = "TICK n=\\d+ mark=4 score=\\d+ lives=3"
+within_s = 10
+
+[[step]]
+kind = "expect_monotonic"
+key = "score"
+min_samples = 20

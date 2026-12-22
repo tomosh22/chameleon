@@ -75,6 +75,19 @@ public:
     // section of the object could not be read.
     std::optional<std::vector<pdb::FileChecksum>> inlinee_files(std::uint32_t id);
 
+    // WP-72: the object's type records (nullptr when they are unreadable), and the indices of its class, struct and union definitions
+    // from `first` on (0: all). nullopt with `why` when they cannot be read completely.
+    const pdb::TypeSource* types();
+    std::optional<std::vector<std::uint32_t>> definitions(std::uint32_t first, std::string* why);
+    // WP-72: the variables the object defines, file scope and function-local, that a debug record names.
+    struct Variable {
+        std::string name;  // as recorded ("ns::table")
+        std::uint32_t type_index = 0;
+        std::uint32_t section = 0;  // 1-based
+        std::uint32_t value = 0;
+    };
+    std::vector<Variable> variables();
+
     // Where the types came from; NotRead before the first at().
     ObjectTypeOrigin origin() const noexcept { return origin_; }
     // Unreadable: why. DebugT / TypeServer: a note ("precompiled types are not resolved", the PDB path).

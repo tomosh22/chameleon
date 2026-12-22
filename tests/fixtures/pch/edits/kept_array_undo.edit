@@ -1,0 +1,11 @@
+--- a/kept.cpp
++++ b/kept.cpp
+@@ -10,7 +10,7 @@
+     PchPoint last = {20, 12};
+ };
+ PchKept g_pch_kept;
+-int g_pch_table[3] = {0, 0, 0};
++int g_pch_table[2] = {0, 0};
+ 
+ int pch_kept()
+ {

@@ -817,7 +817,8 @@ packages in parallel. WP-32 depends on the other three and merges last.
 | CML1700–1749 | WP-29 CMake integration (configure-time messages of `chameleon_enable`) |
 | CML5990–5993 | WP-30 VS Code extension (client-side failures: no broker, pipe lost, unsupported broker) |
 | CML5994–5997 | WP-31 Visual Studio extension (same, plus re-attach failures) |
-| CML5998–5999 | WP-32 licensing hook |
+| CML5987–5989, CML5998–5999 | Licensing (WP-32, ADR-0050) |
+| CML3103, CML3105–3106 | Layout comparison (WP-72, ADR-0051) |
 
 **Directories.** WP-29: `integrations/cmake/`, `cmake/` install and export rules, the top-level `CMakeLists.txt`
 (`project(... VERSION)`, install and export), and `tests/fixtures/CmlFixture.cmake`. WP-30: `integrations/vscode/`. WP-31:
@@ -1886,3 +1887,80 @@ cl only. Review: high.
 
 WP-68, WP-69 and WP-70 share `bind_plan.cpp`: whoever merges second merges main and re-runs CI. R-64 (the build tree's `.obj` as identity
 evidence) waits until R-76/R-80 show which over-refusals remain. Rules as in ADR-0043.
+
+---
+
+## ADR-0050 Licensing: offline signed keys, a trial that starts by itself, and what a refusal may touch (R-32)
+
+**Date:** 2026-12-22 · **Status:** Accepted (the commercial terms are the owner's: `docs/SELLING.md`)
+
+**Context.** `core/cml_license` was a seam with a provider that always allows, so a package could not be sold. The users are C++
+developers, often behind firewalls or on machines without a network; the broker sits in their edit loop, and the agent in their process.
+
+**Decision.**
+- **Offline keys.** A key is `CML1.<payload>.<signature>`: JSON signed with Ed25519. The broker holds the public key only
+  (`CML_LICENSE_PUBLIC_KEYS`, a list, so that the key can be rotated); the vendor issues keys with `tools/licensing/license.mjs`.
+  No activation, no server, nothing leaves the machine. Rejected: online activation (a service that must never be down, and a privacy
+  question), and floating seats (needs a server at the customer). Seats are stated in the key and agreed in the contract, not counted.
+- **Two kinds.** `expires` is a subscription: it works until that day plus 14 days of grace. `updates_until` is perpetual: it works
+  without an end for every release made up to that day (`CML_RELEASE_DATE` is compiled in, the customer's clock is not asked).
+- **Trial.** 30 days with every feature, from the first start of a broker. The day is kept in `%APPDATA%\Chameleon\trial.json`, in the
+  open. Deleting the file starts another trial; hiding it better would cost honest users trust and stop nobody who is determined.
+- **What a refusal does.** The broker starts, answers `status` and says why; it refuses `reload` and `restart` with CML5998. It asks again
+  at every request while it refuses, so that `cml_broker license install` works without restarting anything. Once it has allowed, it allows until it ends: a licence that runs out
+  never stops a session. `revert`, the crash dialog and everything the agent does by itself are never refused.
+- **When the check itself fails** (the trial's day cannot be written): CML5999, a warning, and the broker works.
+- **Development builds** have no public key, use the no-op provider and enforce nothing; no test depends on a licence. `status` then has
+  no `license` member. `package.ps1 -Strict` fails without a key, so that an unlicensed build cannot be released by accident.
+- **Monocypher 4.0.3** (BSD-2-Clause or CC0) is vendored for the check: two source files, no allocation, audited.
+
+**Consequences.** Anyone who patches the broker can remove the check; that is true of every offline scheme and accepted. A lost private key means
+a new key pair and a new release that carries both public keys. A leaked one means the same, with the old key dropped and customers' keys reissued.
+Ids: CML5987 (ends soon), CML5988 (not a key), CML5989 (cannot store it), CML5998 (refused), CML5999 (check failed). This
+replaces the statement in ADR-0038's WP-32 that a refusal ends the broker with exit code 1.
+
+---
+
+## ADR-0051 Layout changes are refused, by comparing types (WP-72, R-87)
+
+**Date:** 2026-12-22 · **Status:** Accepted
+
+**Context.** The planner pairs old and new by name. An edit that adds a member to a class, adds a virtual function or makes a global array
+longer produced a plan without a complaint, and the new code then ran on objects of the old shape: reads and writes past their end. The plan (§1)
+promised CML3103 for this; WP-07 and WP-18 deferred it because nothing could read type records then. WP-37, WP-46 and WP-66 have
+added those readers since.
+
+**Decision.**
+- After the bind plan and its proofs, `check_type_layouts` compares every class, struct and union **defined in the patch object** with the
+  definitions of the same exact unique name in the module's PDB. When translation units disagree on a type, any equal definition is enough. Compared: size, bases, data
+  members by name (offset, type), virtual functions the class introduces, and the length of its virtual function table (a base class may be defined elsewhere).
+- Every variable that keeps its old storage has its recorded type compared as well (CML3105).
+- **Types are compared as storage:** `const`, and an integer or enum of the same size, are no difference. A member that has only another name is none either.
+- **Refused, not warned.** The failure is memory corruption at some later time in code the user did not touch; a warning that scrolls past is not enough. The
+  way out for programs that convert their objects is an option of the session, `accept_layout_changes`.
+- The advice is a real build and start. Hot-restart starts the *old* build and then patches it, so its globals are of the old layout too.
+- What a patch introduces is remembered per module (`PatchedTypes`), compared with the next patch, and taken back by a revert.
+- **Never a guess:** no verdict on lambdas and unnamed types (their names count), on types the PDB only declares, or on records that cannot be read. With `/Zi` and a precompiled header the
+  object's types are in a copy of the target's compiler PDB, so only the types this compile appended are judged.
+
+**Consequences.** Adding a member to a struct that has no live object is refused as well; that cannot be seen from outside. The check costs
+0.6 s for a file with 20,000 classes and 20,000 variables in an unoptimised build, and is not measurable for usual files.
+
+---
+
+## ADR-0052 How the product is packaged, installed and signed (R-31, R-33, R-34)
+
+**Date:** 2026-12-22 · **Status:** Accepted
+
+**Decision.**
+- **One tree, two forms.** `tools/package/package.ps1` builds the tree once; the ZIP and the installer hold the same files. Whoever may not run installers can unpack.
+- **NSIS, for the current user, without administrator rights.** Developers often have none, and nothing Chameleon does needs them. NSIS is free, scriptable and preinstalled on
+  the CI image. Rejected: MSI/WiX (its strength, central deployment, is for a later enterprise request) and MSIX (its container
+  does not fit a program that starts other people's processes and loads a DLL into them).
+- **Everything that Windows loads is signed** and time-stamped: programs, DLLs, the uninstaller inside the installer, and the installer. `sign.ps1` takes a certificate file, a
+  thumbprint or Azure Artifact Signing. The secrets are taken out of the environment at the start and given to the signing tool only, so no compiler or build script sees them.
+- **A release cannot be half done.** `-Strict` fails without a licence public key; `-RequireSigned` fails without a certificate; the release workflow
+  makes a *draft* release that a person publishes.
+- **CI proves the package, not the build tree:** `package.yml` unpacks the ZIP into another directory, reloads with it, installs, uses and uninstalls it, with a key pair and
+  a self-signed certificate that exist only for that run.
+- **Crash dumps stay on the machine.** The broker and the application write a dump into the user's own folder and say where; sending it is the user's decision.

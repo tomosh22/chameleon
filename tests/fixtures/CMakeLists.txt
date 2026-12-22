@@ -44,6 +44,7 @@ endforeach()
 # Wave 10 fixture directories (ADR-0042), one line per work package.
 add_subdirectory(static_overloads)  # WP-37
 add_subdirectory(lambda_statics)    # WP-37
+add_subdirectory(type_layouts)      # WP-72
 
 # Wave 7 fixture directories (ADR-0035, ADR-0036), built only once a work package adds them.
 foreach(_cml_m7 crash_reexecute perf inject static_lib c_statics)
@@ -69,3 +70,4 @@ add_subdirectory(jump_tables)         # WP-49 (switches: jump tables in the func
 add_subdirectory(cross_module_atomic) # WP-54 (a header edit over an exe and its DLL, the DLL's TU refused)
 add_subdirectory(inlined_owner_o2)    # WP-57 (/O2 /Ob2: an own static next to a std::sort with a lambda)
 add_subdirectory(guard_bits)          # WP-63 (/O2 /Ob2: an inline function keeps `static int n = 0;` and gains a dynamic static)
+add_subdirectory(norecord_o2)         # WP-69 (/O2 /Ob2, /OPT:REF: lambda statics cl records nowhere)

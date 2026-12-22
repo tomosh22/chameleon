@@ -4,8 +4,8 @@
 
 #include "cml/util/diag.h"
 
-// Licensing hook (WP-32). Commercial enforcement is outside the engineering plan: this library defines the seam and a
-// no-op implementation, so that a later commercial build can replace the provider without touching the broker.
+// Licensing (WP-32, ADR-0050). This header is the seam: a provider answers whether this installation may be used. The no-op
+// provider (every development build) always allows; commercial.h has the provider of a build that is sold.
 //
 //   cml::license::Context context;
 //   context.product_version = cml::core::version_string();
@@ -32,6 +32,14 @@ struct Status {
     std::string holder;   // who the licence is for ("" when not applicable)
     std::string detail;   // one line for the log ("no-op licence provider: all features enabled")
     cml::Diag diag;       // set (valid()) for Refused and Failed
+
+    // For display (`status`, `cml_broker license`, the editors). Never the key itself.
+    std::string state = "development";  // development | trial | licensed | grace | refused | unknown
+    std::string id;
+    std::string plan;
+    std::string ends;       // YYYY-MM-DD: the last day of the subscription or trial; "" when it does not end
+    int days_left = -1;     // until `ends`; -1 when it does not end
+    cml::Diag notice;       // set (valid()) while allowed, when the user should act soon (CML5987)
 
     bool allowed() const noexcept { return verdict == Verdict::Allowed; }
 };

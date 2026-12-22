@@ -18,12 +18,14 @@
 #include <set>
 #include <thread>
 
+#include "../pdb/type_builder.h"
 #include "../bind/synth.h"
 #include "../bind/worlds.h"
 #include "../pdb/test_util.h"
 #include "../pe/pe_builder.h"
 #include "cml/core/control_server.h"
 #include "cml/core/process_registry.h"
+#include "cml/core/license_gate.h"
 #include "cml/core/reload_service.h"
 #include "cml/core/restart.h"
 #include "cml/core/revert.h"
@@ -79,7 +81,7 @@ public:
 // Object bytes of the patched TU: compute_value (hooked), reading g_tick and calling fixture_note (both bound to
 // the old image), optionally calling `callee` (a symbol the registry may know).
 // `const_fill` >= 0 also defines `g_const` (8 bytes of that value), data the old image owns (Rig(..., const_symbol = true)).
-std::vector<std::byte> make_object(const std::string& callee = {}, bool define_helper = false, const std::string& unknown_symbol = {}, int const_fill = -1) {
+std::vector<std::byte> make_object(const std::string& callee = {}, bool define_helper = false, const std::string& unknown_symbol = {}, int const_fill = -1, int rec_size = 0) {
     SynthObj o;
     auto f = o.function("?compute_value@@YAHXZ", true, 32);
     const std::uint32_t tick = o.undefined("?g_tick@@3HA");
@@ -103,6 +105,11 @@ std::vector<std::byte> make_object(const std::string& callee = {}, bool define_h
         for (std::byte& b : o.model().sections[sec - 1].data) {
             b = static_cast<std::byte>(const_fill);
         }
+    }
+    if (rec_size != 0) {  // WP-72: the object's debug information defines `struct Rec` of this size, without members
+        const std::uint8_t t[] = {4, 0, 0, 0, 26, 0, 0x05, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, static_cast<std::uint8_t>(rec_size), 0, 'R', 'e', 'c', 0, 0xF2, 0xF1};
+        const std::uint32_t sec = o.section(".debug$T", 0x42100040u, sizeof t);
+        std::transform(std::begin(t), std::end(t), o.model().sections[sec - 1].data.begin(), [](std::uint8_t v) { return static_cast<std::byte>(v); });
     }
     Built b = o.build();
     return std::vector<std::byte>(b.owned->bytes.begin(), b.owned->bytes.end());
@@ -202,6 +209,7 @@ struct Rig {
         if (const_symbol) {
             w.pub_data("?g_const@@3HB", 0x30, SynthWorld::kRdataSec);  // WP-25: data of the old image (RVA 0x2030, in the synthetic PE's .rdata)
         }
+        w.spec.tpi.record(testpdb::kLfPointer, testpdb::lf_pointer(testpdb::kTInt));  // WP-72: a PDB of a real program always has types
         w.spec.guid = kGuid;
         w.spec.age = 5;
         const std::string pdb = dir.file("app.pdb");
@@ -1044,6 +1052,41 @@ TEST_CASE("revert last, then last again, then nothing: LIFO, and CML5850 when no
     REQUIRE_FALSE(third.has_value());
     CHECK(third.error().id() == "CML5850");
     CHECK(rig.seen<ipc::InstallHooks>().size() == 4);  // two applied + two reverted; the refused third sent nothing
+}
+
+TEST_CASE("WP-72: a changed layout refuses the reload, accept_layout_changes warns instead, and a revert brings the old layout back") {
+    QuietLogs quiet;
+    Rig rig;
+    rig.enable();
+    rig.object = make_object({}, false, {}, -1, 4);  // Rec is new to the program: remembered
+    rig.changed();
+    Result<Value> first = rig.reload();
+    REQUIRE_MESSAGE(first.has_value(), first.error().format());
+    REQUIRE(rig.module->patched_types.types.count("Rec") == 1);
+    CHECK(rig.module->patched_types.types.at("Rec").size == 4);
+
+    rig.object = make_object({}, false, {}, -1, 8);
+    rig.changed();
+    Result<Value> refused = rig.reload();
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().id() == "CML3103");
+    CHECK(refused.error().message.find("'Rec': 4 -> 8 bytes") != std::string::npos);
+    CHECK(rig.module->generation == 1);
+    CHECK(rig.seen<ipc::LoadPatch>().size() == 1);  // nothing went to the process
+    CHECK(rig.module->patched_types.types.at("Rec").size == 4);
+
+    rig.option("accept_layout_changes", Value::boolean(true));
+    rig.option("narrow_hooks", Value::boolean(false));  // the code is the same; this test wants the patch
+    rig.changed();
+    Result<Value> accepted = rig.reload();
+    REQUIRE_MESSAGE(accepted.has_value(), accepted.error().format());
+    CHECK(rig.module->generation == 2);
+    CHECK(rig.module->patched_types.types.at("Rec").size == 8);
+
+    REQUIRE(revert_with(rig, "last").has_value());
+    CHECK(rig.module->patched_types.types.at("Rec").size == 4);
+    REQUIRE(revert_with(rig, "all").has_value());
+    CHECK(rig.module->patched_types.empty());
 }
 
 TEST_CASE("revert: the reload that follows recompiles the files again (the source baseline went back)") {
@@ -6285,3 +6328,113 @@ TEST_CASE("WP-45 review 4: a broker that shuts down while the re-apply worker re
     CHECK(count_diag_id(rig, "CML5600") == 0);
 }
 #endif  // _WIN32
+
+// --- ADR-0050: the licence gate ------------------------------------------------------------------------------------
+
+namespace {
+
+license::Status refused_licence() {
+    license::Status s;
+    s.verdict = license::Verdict::Refused;
+    s.state = "refused";
+    s.diag = Diag::make(5998, "the trial has ended", "Install a licence.");
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("licence gate: it asks again only while the answer is no, and a yes is kept for good") {
+    int asked = 0;
+    license::Status answer = refused_licence();
+    LicenseGate gate([&] {
+        ++asked;
+        return answer;
+    });
+    CHECK(asked == 1);
+    REQUIRE(gate.refusal().has_value());
+    CHECK(gate.refusal()->id() == "CML5998");
+    CHECK(asked == 3);
+    CHECK(gate.status().state == "refused");
+    CHECK(asked == 4);  // so that the editors see a new licence before the next reload
+
+    answer = license::Status{};
+    answer.state = "licensed";
+    CHECK_FALSE(gate.refusal().has_value());
+    CHECK(gate.status().state == "licensed");
+    answer = refused_licence();  // the licence runs out during the session
+    CHECK_FALSE(gate.refusal().has_value());
+    CHECK(gate.status().state == "licensed");
+    CHECK(asked == 5);
+}
+
+TEST_CASE("licence gate: a check that could not be completed lets the broker work") {
+    license::Status failed;
+    failed.verdict = license::Verdict::Failed;
+    failed.diag = Diag::make(5999, "cannot write the trial file", "");
+    LicenseGate gate([&] { return failed; });
+    CHECK_FALSE(gate.refusal().has_value());
+}
+
+TEST_CASE("reload without a licence: refused before anything runs, answered and (for a save) published; revert still works") {
+    QuietLogs quiet;
+    Rig rig;
+    rig.enable();
+    apply_two_patches(rig);
+    const int compiled = rig.compile_calls;
+    const std::uint64_t generation = rig.service->generation();
+    bool licensed = false;
+    LicenseGate gate([&] { return licensed ? license::Status{} : refused_licence(); });
+    rig.service->set_gate([&] { return gate.refusal(); });
+
+    ControlContext context;
+    context.service = rig.service.get();
+    context.license = &gate;
+    const auto call = [&](const std::string& line) {
+        Result<Value> parsed = ipc::json::parse(handle_control_line(line, context));
+        REQUIRE(parsed.has_value());
+        return *parsed;
+    };
+    const Value refused = call(R"({"id":1,"cmd":"reload"})");
+    CHECK_FALSE(refused.get_bool("ok"));
+    REQUIRE(refused.find("diag") != nullptr);
+    CHECK(refused.find("diag")->get_string("id") == "CML5998");
+
+    CHECK(rig.service->reload_for_save() == SaveWatcherHooks::ReloadResult::Failed);
+    const std::vector<std::string> ids = rig.events->diag_ids();
+    CHECK(std::count(ids.begin(), ids.end(), "CML5998") == 1);  // the save's; the answered request publishes none
+
+    CHECK(rig.compile_calls == compiled);
+    CHECK(rig.service->generation() == generation);
+    CHECK(call(R"({"id":2,"cmd":"revert","args":{"scope":"last"}})").get_bool("ok"));
+
+    licensed = true;  // `cml_broker license install`: the same broker goes on
+    CHECK(call(R"({"id":3,"cmd":"reload"})").get_bool("ok"));
+}
+
+TEST_CASE("status: the licence is reported when this build enforces one, and read back by the clients' parser") {
+    license::Status s;
+    s.state = "trial";
+    s.holder = "";
+    s.ends = "2027-01-20";
+    s.days_left = 5;
+    s.notice = Diag::make(5987, "the trial ends in 5 days", "Buy a licence.");
+    LicenseGate gate([&] { return s; });
+    ControlContext context;
+    context.version = "0.1.0";
+    context.license = &gate;
+    Result<Value> answer = ipc::json::parse(handle_control_line(R"({"id":1,"cmd":"status"})", context));
+    REQUIRE(answer.has_value());
+    REQUIRE(answer->find("result") != nullptr);
+    const Result<ipc::StatusReport> report = ipc::status_from_json(*answer->find("result"));
+    REQUIRE(report.has_value());
+    REQUIRE(report->license.has_value());
+    CHECK(report->license->state == "trial");
+    CHECK(report->license->ends == "2027-01-20");
+    CHECK(report->license->days_left == 5);
+    CHECK(report->license->message == "the trial ends in 5 days");
+
+    context.license = nullptr;
+    answer = ipc::json::parse(handle_control_line(R"({"id":1,"cmd":"status"})", context));
+    REQUIRE(answer.has_value());
+    CHECK(answer->find("result")->find("license") == nullptr);
+}

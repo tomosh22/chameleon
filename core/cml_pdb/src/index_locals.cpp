@@ -6,6 +6,7 @@
 // are classified for the x64 calling convention: integer-class, floating-point class or "not understood" (which makes the
 // caller refuse rather than guess).
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -526,6 +527,55 @@ Result<std::vector<PdbIndex::LocalTypeUse>> PdbIndex::compiland_local_types(std:
     return out;
 }
 
+// ---- WP-70 (R-77): the inline sites of a whole compiland ---------------------------------------------------------------
+
+Result<PdbIndex::CompilandSites> PdbIndex::compiland_inline_sites(std::uint32_t ci) const {
+    const Impl& impl = *impl_;
+    if (ci >= impl.compilands.size()) {
+        return Diag::make(diag::kCompilandOutOfRange, "compiland_inline_sites needs a compiland of this index.", "Pass a compiland index below compiland_count().");
+    }
+    const Compiland& c = impl.compilands[ci];
+    if (c.symbol_stream == 0xFFFF || c.symbol_bytes <= 4 || c.symbol_bytes > impl.msf->stream_size(c.symbol_stream)) {
+        return Diag::make(diag::kBadModuleSymbols, "The symbols of module '" + std::string(c.object_name) + "' in '" + impl.path + "' are unreadable.",
+                          "Rebuild the module so the linker regenerates the PDB.");
+    }
+    CountedBuffer scratch;
+    std::size_t got = 0;
+    const std::uint8_t* data = impl.msf->read_range(c.symbol_stream, 0, c.symbol_bytes, scratch, got);
+    if (data == nullptr || got < c.symbol_bytes) {
+        return Diag::make(diag::kBadModuleSymbols, "The symbols of module '" + std::string(c.object_name) + "' in '" + impl.path + "' cannot be read.",
+                          "Rebuild the module so the linker regenerates the PDB.");
+    }
+    CompilandSites out;
+    for (std::uint64_t off = 4; off < c.symbol_bytes;) {
+        if (c.symbol_bytes - off < 4) {
+            break;
+        }
+        const std::uint32_t reclen = rd16(data + off);
+        if (reclen < 2 || reclen > c.symbol_bytes - off - 2) {
+            return Diag::make(diag::kBadModuleSymbols, "The symbols of module '" + std::string(c.object_name) + "' in '" + impl.path + "' are corrupt (a record leaves the symbol area).",
+                              "Rebuild the module so the linker regenerates the PDB.");
+        }
+        const std::uint16_t k = rd16(data + off + 2);
+        const std::uint8_t* b = data + off + 4;
+        const std::uint32_t n = reclen - 2;
+        off += 2 + reclen;
+        if (k != cv::S_INLINESITE && k != cv::S_INLINESITE2) {
+            continue;
+        }
+        ++out.sites;
+        if (n < 12) {
+            out.readable = false;
+            continue;
+        }
+        const std::uint32_t id = rd32(b + 8);
+        if (std::find(out.inlinees.begin(), out.inlinees.end(), id) == out.inlinees.end()) {
+            out.inlinees.push_back(id);
+        }
+    }
+    return out;
+}
+
 // ---- WP-37 (ADR-0042, amended): the function-local statics of a procedure, with their place in it ---------------------
 
 Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, bool* complete) const {
@@ -659,6 +709,7 @@ Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, b
             if (o.site) {
                 ++s.site_depth;
                 s.site_inlinee = o.inlinee;
+                s.site_nest.push_back(o.inlinee);
             }
         }
         out.push_back(std::move(s));
@@ -669,6 +720,13 @@ Result<std::vector<ProcStatic>> PdbIndex::proc_statics(const SymbolView& proc, b
     if (sites_ok && sites_read != 0 && state == State::Done && opened.empty()) {
         for (ProcStatic& s : out) {
             s.site_known = true;
+        }
+    }
+    // WP-70 (R-77): no site at all, and the procedure closed as it should. Whether cl wrote no site because nothing was inlined or
+    // because /Zo was off is a property of the compiland (compiland_inline_sites), not of the procedure.
+    if (sites_ok && sites == 0 && state == State::Done && opened.empty()) {
+        for (ProcStatic& s : out) {
+            s.site_none = true;
         }
     }
     if (!walked) {

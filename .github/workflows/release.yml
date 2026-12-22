@@ -1,0 +1,157 @@
+name: release
+
+# Makes what customers get (docs/SELLING.md): builds with the vendor's public licence key, signs, tests the zip and the installer, and
+# leaves a DRAFT release. Publishing it stays a person's decision. A tag vX.Y.Z starts it; by hand it can also run without a certificate.
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      allow_unsigned:
+        description: 'Allow a build without a signing certificate (never send one to a customer)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: windows-2022 / signed package and installer
+    runs-on: windows-2022
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CML_LICENSE_PUBLIC_KEYS: ${{ vars.CML_LICENSE_PUBLIC_KEYS }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Version, licence key, documents
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          if ($env:TAG) { node tools/package/check_versions.mjs $env:TAG } else { node tools/package/check_versions.mjs }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not $env:CML_LICENSE_PUBLIC_KEYS) { throw 'the repository variable CML_LICENSE_PUBLIC_KEYS is not set (docs/SELLING.md): this build would enforce no licence' }
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ninja and NSIS
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
+          if (-not (Test-Path "${env:ProgramFiles(x86)}/NSIS/makensis.exe")) { choco install nsis -y --no-progress }
+
+      # Secrets reach this step and the next one only, and package.ps1 shows them to the signing tool alone.
+      - name: Signing certificate
+        env:
+          PFX_BASE64: ${{ secrets.CML_SIGN_PFX_BASE64 }}
+          AZURE_ENDPOINT: ${{ secrets.CML_SIGN_AZURE_ENDPOINT }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+        run: |
+          if ($env:PFX_BASE64) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
+            "CML_SIGN_PFX=$pfx" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          } elseif ($env:AZURE_ENDPOINT) {
+            $dir = Join-Path $env:RUNNER_TEMP 'azure-signing'
+            nuget install Microsoft.Trusted.Signing.Client -Version 1.0.95 -ExcludeVersion -OutputDirectory $dir -Source https://api.nuget.org/v3/index.json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $dlib = Join-Path $dir 'Microsoft.Trusted.Signing.Client\bin\x64\Azure.CodeSigning.Dlib.dll'
+            if (-not (Test-Path $dlib)) { throw "the signing package holds no $dlib" }
+            "CML_SIGN_AZURE_DLIB=$dlib" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          } elseif ($env:ALLOW_UNSIGNED -ne 'true') {
+            throw 'no signing certificate is configured (docs/SELLING.md); start the workflow by hand with allow_unsigned for a trial run'
+          } else {
+            'UNSIGNED BUILD: not for customers' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Build and sign
+        env:
+          CML_SIGN_PFX_PASSWORD: ${{ secrets.CML_SIGN_PFX_PASSWORD }}
+          CML_SIGN_AZURE_ENDPOINT: ${{ secrets.CML_SIGN_AZURE_ENDPOINT }}
+          CML_SIGN_AZURE_ACCOUNT: ${{ secrets.CML_SIGN_AZURE_ACCOUNT }}
+          CML_SIGN_AZURE_PROFILE: ${{ secrets.CML_SIGN_AZURE_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          COMPANY: ${{ vars.CML_COMPANY_NAME }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+        run: |
+          if ($env:CML_SIGN_PFX) { $env:CML_SIGN_AZURE_ENDPOINT = $null }  # one certificate: the .pfx wins
+          $more = @{}
+          if ($env:COMPANY) { $more.Company = $env:COMPANY }
+          if ($env:ALLOW_UNSIGNED -ne 'true') { $more.RequireSigned = $true }
+          ./tools/package/package.ps1 -OutDir build/package -Strict -Installer @more
+          exit $LASTEXITCODE
+
+      - name: Remove the certificate
+        if: always()
+        run: |
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP 'signing.pfx')
+          'CML_SIGN_PFX=' | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Test the zip and the installer
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'unzipped'
+          $zip = Get-ChildItem build/package -Filter 'chameleon-*-win64.zip' | Select-Object -First 1
+          Expand-Archive -Path $zip.FullName -DestinationPath $dest
+          $root = (Get-ChildItem $dest -Directory | Select-Object -First 1).FullName
+          ./tools/package/smoke.ps1 -Root $root -Work (Join-Path $env:RUNNER_TEMP 'smoke')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tools/package/installer_smoke.ps1 -Setup (Get-ChildItem build/package -Filter 'chameleon-*-setup.exe' | Select-Object -First 1).FullName
+          exit $LASTEXITCODE
+
+      - name: Collect
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, symbols | Out-Null
+          Copy-Item build/package/chameleon-*-win64-setup.exe, build/package/chameleon-*-win64.zip dist
+          Copy-Item build/package/chameleon-*-win64-symbols.zip symbols
+          $sums = Get-ChildItem dist -File | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant(), $_.Name }
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist/SHA256SUMS.txt'), (($sums -join "`n") + "`n"))
+          Get-Content dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+      # Keep this one yourself: a customer's crash dump cannot be read without it, and GitHub deletes artifacts after 90 days.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: symbols-keep-private
+          path: symbols/
+          retention-days: 90
+          if-no-files-found: error
+
+  draft:
+    name: draft release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" --draft --verify-tag --title "Chameleon ${TAG#v}" --generate-notes

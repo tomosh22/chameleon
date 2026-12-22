@@ -21,7 +21,19 @@ TEST_CASE("tick_values reads whole-word keys of TICK lines only") {
     CHECK(v == std::vector<long long>{1, 2, -5});
     CHECK(tick_values(out, "n") == std::vector<long long>{0, 1, 2, 3, 4});
     CHECK(tick_values("", "calls").empty());
-    CHECK(tick_values("TICK calls=4", "calls") == std::vector<long long>{4});
+    CHECK(tick_values("TICK calls=4\n", "calls") == std::vector<long long>{4});
+}
+
+TEST_CASE("a TICK line the fixture is still writing is not a sample") {
+    // main CI 46215360401: the read ended inside "nest=700034", and the 7000 it left was reported as a reset static.
+    const std::string finished = "TICK n=32 nest=700032\nTICK n=33 nest=700033\n";
+    const std::string output = finished + "TICK n=34 nest=7000";
+    CHECK(tick_values(output, "nest") == std::vector<long long>{700032, 700033});
+    CHECK(check_monotonic(output, "nest", 2).has_value());
+    CHECK_FALSE(monotonic_samples_ready(output, 0, "nest", 3, 0));
+    CHECK(tick_values(output + "34\n", "nest") == std::vector<long long>{700032, 700033, 700034});
+    // A reset in a finished line is still a reset.
+    CHECK_FALSE(check_monotonic(output + "\n", "nest", 3).has_value());
 }
 
 TEST_CASE("check_monotonic accepts a counter that keeps counting across a patch") {

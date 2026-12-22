@@ -71,6 +71,7 @@ cml_add_unit_test(proc SOURCES lib/test_proc.cpp lib/test_proc_address_space.cpp
 if(WIN32)
     # WP-11: named-pipe transport tests (real pipes, in-process client and server threads).
     target_sources(cml_test_ipc PRIVATE lib/test_ipc_pipe.cpp)
+    target_sources(cml_test_proc PRIVATE lib/test_crash_dump.cpp)
     set_tests_properties(unit.ipc unit.proc PROPERTIES TIMEOUT 120)
 endif()
 add_subdirectory(toolchain)  # WP-05: unit.toolchain
@@ -113,10 +114,13 @@ cml_add_unit_test(broker_core
         broker/test_restart.cpp
         # WP-20: crash -> patch -> continue (broker side)
         broker/test_exceptions.cpp
+        # ADR-0050: `cml_broker license`
+        broker/test_license_command.cpp
     LIBS cml_core)
 # WP-49: hook narrowing on switch objects of this cell's compiler at /Od and /O2 (broker/jump_tables/objects.cmake). Local
 # override for portable syntax-check builds: CML_TEST_JUMP_TABLE_OBJECTS = a directory holding switches_<Od|O2>_<plain|swapped>.obj.
 if(MSVC)
+    target_compile_options(cml_test_broker_core PRIVATE /bigobj)  # test_reload.cpp: over 65,279 sections with some versions of cl (C1128)
     include(broker/jump_tables/objects.cmake)
 elseif(CML_TEST_JUMP_TABLE_OBJECTS)
     target_sources(cml_test_broker_core PRIVATE broker/test_jump_tables.cpp)

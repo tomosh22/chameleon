@@ -627,6 +627,7 @@ Result<BuildEnv> PdbIndex::build_env(std::uint32_t ci) const {
             }
             if (sr == StrResult::Missing) {
                 value.clear();
+                env.missing.emplace_back(kKeys[i]);
             }
         }
         env.pairs.emplace_back(kKeys[i], std::move(value));

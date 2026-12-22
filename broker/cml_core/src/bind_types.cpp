@@ -341,6 +341,70 @@ std::optional<std::string> ObjectSignatures::class_layout(const std::string& uni
     return pdb::udt_layout(*types_, definition, why);
 }
 
+const pdb::TypeSource* ObjectSignatures::types() {
+    if (!loaded_) {
+        load();
+    }
+    return types_;
+}
+
+std::optional<std::vector<std::uint32_t>> ObjectSignatures::definitions(std::uint32_t first, std::string* why) {
+    if (types() == nullptr) {
+        *why = unknown_.why;
+        return std::nullopt;
+    }
+    std::vector<std::uint32_t> out;
+    const auto visit = [&](std::uint32_t index, const pdb::TypeRecord& record) {
+        if (index >= first && pdb::udt_definition_size(record)) {
+            out.push_back(index);
+        }
+    };
+    if (object_types_ != nullptr) {
+        for (std::uint32_t i = 0; i < object_types_->record_count(); ++i) {
+            pdb::TypeRecord record;
+            if (object_types_->find_type(object_types_->first_index() + i, record)) {
+                visit(object_types_->first_index() + i, record);
+            }
+        }
+    } else if (!type_server_->walk_types(visit)) {
+        *why = "the type server's types cannot be read completely";
+        return std::nullopt;
+    }
+    return out;
+}
+
+std::vector<ObjectSignatures::Variable> ObjectSignatures::variables() {
+    std::vector<Variable> out;
+    for (const coff::Section& sec : object_.sections()) {
+        if (sec.name != ".debug$S" || sec.data.empty()) {
+            continue;
+        }
+        const std::span<const std::uint8_t> bytes = bytes_of(sec.data);
+        const Result<std::vector<pdb::ObjectVariable>> records = pdb::read_object_variables(bytes);
+        if (!records || records->empty()) {
+            continue;
+        }
+        std::unordered_map<std::uint32_t, std::uint32_t> secrel;  // site -> symbol index
+        for (const coff::Relocation& r : object_.relocations(sec)) {
+            if (r.type == coff::RelocType::SecRel) {
+                secrel.emplace(r.virtual_address, r.symbol_index);
+            }
+        }
+        for (const pdb::ObjectVariable& v : *records) {
+            const auto site = secrel.find(v.offset_field);
+            const coff::Symbol* target = site == secrel.end() ? nullptr : object_.symbol_at(site->second);
+            if (target == nullptr || target->section_number <= 0) {
+                continue;
+            }
+            const std::uint64_t at = static_cast<std::uint64_t>(target->value) + rd32(bytes.data() + v.offset_field);
+            if (at <= 0xFFFFFFFFull) {
+                out.push_back({v.name, v.type_index, static_cast<std::uint32_t>(target->section_number), static_cast<std::uint32_t>(at)});
+            }
+        }
+    }
+    return out;
+}
+
 std::optional<std::string> ObjectSignatures::type_text(std::uint32_t type_index, std::string* why) {
     if (!loaded_) {
         load();

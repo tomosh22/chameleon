@@ -908,6 +908,30 @@ TEST_CASE("restart: reloads are refused busy while a restart runs, and the basel
     }
 }
 
+TEST_CASE("restart without a licence (ADR-0050): refused before the process is touched; one that was let through keeps its edits") {
+    QuietLogs quiet;
+    {
+        Rig rig;
+        rig.service.set_gate([] { return std::optional<Diag>(Diag::make(5998, "the trial has ended", "Install a licence.")); });
+        Result<Value> result = rig.service.restart(args_for(100, 10000));
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().id() == "CML5998");
+        CHECK(rig.logged().empty());
+    }
+    {
+        Rig rig;
+        int asked = 0;
+        rig.service.set_gate([&]() -> std::optional<Diag> {
+            // Yes to the restart itself, no to everything after it: the reload inside the restart must not ask.
+            return ++asked == 1 ? std::nullopt : std::optional<Diag>(Diag::make(5998, "the trial has ended", ""));
+        });
+        Result<Value> result = rig.service.restart(args_for(100, 10000));
+        REQUIRE(result.has_value());
+        CHECK(asked == 1);
+        CHECK(result->find("reapply_error") == nullptr);
+    }
+}
+
 TEST_CASE("restart: a restart cannot start while a reload runs") {
     QuietLogs quiet;
     Rig rig;

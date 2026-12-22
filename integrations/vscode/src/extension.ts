@@ -42,6 +42,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const stamp = (text: string): string => stampLine(text, new Date());
 
   const refreshBar = (): void => {
+    const licence = session.status?.license;
     const input: StatusBarInput = {
       state: session.state,
       reloading,
@@ -52,6 +53,7 @@ export function activate(context: vscode.ExtensionContext): void {
       missing: session.missingCapabilities,
       brokerVersion: session.status?.version || undefined,
       problem: session.lastProblem ? formatDiag(session.lastProblem) : undefined,
+      license: licence ? { refused: licence.state === "refused", message: licence.message } : undefined,
     };
     const m = statusBarModel(input);
     bar.text = m.text;
@@ -98,6 +100,9 @@ export function activate(context: vscode.ExtensionContext): void {
       const missing = session.missingCapabilities;
       if (missing.length > 0) {
         log(stamp(`${ids.unsupportedBroker}: this broker lacks ${missing.join(", ")}; the matching commands are disabled`));
+      }
+      if (session.status?.license?.message) {
+        log(stamp(`licence: ${session.status.license.message}`));
       }
     } else if (s === "disconnected") {
       reloading = false;

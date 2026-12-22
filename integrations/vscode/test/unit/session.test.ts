@@ -2,7 +2,7 @@ import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ControlEvent } from "../../src/controlClient";
 import { DiagError } from "../../src/diagIds";
-import { Session } from "../../src/session";
+import { Session, parseStatus } from "../../src/session";
 import { FakeServer, STATUS_ALL, sleep, testPipePath, waitFor } from "./fakeServer";
 
 function makeSession(pipe: string, watch = false): Session {
@@ -30,6 +30,20 @@ function broker(pipe: string, status: Record<string, unknown> = STATUS_ALL, extr
     return { diag: { id: "CML5402", message: `unknown command '${cmd}'`, action: "use status" } };
   });
 }
+
+describe("parseStatus", () => {
+  it("reads the licence of a broker that enforces one, and nothing from others (ADR-0050)", () => {
+    assert.equal(parseStatus({ ...STATUS_ALL }).license, undefined);
+    assert.equal(parseStatus({ ...STATUS_ALL, license: "x" }).license, undefined);
+    assert.deepEqual(parseStatus({ ...STATUS_ALL, license: { state: "trial", ends: "2027-01-20", days_left: 3, message: "m" } }).license, {
+      state: "trial",
+      holder: "",
+      ends: "2027-01-20",
+      daysLeft: 3,
+      message: "m",
+    });
+  });
+});
 
 describe("Session", () => {
   it("connects, reads status, subscribes on a second connection and delivers events", async () => {

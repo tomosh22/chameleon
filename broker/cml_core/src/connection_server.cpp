@@ -14,6 +14,7 @@
 #include "cml/core/control_server.h"
 #include "cml/core/event_bus.h"
 #include "cml/core/exception_service.h"
+#include "cml/core/license_gate.h"
 #include "cml/core/module_event_diag_ids.h"
 #include "cml/core/pipeline.h"
 #include "cml/core/process_registry.h"
@@ -232,6 +233,9 @@ Result<ServerExit> ConnectionServer::run() {
         native = native_pipeline_env();
     }
     ReloadService service(options_.pipeline_env != nullptr ? *options_.pipeline_env : native, &events_, options_.session_dir);
+    if (options_.license != nullptr) {
+        service.set_gate([gate = options_.license] { return gate->refusal(); });
+    }
     shared.service = &service;
 #if defined(CML_FAULT_INJECTION)
     // WP-44: what inject-failure armed with persist in an earlier broker is armed again.
@@ -259,6 +263,7 @@ Result<ServerExit> ConnectionServer::run() {
         context.version = version_string();
         context.registry = &shared.registry;
         context.service = &service;
+        context.license = options_.license;
         context.exceptions = &exceptions;
         control = std::make_unique<ControlServer>(options_.control_pipe_name, std::move(context));
         Result<void> started = control->start();

@@ -67,6 +67,9 @@ TEST_CASE("patch_applied creates history; a reload result attaches the timings")
     CHECK_FALSE(vm.patches()[0].timing.present);
     CHECK(vm.patches()[0].hooks == 4);
     CHECK(vm.patches()[0].when_ms == 1000);
+    REQUIRE(vm.output().size() == 1);  // the default view says that the reload worked
+    CHECK(vm.output()[0].text == "g.exe patched: 4 functions replaced, 1 new (generation 3)");
+    CHECK(vm.output()[0].severity == OutputSeverity::Info);
     CHECK(vm.generation() == 3);
     ReloadSummary r;
     r.generation = 3;
@@ -245,6 +248,38 @@ TEST_CASE("a command failure and its diag event show the diagnostic once, in eit
         vm.apply_event(ev);
         CHECK(vm.output().size() == after_failure);
     }
+}
+
+TEST_CASE("licence (ADR-0050): shown as the broker reports it; the banner only when there is something to do") {
+    ViewModel vm;
+    fixed_clock(vm);
+    cml::ipc::StatusReport report;
+    vm.apply_status(report);
+    CHECK(vm.license_summary().empty());
+    CHECK(vm.license_banner().empty());
+
+    cml::ipc::StatusLicense licence;
+    licence.state = "trial";
+    licence.days_left = 1;
+    report.license = licence;
+    vm.apply_status(report);
+    CHECK(vm.license_summary() == "Trial, 1 day left");
+    CHECK(vm.license_banner().empty());
+
+    licence.state = "licensed";
+    licence.holder = "Example Ltd";
+    licence.ends = "2027-12-31";
+    report.license = licence;
+    vm.apply_status(report);
+    CHECK(vm.license_summary() == "Licensed to Example Ltd until 2027-12-31");
+
+    licence.state = "refused";
+    licence.message = "the trial ended on 2027-01-20";
+    report.license = licence;
+    vm.apply_status(report);
+    CHECK(vm.license_refused());
+    CHECK(vm.license_summary() == "No valid licence");
+    CHECK(vm.license_banner() == "the trial ended on 2027-01-20");
 }
 
 TEST_CASE("connection loss clears the broker's reload flag") {

@@ -1,0 +1,10 @@
+--- a/logic.h
++++ b/logic.h
+@@ -3,6 +3,7 @@
+ // The program makes one Player on the heap and keeps it. main.cpp and logic.cpp both include this file.
+ struct Player {
+     int score = 0;
++    int armour = 0;
+     int lives = 3;
+ };
+ 

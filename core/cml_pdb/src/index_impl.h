@@ -196,6 +196,11 @@ struct PdbIndex::Impl {
     mutable bool udt_sizes_built = false;
     mutable bool udt_sizes_ok = false;
     mutable std::map<std::string, std::uint64_t> udt_sizes;
+    // WP-72: (hash of the name, type index) of every definition, sorted; built by the first udt_definitions().
+    mutable std::mutex udt_table_mutex;
+    mutable bool udt_table_built = false;
+    mutable std::optional<Diag> udt_table_error;
+    mutable std::vector<std::pair<std::uint64_t, std::uint32_t>> udt_table;
 
     mutable std::unique_ptr<std::atomic<std::uint8_t>[]> module_state;
     mutable std::vector<std::unique_ptr<detail::ModuleSymbols>> module_symbols;

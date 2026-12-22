@@ -139,7 +139,7 @@ try {
     # ---- Step 3: broker (second prompt, left running) -------------------------------------------------------
     $broker = Start-BgPrompt 'broker' @('cd /d C:\chameleon-demo', $setCml, '%CML%\bin\cml_broker.exe --headless --verbose')
     $ok1 = Wait-Log $broker 'cml_broker \S+ pid=\S+ pipe=\S+' 60
-    $ok2 = Wait-Log $broker 'licence check: allowed \(no-op licence provider: all features enabled\)' 30
+    $ok2 = Wait-Log $broker 'licence check: allowed \(.+\)' 30
     Step 8 broker-banner ($ok1 -and $ok2) "banner=$ok1 licence=$ok2 exited=$($broker.Proc.HasExited) log=$(Log-Text $broker)"
 
     # ---- Step 4: program (first prompt, left running) -------------------------------------------------------

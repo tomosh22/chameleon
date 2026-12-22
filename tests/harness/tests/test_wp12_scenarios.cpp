@@ -65,6 +65,26 @@ TEST_CASE("scenario: bad WP-12 keys are CML5411") {
     invalid("kind = \"expect_monotonic\"\nkey = \"a\"\nwithin_s = 3\n");       // unknown key
 }
 
+TEST_CASE("every checked-in scenario parses, and the edits it applies exist") {
+    namespace fs = std::filesystem;
+    std::size_t count = 0;
+    for (const fs::directory_entry& entry : fs::directory_iterator(CML_HARNESS_SCENARIOS_DIR)) {
+        if (entry.path().extension() != ".toml") {
+            continue;
+        }
+        ++count;
+        const cml::Result<Scenario> r = load_scenario(entry.path());
+        REQUIRE_MESSAGE(r.has_value(), entry.path().string() << ": " << (r.has_value() ? std::string() : r.error().format()));
+        for (const Step& s : r->steps) {
+            if (s.kind == StepKind::Edit) {
+                const fs::path edit = fs::path(CML_HARNESS_SCENARIOS_DIR) / ".." / ".." / "fixtures" / r->fixture / s.patch;
+                CHECK_MESSAGE(fs::exists(edit), entry.path().filename().string() << " applies " << s.patch);
+            }
+        }
+    }
+    CHECK(count >= 50);
+}
+
 // Every checked-in scenario is valid and has the shape the CI relies on.
 TEST_CASE("the checked-in M1 scenarios parse and follow the launch / expect / edit / reload / expect pattern") {
     namespace fs = std::filesystem;

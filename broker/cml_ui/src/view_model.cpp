@@ -190,6 +190,7 @@ void ViewModel::apply_status(const ipc::StatusReport& report) {
     generation_ = report.generation;
     reload_running_ = report.reload_running;
     status_truncated_ = report.truncated;
+    license_ = report.license;
     processes_.clear();
     for (const ipc::StatusProcess& p : report.processes) {
         ProcessRow row;
@@ -206,6 +207,30 @@ void ViewModel::apply_status(const ipc::StatusReport& report) {
         }
         processes_.push_back(std::move(row));
     }
+}
+
+std::string ViewModel::license_summary() const {
+    auto guard = lock();
+    if (!license_) {
+        return {};
+    }
+    const ipc::StatusLicense& l = *license_;
+    if (l.state == "trial") {
+        return "Trial, " + std::to_string(l.days_left) + (l.days_left == 1 ? " day left" : " days left");
+    }
+    if (l.state == "licensed" || l.state == "grace") {
+        std::string text = "Licensed to " + (l.holder.empty() ? "(unnamed)" : l.holder);
+        if (!l.ends.empty()) {
+            text += (l.state == "grace" ? ", ended " : " until ") + l.ends;
+        }
+        return text;
+    }
+    return l.state == "refused" ? "No valid licence" : "Licence state: " + l.state;
+}
+
+std::string ViewModel::license_banner() const {
+    auto guard = lock();
+    return license_ ? license_->message : std::string();
 }
 
 // --- events ----------------------------------------------------------------------------------------------------
@@ -396,6 +421,14 @@ void ViewModel::on_patch_applied(const json::Value& body) {
     progress_.reset();
     confirm_.reset();
     add_change(module, "module", "patched (generation " + std::to_string(generation) + ", " + std::to_string(record.hooks) + " hooks)");
+    // Whoever asked for the reload (this window, an IDE, a save), the output says that it worked.
+    OutputLine line;
+    line.severity = OutputSeverity::Info;
+    line.stage = "reload";
+    line.pid = pid;
+    line.text = module + " patched: " + std::to_string(record.hooks) + (record.hooks == 1 ? " function" : " functions") + " replaced" +
+                (record.new_functions > 0 ? ", " + std::to_string(record.new_functions) + " new" : std::string()) + " (generation " + std::to_string(generation) + ")";
+    push_output(std::move(line));
 }
 
 void ViewModel::on_progress(const json::Value& body) {
@@ -470,6 +503,12 @@ void ViewModel::on_patch_reverted(const json::Value& body) {
     }
     add_log(LogLevel::Info, "patch reverted: " + module + " (process " + std::to_string(pid) + ", generation " + std::to_string(generation) + ")");
     add_change(module, "module", "patch reverted (generation " + std::to_string(generation) + ")");
+    OutputLine line;
+    line.severity = OutputSeverity::Info;
+    line.stage = "revert";
+    line.pid = pid;
+    line.text = module + ": patch taken back (generation " + std::to_string(generation) + ")";
+    push_output(std::move(line));
 }
 
 // --- command results -------------------------------------------------------------------------------------------

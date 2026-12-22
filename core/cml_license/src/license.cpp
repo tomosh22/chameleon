@@ -33,7 +33,7 @@ Status check(const Context& context) {
         if (status.verdict == Verdict::Refused) {
             status.diag = Diag::make(diag::kLicenseRefused,
                                      "the licence check refused this installation" + (status.detail.empty() ? "" : ": " + status.detail),
-                                     "Install a valid licence for this version of Chameleon, or contact the vendor.");
+                                     "Install a valid licence with `cml_broker license install <key file>`, or contact the vendor.");
         } else {
             status.diag = Diag::make(diag::kLicenseCheckFailed,
                                      "the licence check could not be completed" + (status.detail.empty() ? "" : ": " + status.detail),

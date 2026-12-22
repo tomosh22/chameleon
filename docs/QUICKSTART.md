@@ -21,6 +21,9 @@ Tools"). It has `cl.exe`, CMake and Ninja on `PATH`, which Chameleon needs when 
 
 ## 1. Unpack
 
+(With the installer, `chameleon-<version>-win64-setup.exe`, instead of the zip: run it, set `CML` to `%LOCALAPPDATA%\Programs\Chameleon`, use
+`C:\chameleon-demo` as an empty working folder, and go on with step 2. `find_package(Chameleon)` then works without `CMAKE_PREFIX_PATH`.)
+
 ```bat
 mkdir C:\chameleon-demo
 cd /d C:\chameleon-demo
@@ -83,8 +86,17 @@ for /d %d in (chameleon-*-win64) do set CML=C:\chameleon-demo\%d
 %CML%\bin\cml_broker.exe --headless --verbose
 ```
 
-It prints `cml_broker 0.1.0 pid=... pipe=...` and `licence check: allowed (no-op licence provider: all features enabled)`, then
-waits for programs.
+It prints `cml_broker 0.1.0 pid=... pipe=...` and `licence check: allowed (trial until <day> (<n> days left))`, then waits for
+programs. The first start begins a 30-day trial with every feature; nothing has to be registered, and Chameleon never contacts a
+server. If you have a licence key, install it once (from any prompt, also while the broker runs):
+
+```bat
+%CML%\bin\cml_broker.exe license install C:\path\to\license.key
+%CML%\bin\cml_broker.exe license
+```
+
+The second command shows who the licence is for and how long it lasts. On a build machine set the environment variable
+`CML_LICENSE_KEY` to the key instead.
 
 ## 4. Start the program
 
@@ -114,11 +126,13 @@ into the running program, and prints a JSON answer with `"ok":true`. In the prom
 changes from `value=1` to `value=2` without a restart.
 
 Instead of `cml-reload.ps1` you can use the VS Code or Visual Studio extension (install the `.vsix` files from
-`%CML%\integrations`; they talk to the same broker) or `cml_ui` when your package has it.
+`%CML%\integrations`; they talk to the same broker) or the application, `%CML%\bin\cml_ui.exe`: it starts
+the broker by itself, shows processes, changes and errors, and reloads with a button or a hotkey.
 
 ## 6. If something does not work
 
 * Every failure has an id such as `CML5300`. Look it up in `%CML%\docs\TROUBLESHOOTING.md` (cause, message, what to do).
+* `CML5998` means that the trial or the licence has ended: see "Start the broker" above for installing a key.
 * The broker window (run with `--verbose`) shows why. `--log broker.log` writes it to a file.
 * `cml_broker check <your.exe>` tells you whether your build settings are acceptable.
 * Not everything can be patched in place; see `%CML%\docs\KNOWN_LIMITATIONS.md`.
@@ -132,7 +146,24 @@ find_package(Chameleon REQUIRED)
 chameleon_enable(my_target)
 ```
 
-and configure with `-DCMAKE_PREFIX_PATH=<path to the unzipped package>`. In your program, include `Chameleon_API.h`,
-create the agent with `cml::CreateDefaultAgent(<directory of cml_agent.dll>)` and call `EnableModule` for the
-executable and DLLs you want to reload (see the header's comments). Ship `cml_agent.dll` only with development builds.
+and configure with `-DCMAKE_PREFIX_PATH=<path to the unzipped package>`. In your program, start the agent
+and name the modules you want to reload:
+
+```cpp
+#include <filesystem>
+#include "Chameleon_API.h"
+
+int main() {
+    // chameleon_enable has put cml_agent.dll beside the program. Without it, or without the broker, these calls do nothing.
+    const std::wstring exe = cml::GetCurrentModulePath();
+    cml::Agent agent = cml::CreateDefaultAgent(std::filesystem::path(exe).parent_path().c_str());
+    agent.EnableModule(exe);
+
+    run_your_program();
+
+    cml::DestroyAgent(agent);
+}
+```
+
+Call `EnableModule` for each of your DLLs too, with its path (see the header's comments). Ship `cml_agent.dll` only with development builds.
 Without CMake, apply the flags of `docs\BUILD_REQUIREMENTS.md` by hand.

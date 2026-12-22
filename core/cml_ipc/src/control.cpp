@@ -328,6 +328,21 @@ json::Value status_to_json(const StatusReport& report) {
     if (report.truncated) {
         out.set("truncated", json::Value::boolean(true));
     }
+    if (report.license) {
+        const StatusLicense& l = *report.license;
+        json::Value license = json::Value::object();
+        license.set("state", json::Value::string(l.state));
+        for (const auto& [name, text] : {std::pair{"id", &l.id}, std::pair{"holder", &l.holder}, std::pair{"plan", &l.plan}, std::pair{"ends", &l.ends},
+                                         std::pair{"message", &l.message}}) {
+            if (!text->empty()) {
+                license.set(name, json::Value::string(*text));
+            }
+        }
+        if (l.days_left >= 0) {
+            license.set("days_left", json::Value::integer(l.days_left));
+        }
+        out.set("license", std::move(license));
+    }
     return out;
 }
 
@@ -341,6 +356,17 @@ Result<StatusReport> status_from_json(const json::Value& result) {
     report.control_pipe_healthy = result.get_bool("control_pipe_healthy", true);
     report.reload_running = result.get_bool("reload_running", false);
     report.generation = static_cast<std::uint64_t>(result.get_integer("generation", 0));
+    if (const json::Value* license = result.find("license"); license != nullptr && license->is_object()) {
+        StatusLicense l;
+        l.state = license->get_string("state");
+        l.id = license->get_string("id");
+        l.holder = license->get_string("holder");
+        l.plan = license->get_string("plan");
+        l.ends = license->get_string("ends");
+        l.days_left = static_cast<int>(license->get_integer("days_left", -1));
+        l.message = license->get_string("message");
+        report.license = std::move(l);
+    }
     const json::Value* caps = result.find("capabilities");
     if (caps == nullptr || !caps->is_array()) {
         return response_invalid("status result needs a \"capabilities\" array");

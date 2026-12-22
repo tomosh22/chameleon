@@ -43,7 +43,7 @@ cmake --build build-vs --config Debug
 ctest --test-dir build-vs -C Debug --output-on-failure
 ```
 
-Options: `-DCML_BUILD_GUI=ON` builds the Dear ImGui front-end placeholder, `-DCML_BUILD_TESTS=OFF`
+Options: `-DCML_BUILD_GUI=ON` builds the application (`cml_ui.exe`), `-DCML_BUILD_TESTS=OFF`
 skips the unit tests, `-DCML_ALLOW_NON_WINDOWS=ON` lets the portable parts configure and compile on
 other hosts for syntax checking only (not a supported configuration).
 
@@ -58,7 +58,7 @@ limitations are in `docs/KNOWN_LIMITATIONS.md`.
 ## Licence
 
 Chameleon is proprietary, commercial software: all rights reserved (see `LICENSE`, ADR-0039). Use
-requires a separate written licence agreement. Bundled third-party code is under permissive licences
+requires a separate written licence agreement; the one for customers is `EULA.txt` (a draft). Bundled third-party code is under permissive licences
 only (`third_party/README.md`); copyleft code must not be added.
 
 ## Release package
@@ -67,7 +67,11 @@ only (`third_party/README.md`); copyleft code must not be added.
 powershell -File tools\package\package.ps1 -OutDir build\package
 ```
 
-builds RelWithDebInfo with `CML_FAULT_INJECTION=OFF` and `CML_BUILD_TESTS=OFF`, installs, adds the two `.vsix` files, the
-docs and the third-party licences, writes `MANIFEST.txt` (SHA-256 of every file), checks the content (required files, no
-debug-only or fault-injection strings) and zips it. `tools\package\smoke.ps1 -Root <unzipped>` then builds the example against
-the unzipped tree and does one reload. The licensing hook is `core/cml_license` (a no-op provider; ids CML5998/5999).
+builds RelWithDebInfo with `CML_FAULT_INJECTION=OFF` and `CML_BUILD_TESTS=OFF`, installs, adds the two `.vsix` files, the documents (Markdown and
+HTML) and the third-party licences, writes `MANIFEST.txt` (SHA-256 of every file), checks the content and zips it; the PDBs go into a separate symbols zip. `-Installer`
+also builds the setup program (NSIS 3), `-LicensePublicKeys` makes the package enforce licences, and `tools/package/sign.ps1` names the variables that make it
+signed. The tests of a package: `smoke.ps1` (build the example, one reload), `license_smoke.ps1`, `ui_smoke.ps1`, `installer_smoke.ps1`; `package.yml` runs all of
+them, `release.yml` makes what customers get.
+
+Licensing is `core/cml_license` (ADR-0050): a build configured without `CML_LICENSE_PUBLIC_KEYS`, which is every development build, enforces nothing. How to
+issue keys and make a release is in `docs/SELLING.md`.

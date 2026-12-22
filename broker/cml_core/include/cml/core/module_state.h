@@ -18,6 +18,7 @@
 #include "cml/core/module_index.h"
 #include "cml/core/source_baseline.h"
 #include "cml/core/symbol_registry.h"
+#include "cml/core/type_layouts.h"
 #include "cml/ipc/messages.h"
 #include "cml/pe/pe.h"
 #include "cml/toolchain/tool_info.h"
@@ -80,6 +81,7 @@ struct AppliedPatch {
     std::string dll_path;
     std::vector<AppliedHook> hooks;
     std::vector<RegistryUndo> registry;  // in the order the entries were added
+    PatchedTypes::Undo types;            // WP-72
 };
 
 // The patches one reload applied to the module: the unit a `revert` with scope `last` undoes (a reload that
@@ -136,6 +138,7 @@ struct ModuleState {
 
     // Guards everything below.
     std::mutex mutex;
+    PatchedTypes patched_types;  // WP-72: classes and variables the live patches introduced
     std::map<std::uint64_t, std::uint64_t> hooked;  // old entry VA -> VA it currently jumps to
     Reservation reservation;
     std::optional<toolchain::ToolInfo> linker;      // resolved once per option set, mirrors the module's linker

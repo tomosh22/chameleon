@@ -144,6 +144,7 @@ struct CompileOutcome {
     std::vector<std::string> includes;    // when capture_includes
     std::vector<Diag> warnings;           // rewrite warnings, fallback notice, ...
     bool compiler_fallback_used = false;
+    std::string compiler_pdb_source;      // WP-72: the compiler PDB whose copy holds the object's types (/Zi with a PCH); "" otherwise
 };
 
 #if defined(_WIN32)

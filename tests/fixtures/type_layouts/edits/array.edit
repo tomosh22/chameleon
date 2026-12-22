@@ -1,0 +1,19 @@
+--- a/logic.cpp
++++ b/logic.cpp
+@@ -1,6 +1,6 @@
+ #include "logic.h"
+ 
+-int g_table[4] = {1, 1, 1, 1};
++int g_table[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+ Player* g_player = nullptr;
+ 
+ const Player* advance()
+@@ -8,7 +8,7 @@
+     if (g_player == nullptr) {
+         g_player = new Player;
+     }
+-    g_player->score += g_table[g_player->score % 4];
++    g_player->score += g_table[g_player->score % 8];
+     return g_player;
+ }
+ 

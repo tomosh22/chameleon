@@ -63,6 +63,19 @@ ipc::json::Value status_result(const ControlContext& context) {
     report.control_pipe_healthy = context.pipe_healthy == nullptr || context.pipe_healthy->load();
     // Fixed part of the response, with some slack for the per-process framing.
     std::size_t used = 256 + report.version.size();
+    if (context.license != nullptr) {
+        const license::Status license = context.license->status();
+        ipc::StatusLicense out;
+        out.state = license.state;
+        out.id = license.id;
+        out.holder = license.holder;
+        out.plan = license.plan;
+        out.ends = license.ends;
+        out.days_left = license.days_left;
+        out.message = license.diag.valid() ? license.diag.message : license.notice.valid() ? license.notice.message : std::string();
+        used += 256 + out.id.size() + 2 * (out.holder.size() + out.plan.size() + out.message.size());
+        report.license = std::move(out);
+    }
     if (context.registry != nullptr) {
         constexpr std::size_t kProcessOverhead = 64;
         bool full = false;

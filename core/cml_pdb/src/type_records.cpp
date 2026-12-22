@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <set>
 
 #include "cml/pdb/diag_ids.h"
 #include "detail/codeview.h"
@@ -161,12 +163,29 @@ bool udt_names(const TypeRecord& r, UdtNames& out) {
 
 class Renderer {
 public:
-    explicit Renderer(const TypeSource& src) : src_(src) {}
+    // `storage` (WP-72): what matters for the bytes of an object only. const and volatile are left out, an integer or an enum is its
+    // size, so that an edit that adds `const` or turns an `int` into an enum of the same size is no change of layout.
+    explicit Renderer(const TypeSource& src, bool storage = false) : src_(src), storage_(storage) {}
 
     const std::string& why() const noexcept { return why_; }
 
     bool type(std::uint32_t index, int depth, std::string& out) {
         if (index < 0x1000) {
+            if (storage_) {
+                if (const int bytes = integer_size(index); bytes != 0) {
+                    out += 'i';
+                    append_hex(out, static_cast<std::uint32_t>(bytes));
+                    return true;
+                }
+                if (((index >> 8) & 0xFu) == 6) {  // a 64-bit pointer to a simple type: as LF_POINTER would write it ("const" needs one)
+                    out += "P1000C(";
+                    if (!type(index & 0xFFu, depth + 1, out)) {
+                        return false;
+                    }
+                    out += ')';
+                    return true;
+                }
+            }
             out += 't';
             append_hex(out, index);
             return true;
@@ -186,6 +205,9 @@ public:
                 if (r.body_len < 6) {
                     return short_record(index, r);
                 }
+                if (storage_) {
+                    return type(rd32(r.body), depth + 1, out);
+                }
                 out += 'M';
                 append_hex(out, rd16(r.body + 4) & 7u);
                 out += '(';
@@ -202,7 +224,7 @@ public:
                 const std::uint32_t attr = rd32(r.body + 4);
                 const std::uint32_t mode = (attr >> 5) & 7u;
                 out += 'P';
-                append_hex(out, attr);
+                append_hex(out, storage_ ? attr & ~0x1E00u : attr);  // volatile, const, unaligned, restrict
                 out += '(';
                 if (!type(rd32(r.body), depth + 1, out)) {
                     return false;
@@ -261,6 +283,9 @@ public:
             case LF_INTERFACE:
             case LF_UNION:
             case LF_ENUM: {
+                if (storage_ && r.kind == LF_ENUM) {
+                    return r.body_len < 8 ? short_record(index, r) : type(rd32(r.body + 4), depth + 1, out);
+                }
                 UdtNames names;
                 if (!udt_names(r, names)) {
                     return fail("the class, union or enum record 0x" + hex(index) + " is malformed");
@@ -346,11 +371,22 @@ public:
     }
 
 private:
+    // The size of a simple integer type (also char and its unsigned form), 0 for anything else.
+    static int integer_size(std::uint32_t index) {
+        switch (index) {
+            case 0x10: case 0x20: case 0x68: case 0x69: case 0x70: return 1;
+            case 0x11: case 0x21: case 0x72: case 0x73: return 2;
+            case 0x12: case 0x22: case 0x74: case 0x75: return 4;
+            case 0x13: case 0x23: case 0x76: case 0x77: return 8;
+            default: return 0;
+        }
+    }
     bool short_record(std::uint32_t index, const TypeRecord& r) {
         return fail("the record 0x" + hex(index) + " (kind 0x" + hex(r.kind) + ") is shorter than its fixed part");
     }
 
     const TypeSource& src_;
+    const bool storage_ = false;
     std::uint32_t records_ = 0;
     std::string why_;
 };
@@ -447,6 +483,330 @@ std::optional<std::string> canonical_type(const TypeSource& types, std::uint32_t
         return std::nullopt;
     }
     return out;
+}
+
+std::optional<std::string> storage_type(const TypeSource& types, std::uint32_t type_index) {
+    Renderer renderer(types, true);
+    std::string out;
+    if (!renderer.type(type_index, 0, out) || out.size() > kMaxText) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+// ---- WP-72: the shape of a class, struct or union ----------------------------------------------------------------------
+
+namespace {
+
+constexpr std::uint16_t LF_VTSHAPE = 0x000A;
+constexpr std::uint16_t LF_BCLASS = 0x1400;
+constexpr std::uint16_t LF_VBCLASS = 0x1401;
+constexpr std::uint16_t LF_IVBCLASS = 0x1402;
+constexpr std::uint16_t LF_INDEX = 0x1404;
+constexpr std::uint16_t LF_VFUNCTAB = 0x1409;
+constexpr std::uint16_t LF_STMEMBER = 0x150E;
+constexpr std::uint16_t LF_BINTERFACE = 0x151A;
+constexpr std::uint16_t LF_METHODLIST = 0x1206;
+constexpr std::size_t kMaxShapeFields = 1u << 16;
+
+// Bits 2..4 of a member attribute: how the function is virtual.
+enum : std::uint32_t { kVirtual = 1, kIntroVirtual = 4, kPureVirtual = 5, kPureIntroVirtual = 6 };
+
+std::string readable_class(const TypeSource& types, std::uint32_t index) {
+    TypeRecord r;
+    UdtNames names;
+    return types.find_type(index, r) && udt_names(r, names) ? std::string(names.name) : "?";
+}
+
+class ShapeReader {
+public:
+    ShapeReader(const TypeSource& types, UdtShape& out) : types_(types), out_(out) {}
+
+    bool fields(std::uint32_t index) {
+        for (int parts = 0; index != 0; ++parts) {  // LF_INDEX continues a long list in another record
+            TypeRecord r;
+            if (parts > 4096 || !types_.find_type(index, r) || r.kind != LF_FIELDLIST) {
+                return false;
+            }
+            index = 0;
+            if (!list(r.body, r.body_len, index)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    bool add(UdtField::Kind kind, std::string name, std::uint64_t offset, std::string type) {
+        if (out_.fields.size() >= kMaxShapeFields) {
+            return false;
+        }
+        out_.fields.push_back({kind, std::move(name), offset, std::move(type)});
+        return true;
+    }
+    std::string type_of(std::uint32_t index) { return storage_type(types_, index).value_or(std::string()); }
+
+    bool method(std::uint32_t attributes, std::string_view name, std::uint32_t slot) {
+        // `__vecDelDtor` and its like are cl's own and present only where that translation unit needed them.
+        if (name.substr(0, 2) == "__") {
+            return true;
+        }
+        const std::uint32_t how = (attributes >> 2) & 7u;
+        if (how == kIntroVirtual || how == kPureIntroVirtual) {
+            return add(UdtField::Kind::VirtualFunction, std::string(name), slot, {});
+        }
+        if (how == kVirtual || how == kPureVirtual) {
+            return add(UdtField::Kind::Override, std::string(name), 0, {});
+        }
+        return true;
+    }
+
+    bool method_list(std::uint32_t index, std::string_view name) {
+        TypeRecord r;
+        if (!types_.find_type(index, r) || r.kind != LF_METHODLIST) {
+            return false;
+        }
+        for (std::uint32_t at = 0; r.body_len - at >= 8;) {
+            const std::uint32_t attributes = rd16(r.body + at);
+            const std::uint32_t how = (attributes >> 2) & 7u;
+            const bool intro = how == kIntroVirtual || how == kPureIntroVirtual;
+            if (intro && r.body_len - at < 12) {
+                return false;
+            }
+            if (!method(attributes, name, intro ? rd32(r.body + at + 8) : 0)) {
+                return false;
+            }
+            at += intro ? 12 : 8;
+        }
+        return true;
+    }
+
+    bool list(const std::uint8_t* p, std::uint32_t n, std::uint32_t& next) {
+        std::uint32_t off = 0;
+        while (off < n) {
+            if (p[off] >= 0xF0) {  // LF_PAD<k>
+                const std::uint32_t skip = p[off] & 0x0Fu;
+                if (skip == 0) {
+                    return false;
+                }
+                off += skip;
+                continue;
+            }
+            if (n - off < 8) {
+                return false;
+            }
+            const std::uint16_t leaf = rd16(p + off);
+            const std::uint32_t attributes = rd16(p + off + 2);
+            const std::uint32_t type = rd32(p + off + 4);
+            std::uint32_t used = 0;
+            std::uint64_t value = 0;
+            std::string_view name;
+            const auto number = [&](std::uint32_t& at) {
+                if (at > n || !read_numeric(p + at, n - at, used, value)) {
+                    return false;
+                }
+                at += used;
+                return true;
+            };
+            const auto text = [&](std::uint32_t& at) {
+                if (at >= n || !read_cstr(p + at, n - at, name, used)) {
+                    return false;
+                }
+                at += used;
+                return true;
+            };
+            std::uint32_t at = off + 8;
+            switch (leaf) {
+                case LF_INDEX: next = type; break;
+                case LF_VFUNCTAB:
+                    if (!add(UdtField::Kind::VtablePointer, {}, 0, {})) return false;
+                    break;
+                case LF_BCLASS:
+                case LF_BINTERFACE:
+                    if (!number(at) || !add(UdtField::Kind::Base, readable_class(types_, type), value, type_of(type))) return false;
+                    break;
+                case LF_VBCLASS:
+                case LF_IVBCLASS: {
+                    at += 4;  // the type of the virtual base pointer
+                    if (!number(at)) return false;
+                    const std::uint64_t pointer = value;
+                    if (!number(at) || !add(UdtField::Kind::VirtualBase, readable_class(types_, type), (pointer << 32) | (value & 0xFFFFFFFFu), type_of(type))) return false;
+                    break;
+                }
+                case LF_MEMBER:
+                    if (!number(at)) return false;
+                    if (const std::uint64_t offset = value; !text(at) || !add(UdtField::Kind::Member, std::string(name), offset, type_of(type))) return false;
+                    break;
+                case LF_ONEMETHOD: {
+                    const std::uint32_t how = (attributes >> 2) & 7u;
+                    std::uint32_t slot = 0;
+                    if (how == kIntroVirtual || how == kPureIntroVirtual) {
+                        if (n - off < 12) return false;
+                        slot = rd32(p + off + 8);
+                        at += 4;
+                    }
+                    if (!text(at) || !method(attributes, name, slot)) return false;
+                    break;
+                }
+                case LF_METHOD:
+                    if (!text(at) || !method_list(type, name)) return false;
+                    break;
+                case LF_NESTTYPE:
+                case LF_STMEMBER:
+                    if (!text(at)) return false;
+                    break;
+                default: return false;
+            }
+            off = at;
+        }
+        return true;
+    }
+
+    const TypeSource& types_;
+    UdtShape& out_;
+};
+
+bool same_type(const UdtField& a, const UdtField& b) { return a.type == b.type || a.type.empty() || b.type.empty(); }  // empty: not readable
+
+std::string plain(const UdtField& f) {
+    switch (f.kind) {
+        case UdtField::Kind::Base: return "base class '" + f.name + "'";
+        case UdtField::Kind::VirtualBase: return "virtual base class '" + f.name + "'";
+        case UdtField::Kind::VtablePointer: return "the virtual function table pointer";
+        case UdtField::Kind::VirtualFunction:
+        case UdtField::Kind::Override: return "virtual function '" + f.name + "'";
+        case UdtField::Kind::Member: break;
+    }
+    return "member '" + f.name + "'";
+}
+
+}  // namespace
+
+std::optional<UdtShape> udt_shape(const TypeSource& types, std::uint32_t index) {
+    TypeRecord r;
+    if (!types.find_type(index, r)) {
+        return std::nullopt;
+    }
+    const std::optional<std::uint64_t> size = udt_definition_size(r);
+    UdtNames names;
+    if (!size || !udt_names(r, names)) {
+        return std::nullopt;
+    }
+    UdtShape shape;
+    shape.name = std::string(names.name);
+    shape.size = *size;
+    if (TypeRecord table; r.kind != LF_UNION && rd32(r.body + 12) != 0 && types.find_type(rd32(r.body + 12), table) && table.kind == LF_VTSHAPE && table.body_len >= 2) {
+        shape.slots = rd16(table.body);
+    }
+    shape.complete = ShapeReader(types, shape).fields(rd32(r.body + 4));
+    if (!shape.complete) {
+        shape.fields.clear();
+    }
+    return shape;
+}
+
+ShapeDifference compare_shapes(const UdtShape& before, const UdtShape& after) {
+    ShapeDifference d;
+    const std::string sizes = before.size == after.size ? std::string() : std::to_string(before.size) + " -> " + std::to_string(after.size) + " bytes";
+    if (!before.complete || !after.complete) {
+        d.layout = sizes;
+        return d;
+    }
+    const auto pick = [](const UdtShape& s, bool overrides) {
+        std::vector<const UdtField*> out;
+        for (const UdtField& f : s.fields) {
+            if ((f.kind == UdtField::Kind::Override) == overrides) {
+                out.push_back(&f);
+            }
+        }
+        return out;
+    };
+    const std::vector<const UdtField*> old_fields = pick(before, false);
+    const std::vector<const UdtField*> new_fields = pick(after, false);
+    // Overloads share a name: a field is found by kind, name and offset first, then by kind and name.
+    using Key = std::pair<UdtField::Kind, std::string_view>;
+    const auto index = [](const std::vector<const UdtField*>& fields) {
+        std::multimap<Key, const UdtField*> out;
+        for (const UdtField* f : fields) {
+            out.emplace(Key{f->kind, f->name}, f);
+        }
+        return out;
+    };
+    const auto old_by_name = index(old_fields);
+    const auto new_by_name = index(new_fields);
+    std::string shifted;  // said only when nothing explains it better
+    std::vector<const UdtField*> added;
+    std::vector<const UdtField*> removed;
+    for (const UdtField* f : new_fields) {
+        const auto [first, last] = old_by_name.equal_range(Key{f->kind, f->name});
+        if (first == last) {
+            added.push_back(f);
+            continue;
+        }
+        const auto exact = std::find_if(first, last, [&](const auto& o) { return o.second->offset == f->offset; });
+        if (exact == last) {
+            if (shifted.empty()) {
+                shifted = plain(*f) + (f->kind == UdtField::Kind::Member || f->kind == UdtField::Kind::Base
+                                           ? " moved from offset " + std::to_string(first->second->offset) + " to " + std::to_string(f->offset)
+                                           : std::string(" moved"));
+            }
+        } else if (!same_type(*exact->second, *f) && d.layout.empty()) {
+            d.layout = "the type of " + plain(*f) + " changed";
+        }
+    }
+    for (const UdtField* f : old_fields) {
+        if (new_by_name.count(Key{f->kind, f->name}) == 0) {
+            removed.push_back(f);
+        }
+    }
+    // A renamed member: one gone and one new, in the same place with the same type. The bytes mean what they meant.
+    for (auto a = added.begin(); a != added.end();) {
+        const auto r = std::find_if(removed.begin(), removed.end(), [&](const UdtField* f) {
+            return f->kind == UdtField::Kind::Member && (*a)->kind == f->kind && (*a)->offset == f->offset && !f->type.empty() && f->type == (*a)->type;
+        });
+        if (r == removed.end()) {
+            ++a;
+            continue;
+        }
+        removed.erase(r);
+        a = added.erase(a);
+    }
+    if (d.layout.empty() && !added.empty()) {
+        d.layout = plain(*added.front()) + " was added";
+    }
+    if (d.layout.empty() && !removed.empty()) {
+        d.layout = plain(*removed.front()) + " was removed";
+    }
+    d.own = !d.layout.empty();
+    if (d.layout.empty() && old_fields.size() != new_fields.size()) {
+        d.layout = "an overload of a virtual function was added or removed";
+        d.own = true;
+    }
+    if (d.layout.empty()) {
+        d.layout = shifted;
+    }
+    if (d.layout.empty() && before.slots != after.slots && before.slots != 0 && after.slots != 0) {
+        d.layout = "its table of virtual functions changed (" + std::to_string(before.slots) + " -> " + std::to_string(after.slots) + " entries)";
+    }
+    if (d.layout.empty()) {
+        d.layout = sizes;
+    } else if (!sizes.empty()) {
+        d.layout += "; " + sizes;
+    }
+    if (d.layout.empty()) {
+        std::multiset<std::string_view> old_overrides;
+        for (const UdtField* f : pick(before, true)) {
+            old_overrides.insert(f->name);
+        }
+        for (const UdtField* f : pick(after, true)) {
+            if (const auto it = old_overrides.find(f->name); it != old_overrides.end()) {
+                old_overrides.erase(it);
+            } else if (d.new_override.empty()) {
+                d.new_override = f->name;
+            }
+        }
+    }
+    return d;
 }
 
 bool udt_record_names(const TypeRecord& record, std::string_view& name, std::string_view& unique) {
@@ -865,6 +1225,38 @@ Result<std::vector<ObjectProc>> read_object_procs(std::span<const std::uint8_t> 
         if (off > size) {
             break;
         }
+    }
+    return out;
+}
+
+Result<std::vector<ObjectVariable>> read_object_variables(std::span<const std::uint8_t> section) {
+    std::vector<ObjectVariable> out;
+    const auto bad = [] { return Diag::make(diag::kBadObjectSymbols, "An object's .debug$S section is malformed.", "Recompile the translation unit."); };
+    if (section.empty()) {
+        return out;
+    }
+    if (section.size() < 4 || rd32(section.data()) != kC13Signature || section.size() > 0xFFFFFFF0ull) {
+        return bad();
+    }
+    const std::uint8_t* d = section.data();
+    const std::uint64_t size = section.size();
+    for (std::uint64_t off = 4; off + 8 <= size;) {
+        const std::uint32_t kind = rd32(d + off);
+        const std::uint32_t len = rd32(d + off + 4);
+        const std::uint64_t begin = off + 8;
+        if (len > size - begin) {
+            return bad();
+        }
+        if (kind == kSubsectionSymbols && !cv::for_each_record(d, begin, begin + len, [&](const cv::Record& r) {
+                const bool data = r.kind == cv::S_LDATA32 || r.kind == cv::S_GDATA32 || r.kind == cv::S_LTHREAD32 || r.kind == cv::S_GTHREAD32;
+                if (data && r.body_len >= 11) {
+                    out.push_back({std::string(reinterpret_cast<const char*>(r.body + 10), cv::cstr_len(r.body + 10, r.body_len - 10)), rd32(r.body),
+                                   static_cast<std::uint32_t>(r.offset + 4 + 4)});
+                }
+            })) {
+            return bad();
+        }
+        off = (begin + len + 3) & ~static_cast<std::uint64_t>(3);
     }
     return out;
 }

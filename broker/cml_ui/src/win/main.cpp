@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "app.h"
+#include "cml/proc/crash_dump.h"
 #include "cml/proc/proc.h"
 #include "cml/ui/ui_diag_ids.h"
 #include "cml/util/diag.h"
@@ -39,6 +40,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         LocalFree(argv);
     }
 
+    cml::proc::install_crash_dumps(L"cml_ui");
     bool self_test = false;
     cml::ui::win::SelfTestOptions test_options;
     cml::ui::win::AppOptions app_options;

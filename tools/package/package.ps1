@@ -1,17 +1,20 @@
 <#
 .SYNOPSIS
-  Builds the Chameleon release package (WP-32): chameleon-<version>-win64.zip, installer-free.
+  Builds the Chameleon release package (WP-32): chameleon-<version>-win64.zip, the PDBs as chameleon-<version>-win64-symbols.zip,
+  and with -Installer chameleon-<version>-win64-setup.exe.
 
 .DESCRIPTION
-  1. Release build: RelWithDebInfo, CML_FAULT_INJECTION=OFF, CML_BUILD_TESTS=OFF (cl by default).
+  1. Release build: RelWithDebInfo, CML_FAULT_INJECTION=OFF, CML_BUILD_TESTS=OFF, CML_BUILD_GUI=ON (cl by default), with the public
+     licence key(s) and the release day (ADR-0050).
   2. cmake --install into a staging directory (layout of ADR-0038: bin/, include/, lib/, lib/cmake/Chameleon/).
   3. Adds integrations/*.vsix (VS Code and Visual Studio extensions), docs/, LICENSE and the licences of the vendored
-     third-party code.
+     third-party code. The PDBs of cml_broker, cml_agent and cml_ui are moved to the symbols zip: the vendor keeps it to read crash
+     dumps, customers do not get it. Signs the binaries when a certificate is configured (sign.ps1).
   4. Writes MANIFEST.txt (SHA-256 of every file), runs the package checks (required files, no debug-only or
      fault-injection symbols or strings) and zips the staging directory.
 
   Parts that depend on work that has not merged yet are skipped with a loud "WP32-PENDING <part>" line; -Strict turns
-  every one of them into a failure (the release gate).
+  every one of them into a failure (the release gate). A missing licence key is such a part; a missing signature is one with -RequireSigned.
 
   Greppable output:  WP32-PACKAGE ...  and  WP32-CHECK ...   A failure prints WP32-CHECK FAIL <reason> and exits 1.
 
@@ -23,6 +26,11 @@ param(
     [string]$Version,                         # default: project(Chameleon VERSION ...) of the top-level CMakeLists.txt
     [string]$OutDir = 'build/package',        # build tree, staging directory and the zip go below this directory
     [ValidateSet('cl', 'clang-cl')][string]$Compiler = 'cl',
+    [string]$LicensePublicKeys = $env:CML_LICENSE_PUBLIC_KEYS,  # hex, ',' between several (tools/licensing/license.mjs keygen); empty: enforces nothing
+    [string]$ReleaseDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd'),
+    [string]$Company,                         # the seller's name for the version resources and the installer (CML_COMPANY_NAME)
+    [switch]$Installer,                       # also build the setup.exe (needs NSIS 3: makensis on PATH or in Program Files)
+    [switch]$RequireSigned,                   # fail when no signing certificate is configured (sign.ps1)
     [switch]$SkipExtensions,                  # do not build the two .vsix files (they are then reported as pending)
     [switch]$Strict                           # a WP32-PENDING part is a failure
 )
@@ -49,6 +57,31 @@ if (-not $Version) {
     $Version = $Matches[1]
 }
 $name = "chameleon-$Version-win64"
+if ($LicensePublicKeys) {
+    if ($LicensePublicKeys -notmatch '^\s*[0-9a-fA-F]{64}\s*(,\s*[0-9a-fA-F]{64}\s*)*$') { Fail 'the public licence key must be 64 hexadecimal digits (several: separated by commas)' }
+} else { Pending 'licence-key' 'no -LicensePublicKeys: this package enforces no licence and must not be sold (ADR-0050)' }
+$sign = Join-Path $PSScriptRoot 'sign.ps1'
+& $sign -Probe
+$signing = $LASTEXITCODE -eq 0
+# What unlocks the certificate is taken out of the environment here and put back only while something is signed: the install scripts
+# of npm packages, compilers and everything else this script starts must not see it.
+$secretNames = 'CML_SIGN_PFX', 'CML_SIGN_PFX_PASSWORD', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET'
+$secrets = @{}
+foreach ($n in $secretNames) { $secrets[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $null) }
+function Invoke-WithCertificate([scriptblock]$command) {
+    foreach ($n in $secretNames) { [Environment]::SetEnvironmentVariable($n, $secrets[$n]) }
+    try { & $command } finally { foreach ($n in $secretNames) { [Environment]::SetEnvironmentVariable($n, $null) } }
+}
+if (-not $signing) {
+    if ($RequireSigned) { Fail 'no signing certificate is configured (tools\package\sign.ps1 names the variables)' }
+    Write-Host 'WP32-PACKAGE signed=no (no certificate is configured)'
+}
+$makensis = $null
+if ($Installer) {
+    $found = Get-Command makensis.exe -ErrorAction SilentlyContinue
+    $makensis = if ($found) { $found.Source } else { @(${env:ProgramFiles(x86)}, $env:ProgramFiles) | ForEach-Object { Join-Path $_ 'NSIS\makensis.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1 }
+    if (-not $makensis) { Fail '-Installer needs NSIS 3 (makensis.exe)' }
+}
 
 # ---- toolchain: cl on PATH, or the newest Visual Studio's x64 developer environment --------------------------------
 if (-not (Get-Command cl -ErrorAction SilentlyContinue)) {
@@ -71,6 +104,10 @@ else { $out = [IO.Path]::GetFullPath((Join-Path $repo $OutDir)) }
 $build = Join-Path $out 'build'
 $stage = Join-Path $out $name
 $zip = Join-Path $out "$name.zip"
+$symbols = Join-Path $out 'symbols'
+$symbolsZip = Join-Path $out "$name-symbols.zip"
+$setup = Join-Path $out "$name-setup.exe"
+foreach ($old in $symbols, $symbolsZip, $setup) { if (Test-Path $old) { Remove-Item -Recurse -Force $old } }
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 if (Test-Path $zip) { Remove-Item -Force $zip }
 New-Item -ItemType Directory -Force -Path $out | Out-Null
@@ -83,9 +120,11 @@ if (Get-Command ninja -ErrorAction SilentlyContinue) {
 } else {
     $generator = @('-G', 'Visual Studio 17 2022', '-A', 'x64'); $compilerArgs = @()
 }
+$defines = @("-DCML_LICENSE_PUBLIC_KEYS=$LicensePublicKeys", "-DCML_RELEASE_DATE=$ReleaseDate")
+if ($Company) { $defines += "-DCML_COMPANY_NAME=$Company" }
 Invoke-Native 'cmake configure' {
     cmake -S $repo -B $build @generator -DCMAKE_BUILD_TYPE=RelWithDebInfo @compilerArgs `
-        -DCML_FAULT_INJECTION=OFF -DCML_BUILD_TESTS=OFF -DCML_BUILD_GUI=OFF
+        -DCML_FAULT_INJECTION=OFF -DCML_BUILD_TESTS=OFF -DCML_BUILD_GUI=ON @defines
 }
 Invoke-Native 'cmake build' { cmake --build $build --config RelWithDebInfo --parallel }
 
@@ -100,6 +139,20 @@ if (-not (Test-Path (Join-Path $stage 'bin\cml_broker.exe'))) {
     foreach ($f in 'cml_broker.exe', 'cml_agent.dll') { Copy-Item (Join-Path $binDir $f) (Join-Path $stage "bin\$f") }
     foreach ($f in 'cml_broker.pdb', 'cml_agent.pdb') { if (Test-Path (Join-Path $binDir $f)) { Copy-Item (Join-Path $binDir $f) (Join-Path $stage "bin\$f") } }
     Copy-Item (Join-Path $repo 'agent\include\Chameleon_API.h') (Join-Path $stage 'include\Chameleon_API.h')
+}
+
+# The symbols are the vendor's: private names of a proprietary product, and three quarters of the size.
+New-Item -ItemType Directory -Force -Path $symbols | Out-Null
+foreach ($n in 'cml_broker', 'cml_agent', 'cml_ui') {
+    $pdb = Join-Path $stage "bin\$n.pdb"
+    if (-not (Test-Path $pdb)) { Fail "the build installed no $n.pdb: crash dumps of this release could not be read" }
+    Move-Item $pdb $symbols
+    Copy-Item (Join-Path $stage "bin\$n.$(if ($n -eq 'cml_agent') { 'dll' } else { 'exe' })") $symbols
+}
+if ($signing) {
+    Invoke-WithCertificate { & $sign (Join-Path $stage 'bin\cml_broker.exe') (Join-Path $stage 'bin\cml_agent.dll') (Join-Path $stage 'bin\cml_ui.exe') }
+    if ($LASTEXITCODE -ne 0) { Fail 'signing the binaries failed' }
+    Write-Host 'WP32-PACKAGE signed=yes'
 }
 
 # ---- 3. extensions -------------------------------------------------------------------------------------------------
@@ -138,20 +191,31 @@ if ($SkipExtensions) {
 $examples = Join-Path $repo 'integrations\cmake\examples'
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'examples'), (Join-Path $stage 'scripts') | Out-Null
 Copy-Item -Recurse (Join-Path $PSScriptRoot 'smoke') (Join-Path $stage 'examples\hello')  # the quickstart's example program
-Copy-Item (Join-Path $PSScriptRoot 'cml-reload.ps1') (Join-Path $stage 'scripts\cml-reload.ps1')
+foreach ($script in 'cml-reload.ps1', 'cml-support.ps1') { Copy-Item (Join-Path $PSScriptRoot $script) (Join-Path $stage "scripts\$script") }
 if (Test-Path $examples) { Copy-Item -Recurse $examples (Join-Path $stage 'examples\cmake') }
 else { Pending 'cmake-examples' 'integrations/cmake/examples does not exist (WP-29)' }
 
 # ---- docs, licences ------------------------------------------------------------------------------------------------
 $docs = Join-Path $stage 'docs'
 New-Item -ItemType Directory -Force -Path $docs | Out-Null
-foreach ($d in 'QUICKSTART.md', 'TROUBLESHOOTING.md', 'BUILD_REQUIREMENTS.md', 'KNOWN_LIMITATIONS.md') {
+$documents = foreach ($d in 'QUICKSTART.md', 'BUILD_REQUIREMENTS.md', 'KNOWN_LIMITATIONS.md', 'TROUBLESHOOTING.md', 'PRIVACY.md') {
     $p = Join-Path $repo "docs\$d"
     if (-not (Test-Path $p)) { Fail "docs\$d is missing in the repository" }
     Copy-Item $p $docs
+    $p
 }
-if (Test-Path (Join-Path $repo 'LICENSE')) { Copy-Item (Join-Path $repo 'LICENSE') (Join-Path $stage 'LICENSE') }
-else { Pending 'LICENSE' 'the repository has no LICENSE file; Chameleon is proprietary (ADR-0039); restore the LICENSE file at the repository root' }
+Push-Location (Join-Path $PSScriptRoot 'docs')
+try {
+    Invoke-Native 'npm ci (docs)' { npm ci --ignore-scripts }
+    Invoke-Native 'docs to HTML' { node html.mjs $docs $Version @documents }
+} finally { Pop-Location }
+# What the customer agrees to is EULA.txt; the repository's LICENSE is about the source code and stays there.
+$eula = Get-Content -Raw (Join-Path $repo 'EULA.txt')
+if ($eula -match '(?m)^DRAFT|\[[A-Z][^\]]+\]') {
+    if ([version]$Version -ge [version]'1.0.0') { Fail 'EULA.txt is still a draft, or has unfilled [brackets] (docs\SELLING.md)' }
+    Write-Host 'WP32-PACKAGE eula=draft (EULA.txt must be finished before the first sale: docs\SELLING.md)'
+}
+Copy-Item (Join-Path $repo 'EULA.txt') (Join-Path $stage 'LICENSE')
 
 $tp = Join-Path $stage 'licenses\third_party'
 New-Item -ItemType Directory -Force -Path $tp | Out-Null
@@ -167,16 +231,21 @@ foreach ($dir in Get-ChildItem -Directory (Join-Path $repo 'third_party')) {
 $readme = @'
 Chameleon @VERSION@ (Windows x64)
 
-Native C/C++ hot reload. Start with docs\QUICKSTART.md.
+Native C/C++ hot reload. Start with docs\QUICKSTART.html.
 
-  bin\cml_broker.exe      the broker (headless): cml_broker --headless
+The first start begins a 30-day trial. Install a licence with: bin\cml_broker.exe license install <key file>
+
+  bin\cml_ui.exe          the application: starts the broker, shows processes, changes and errors, reloads
+  bin\cml_broker.exe      the broker without a window: cml_broker --headless
   bin\cml_agent.dll       the agent your program loads
   include\Chameleon_API.h the header your program includes
   lib\cmake\Chameleon\    find_package(Chameleon) and chameleon_enable(target)
   examples\hello\        the quickstart's example program
   scripts\cml-reload.ps1  sends `reload` (or any control command) to the running broker
+  scripts\cml-support.ps1 collects what the vendor needs to look into a problem into a zip; sends nothing
   integrations\           VS Code and Visual Studio extensions (.vsix)
-  docs\                   quickstart, build requirements, troubleshooting by diagnostic id, known limitations
+  docs\                   quickstart, build requirements, troubleshooting by diagnostic id, known limitations, privacy
+  LICENSE                 the licence agreement
   licenses\               licence texts of the bundled third-party code
   MANIFEST.txt            every file with its SHA-256
 '@
@@ -185,12 +254,23 @@ Set-Content -Path (Join-Path $stage 'README.txt') -Value $readme -Encoding utf8
 
 # ---- 4. checks -----------------------------------------------------------------------------------------------------
 $required = @(
-    'bin\cml_broker.exe', 'bin\cml_agent.dll', 'include\Chameleon_API.h', 'examples\hello\main.cpp', 'scripts\cml-reload.ps1',
-    'docs\QUICKSTART.md', 'docs\TROUBLESHOOTING.md', 'docs\BUILD_REQUIREMENTS.md',
+    'bin\cml_broker.exe', 'bin\cml_agent.dll', 'bin\cml_ui.exe', 'include\Chameleon_API.h', 'examples\hello\main.cpp', 'scripts\cml-reload.ps1',
+    'scripts\cml-support.ps1', 'LICENSE', 'docs\QUICKSTART.md', 'docs\TROUBLESHOOTING.md', 'docs\BUILD_REQUIREMENTS.md', 'docs\PRIVACY.md',
+    'docs\QUICKSTART.html', 'docs\TROUBLESHOOTING.html',
+    'licenses\third_party\monocypher\LICENCE.md', 'licenses\third_party\imgui\LICENSE.txt',
     'licenses\THIRD_PARTY_NOTICES.md', 'licenses\third_party\raw_pdb\LICENSE', 'licenses\third_party\xxhash\LICENSE', 'README.txt'
 )
 $missing = @($required | Where-Object { -not (Test-Path (Join-Path $stage $_)) })
 if ($missing) { Fail ("required files are missing from the package: " + ($missing -join ', ')) }
+$leaked = @(Get-ChildItem -Recurse -File -Path $stage | Where-Object { $_.Extension -in '.pdb', '.pem', '.pfx' -or $_.Name -in 'license.key', 'license.mjs' })
+if ($leaked) { Fail ('files that must not ship are in the package: ' + (($leaked | ForEach-Object { $_.Name }) -join ', ')) }
+$licence = (& (Join-Path $stage 'bin\cml_broker.exe') license status --json | Out-String) | ConvertFrom-Json
+if ([bool]$licence.enforced -ne [bool]$LicensePublicKeys) { Fail "the packaged broker says enforced=$($licence.enforced)" }
+Write-Host "WP32-CHECK licence=ok enforced=$($licence.enforced) release-date=$ReleaseDate"
+foreach ($n in 'cml_broker.exe', 'cml_agent.dll', 'cml_ui.exe') {
+    $info = (Get-Item (Join-Path $stage "bin\$n")).VersionInfo
+    if ($info.ProductName -ne 'Chameleon' -or $info.ProductVersion -ne $Version) { Fail "bin\$n carries no version resource for $Version (product '$($info.ProductName)', version '$($info.ProductVersion)')" }
+}
 foreach ($pattern in @(
         @{ Part = 'cmake-package'; Path = 'lib\cmake\Chameleon\ChameleonConfig.cmake' },
         @{ Part = 'cmake-package'; Path = 'lib\cmake\Chameleon\ChameleonConfigVersion.cmake' })) {
@@ -262,13 +342,34 @@ Write-Host "WP32-CHECK manifest=ok files=$(@($entries).Count)"
 # ---- zip (forward-slash entry names, whatever the .NET version) ----------------------------------------------------
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
-try {
-    foreach ($f in (Get-ChildItem -Recurse -File -Path $stage | Sort-Object FullName)) {
-        $rel = $f.FullName.Substring($stage.Length + 1).Replace('\', '/')
-        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $f.FullName, "$name/$rel", [IO.Compression.CompressionLevel]::Optimal)
+function Write-Zip([string]$path, [string]$from, [string]$top) {
+    $archive = [IO.Compression.ZipFile]::Open($path, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($f in (Get-ChildItem -Recurse -File -Path $from | Sort-Object FullName)) {
+            $rel = $f.FullName.Substring($from.Length + 1).Replace('\', '/')
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $f.FullName, "$top/$rel", [IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally { $archive.Dispose() }
+}
+Write-Zip $zip $stage $name
+Write-Zip $symbolsZip $symbols "$name-symbols"
+
+# ---- installer -----------------------------------------------------------------------------------------------------
+if ($Installer) {
+    $nsis = @('/V2', "/DVERSION=$Version", "/DSOURCE=$stage", "/DOUTFILE=$setup", "/DICON=$(Join-Path $repo 'broker\cml_ui\res\chameleon.ico')")
+    if ($Company) { $nsis += "/DCOMPANY=$Company" }
+    if ($signing) {
+        $nsis += '/DSIGN'  # the uninstaller is signed while makensis runs
+        $env:CML_SIGN_HOST = (Get-Process -Id $PID).Path
+        $env:CML_SIGN_SCRIPT = $sign
     }
-} finally { $archive.Dispose() }
+    Invoke-WithCertificate { Invoke-Native 'makensis' { & $makensis @nsis (Join-Path $PSScriptRoot 'installer\chameleon.nsi') } }
+    if ($signing) {
+        Invoke-WithCertificate { & $sign $setup }
+        if ($LASTEXITCODE -ne 0) { Fail 'signing the installer failed' }
+    }
+    Write-Host "WP32-PACKAGE setup=$setup size_mb=$([math]::Round((Get-Item $setup).Length / 1MB, 2)) sha256=$((Get-FileHash -Algorithm SHA256 $setup).Hash.ToLowerInvariant())"
+}
 
 $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
 $size = [math]::Round((Get-Item $zip).Length / 1MB, 2)

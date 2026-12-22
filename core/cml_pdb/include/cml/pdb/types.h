@@ -194,6 +194,9 @@ struct Compiland {
 struct BuildEnv {
     EnvSource source = EnvSource::None;
     std::vector<std::pair<std::string, std::string>> pairs;
+    // WP-69 (review of 9ad84e7): the keys whose LF_BUILDINFO argument names an IPI record that is not there (their value is
+    // kept empty, as before), so that a missing string is told from an empty one (clang-cl's command line is empty).
+    std::vector<std::string> missing;
 
     std::optional<std::string_view> get(std::string_view key) const noexcept;
     std::optional<std::string_view> cwd() const noexcept { return get("cwd"); }

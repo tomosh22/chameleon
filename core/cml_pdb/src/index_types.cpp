@@ -1,6 +1,7 @@
 // WP-37: the type streams of a PdbIndex (lazy, sparse; detail/type_stream.h) and TypeServerPdb, the compiler PDB of an
 // object compiled with /Zi, opened for its types only.
 
+#include <algorithm>
 #include <chrono>
 #include <map>
 #include <cstring>
@@ -172,6 +173,58 @@ std::optional<std::uint64_t> PdbIndex::type_size(std::uint32_t index) const {
     });
 }
 
+namespace {
+std::uint64_t name_hash(std::string_view text) {  // FNV-1a
+    std::uint64_t h = 0xCBF29CE484222325ull;
+    for (const char c : text) {
+        h = (h ^ static_cast<std::uint8_t>(c)) * 0x100000001B3ull;
+    }
+    return h;
+}
+}  // namespace
+
+Result<std::vector<std::uint32_t>> PdbIndex::udt_definitions(std::string_view unique_or_name) const {
+    const TypeSource& source = types();
+    std::lock_guard<std::mutex> lock(impl_->udt_table_mutex);
+    if (!impl_->udt_table_built) {
+        impl_->udt_table_built = true;
+        Diag error;
+        const auto start = std::chrono::steady_clock::now();
+        const TypeStream* tpi = impl_->type_stream(true, &error);
+        const bool complete = tpi != nullptr && tpi->walk([&](std::uint32_t index, const TypeRecord& record) {
+            std::string_view name;
+            std::string_view unique;
+            if (udt_definition_size(record) && udt_record_names(record, name, unique)) {
+                impl_->udt_table.emplace_back(name_hash(unique.empty() ? name : unique), index);
+            }
+        });
+        if (!complete) {
+            impl_->udt_table.clear();
+            impl_->udt_table_error = tpi == nullptr && error.code != 0
+                                         ? error
+                                         : Diag::make(diag::kBadTypeStream, "The type records of '" + impl_->path + "' cannot be read completely.", "Rebuild the module with full debug information.");
+        }
+        std::sort(impl_->udt_table.begin(), impl_->udt_table.end());
+        CML_LOG(Info, "WP72-UDT-TABLE pdb='%s' definitions=%zu complete=%d ms=%.1f", impl_->path.c_str(), impl_->udt_table.size(), complete ? 1 : 0,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    }
+    if (impl_->udt_table_error) {
+        return *impl_->udt_table_error;
+    }
+    std::vector<std::uint32_t> out;
+    const std::uint64_t hash = name_hash(unique_or_name);
+    for (auto it = std::lower_bound(impl_->udt_table.begin(), impl_->udt_table.end(), std::pair<std::uint64_t, std::uint32_t>(hash, 0u));
+         it != impl_->udt_table.end() && it->first == hash; ++it) {
+        TypeRecord record;
+        std::string_view name;
+        std::string_view unique;
+        if (source.find_type(it->second, record) && udt_record_names(record, name, unique) && (unique.empty() ? name : unique) == unique_or_name) {
+            out.push_back(it->second);
+        }
+    }
+    return out;
+}
+
 TypeStreamStats PdbIndex::type_stream_stats(bool tpi) const {
     const int slot = tpi ? 1 : 0;
     std::lock_guard<std::mutex> lock(impl_->type_stream_mutex);
@@ -216,6 +269,8 @@ Result<std::unique_ptr<TypeServerPdb>> TypeServerPdb::open(const std::string& pd
     }
     return std::unique_ptr<TypeServerPdb>(new TypeServerPdb(std::move(impl)));
 }
+
+std::uint32_t TypeServerPdb::type_end() const noexcept { return impl_->tpi->type_end(); }
 
 bool TypeServerPdb::find_type(std::uint32_t index, TypeRecord& out) const {
     return impl_->tpi->find(index, out);

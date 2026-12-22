@@ -43,6 +43,22 @@ constexpr int kMenuShow = 1001;
 constexpr int kMenuReload = 1002;
 constexpr int kMenuExit = 1003;
 
+// Windows' own user interface font. Without the file ImGui's built-in one stays (AddFontFromFileTTF would assert).
+void load_system_font() {
+    wchar_t windows[MAX_PATH] = {};
+    const UINT length = GetWindowsDirectoryW(windows, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) {
+        return;
+    }
+    const std::wstring file = std::wstring(windows, length) + L"\\Fonts\\segoeui.ttf";
+    if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    if (ImGui::GetIO().Fonts->AddFontFromFileTTF(proc::utf8_from_wide(file).c_str(), 17.0f) != nullptr) {
+        ImGui::GetStyle().FontSizeBase = 17.0f;
+    }
+}
+
 const ImVec4 kColorError(1.00f, 0.42f, 0.42f, 1.0f);
 const ImVec4 kColorWarning(1.00f, 0.80f, 0.35f, 1.0f);
 const ImVec4 kColorInfo(0.80f, 0.82f, 0.85f, 1.0f);
@@ -343,7 +359,7 @@ bool App::create_device() {
     D3D_FEATURE_LEVEL level;
     HRESULT result = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &desc,
                                                    &swap_chain_, &device_, &level, &context_);
-    if (result == DXGI_ERROR_UNSUPPORTED) {
+    if (FAILED(result)) {  // no usable GPU (virtual machines, some remote sessions): the software renderer
         result = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &desc, &swap_chain_,
                                                &device_, &level, &context_);
     }
@@ -391,7 +407,7 @@ bool App::create_window() {
     wc.style = CS_CLASSDC;
     wc.lpfnWndProc = &App::window_proc;
     wc.hInstance = instance_;
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(1));  // cml_add_version_resource
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kWindowClass;
     wc.hIconSm = wc.hIcon;
@@ -415,7 +431,7 @@ void App::add_tray_icon() {
     nid.uID = static_cast<UINT>(kTrayId);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = kTrayMessage;
-    nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    nid.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(1));  // cml_add_version_resource
     lstrcpynW(nid.szTip, L"Chameleon", static_cast<int>(sizeof nid.szTip / sizeof nid.szTip[0]));
     if (Shell_NotifyIconW(NIM_ADD, &nid)) {
         tray_added_ = true;
@@ -1288,6 +1304,9 @@ void App::draw_modals() {
     if (ImGui::BeginPopupModal("About Chameleon", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Text("Chameleon broker UI");
         ImGui::Text("Broker: %s", vm_.broker_version().empty() ? "(not connected)" : vm_.broker_version().c_str());
+        if (const std::string licence = vm_.license_summary(); !licence.empty()) {
+            ImGui::Text("%s", licence.c_str());
+        }
         ImGui::Text("Dear ImGui %s (MIT)", ImGui::GetVersion());
         ImGui::Separator();
         if (ImGui::Button("Close")) {
@@ -1307,6 +1326,15 @@ void App::draw_frame() {
     draw_menu_bar();
     draw_toolbar();
     ImGui::Separator();
+    if (const std::string banner = vm_.license_banner(); !banner.empty()) {  // ADR-0050
+        ImGui::PushStyleColor(ImGuiCol_Text, vm_.license_refused() ? kColorError : kColorWarning);
+        ImGui::TextWrapped("%s", banner.c_str());
+        if (vm_.license_refused()) {
+            ImGui::TextWrapped("Install a licence with: cml_broker license install <key file>. It takes effect at the next reload.");
+        }
+        ImGui::PopStyleColor();
+        ImGui::Separator();
+    }
 
     const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
     ImGui::BeginChild("left", ImVec2(ImGui::GetContentRegionAvail().x * 0.34f, -footer), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeX);
@@ -1377,6 +1405,7 @@ int App::run() {
     const float scale = ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd_);
     ImGui::GetStyle().ScaleAllSizes(scale);
     ImGui::GetStyle().FontScaleDpi = scale;
+    load_system_font();
     ImGui_ImplWin32_Init(hwnd_);
     ImGui_ImplDX11_Init(device_, context_);
 

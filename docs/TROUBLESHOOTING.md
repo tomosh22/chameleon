@@ -86,8 +86,8 @@ revert, restart).
 ## Ids raised by the integrations
 
 The CMake helper (`CML1700` to `CML1749`), the VS Code extension (`CML5990` to `CML5993`) and the Visual Studio extension
-(`CML5994` to `CML5997`) raise their own ids outside the C++ code; their entries are at the end of this document. The
-licensing hook (`CML5998`, `CML5999`) is never raised by the shipped build.
+(`CML5994` to `CML5997`) raise their own ids outside the C++ code; their entries are at the end of this document. Licensing
+raises `CML5987` to `CML5989`, `CML5998` and `CML5999`; `cml_broker license` shows the state at any time.
 
 ## The entries
 
@@ -782,12 +782,35 @@ licensing hook (`CML5998`, `CML5999`) is never raised by the shipped build.
   Other variants of the advice: Move the thread_local to an unchanged source file, or hot-restart.  
 - **Raised by:** `broker/cml_core/include/cml/core/bind_diag_ids.h`
 
+### CML3103
+
+- **Cause:** The edit changed what objects of a class, struct or union look like: a member came, went, moved or changed its type, a base class changed, or a virtual function was added or removed. Objects that the running program made before are still the old ones; new code would read and write past their end or call the wrong function.  
+- **Message:** `The layout of a type changed: 'Player': member 'armour' was added; 12 -> 16 bytes. Objects in the running program still have the old layout, and the new code would misread them.`  
+- **What to do:** Undo that part of the edit, or build the program and start it again. A hot-restart does not help: it starts the build you had. If your CML_POSTPATCH_HOOK converts the existing objects, allow such edits with `set-option accept_layout_changes true`; this id is then a warning.  
+- **Not refused:** a member that is only renamed, a new member function that is not virtual, a new static member, `const`, and another integer or enum type of the same size.  
+- **Raised by:** `broker/cml_core/include/cml/core/layout_diag_ids.h`
+
 ### CML3104
 
 - **Cause:** Per function, raised at reload time.  
 - **Message:** `Compiland <...> of <...> is optimised with inlining and <...> small changed function(s) (<...>) may be inlined into their callers: a caller that is still executing, or whose own code did not change, keeps the old code.`  
 - **What to do:** Build iterated modules with /Ob0 or /Od, or hot-restart.  
 - **Raised by:** `broker/cml_core/include/cml/core/module_audit.h`
+
+
+### CML3105
+
+- **Cause:** A variable that the program has already, global or `static`, has another type now, for example an array with more entries. The running program keeps the variable's old storage, which is too small or means something else.  
+- **Message:** `The type of a variable changed: 'g_table' (16 -> 32 bytes). The running program keeps the old storage and its value, which do not fit the new type.`  
+- **What to do:** Give the variable another name (it is then new, and starts with its initial value), undo that part of the edit, or build the program and start it again. `set-option accept_layout_changes true` makes this id a warning.  
+- **Raised by:** `broker/cml_core/include/cml/core/layout_diag_ids.h`
+
+### CML3106
+
+- **Cause:** A class overrides a virtual function that it only inherited in the running program (warning; the reload is applied).  
+- **Message:** `'Square' now overrides 'sides'. Objects that exist already keep calling the inherited function; objects made from now on call the new one.`  
+- **What to do:** Nothing to do if that is enough. Otherwise make the objects again, or build the program and start it again.  
+- **Raised by:** `broker/cml_core/include/cml/core/layout_diag_ids.h`
 
 
 ## CML3200 to CML3299
@@ -856,9 +879,10 @@ licensing hook (`CML5998`, `CML5999`) is never raised by the shipped build.
 - **Message:** `static data '<...>' (<...>) in <...> was paired with the record '<...>' at rva <...> of '<...>': '<...>' (rva <...>) inlined '<...>', which has no procedure of its own, and the patch does not prove it unchanged (<...>); only an unchanged '<...>' that refers to the static proves the record is its static (otherwise the patch could take another object, or construct it again), and <...>`  
 - **Message:** `static data '<...>' (<...>) in <...> has no record in compiland <...>, and its function '<...>' could not be shown to have a procedure of its own there (its calls may all have been inlined), while '<...>' (rva <...>) [and ...] hold(s) a record '<...>' that may be its running object; <...>, so it cannot be bound to the running object, and as a new static the patch would construct it again`  
 - **Message:** `static data '<...>' (<...>) in <...> would be new in the patch, but compiland <...> records '<...>' at rva <...> in '<...>', a procedure of its function '<...>': that record may be this static's live object (the planner could not tell which record is its own), and a new static would reset it`  
+- **Message:** `static data '<...>' (<...>) in <...> would be new in the patch, but compiland <...> (<...>, not provably clang-cl's without link-time optimisation) holds no record of it and the old compiland keeps no procedure of its lambda's call operator (<...>): cl records the static of an inlined lambda that needs no initialisation code (a constant or zero initialiser) only in the call operator's own procedure, which /OPT:REF drops, so the running object may exist without a record, and a new static would reset it` (WP-69, R-80; the reason may also be `... the call operator of the lambda it is nested in (<...>)`, `... its lambda's call operator is a template (a generic lambda) ...`, `... its function, nested in a lambda, is not a lambda's call operator`, `... its scope uses a form the lambda check does not read` or `... its scope cannot be read`). A lambda's function-local static (a closure's call operator on the chain of functions its scope is local to) that has no record in the old image is refused unless the old compiland is provably clang-cl's without link-time optimisation (its S_COMPILE3 names clang, no LTCG flag, and a command line that is empty, as clang-cl records it, or has no -flto, /GL or response file; one that cannot be read is no proof) or keeps a procedure of the static's own call operator and of every call operator it is nested in. cl /O2 inlines a lambda whose call operator only returns its static's address without an inline site, and with /OPT:REF nothing in the old image names the static. Refused the same way: a static truly new to such a lambda, a renamed one, the static of a lambda new to the edit (also with /OPT:NOREF), and every new static of a generic lambda. Not refused: a cl compiland (front end 19.44 or later) whose recorded command line proves inlining off (`/Od` with no other `/O` option, or a last `/Ob0` behind every `/O1`, `/O2`, `/Ox`, `/Og`, `/Ot`, `/Os`; no `/GL`, `/d1`/`/d2` switch, `/B` option other than `/Bt` and `/Bv`, response file or escaped quote): without inlining a lambda with no kept call operator never ran. Compile the file without inlining, or link with /OPT:NOREF (the kept call operator records its statics, and a static new to an old lambda is then new as usual).  
 - **What to do:** Rename one of the statics, keep their number unchanged, or hot-restart.  
-  Other variants of the advice: Rename the static (or the lambda's static), or hot-restart. Rename the static, or hot-restart. Leave '<function>' unchanged while the program runs (edit other functions of the file), rename the static, or hot-restart. / Hot-restart, or rename the static if it really is new. / Leave the helper's source file and its callers unchanged while the program runs (define '<helper>' in a header the edit does not touch, or make it an `inline` function with external linkage), rename the static, or hot-restart. / Leave '<caller>' unchanged while the program runs (edit other functions of the file), define '<helper>' in a header the edit does not touch, or hot-restart.  
-- **Raised by:** `broker/cml_core/include/cml/core/bind_diag_ids.h`, `broker/cml_core/src/hook_narrowing.cpp` (WP-53's and WP-57's proofs, WP-60's helpers), `broker/cml_core/src/bind_plan.cpp` and `hook_narrowing.cpp` (WP-64's kept helpers)
+  Other variants of the advice: Rename the static (or the lambda's static), or hot-restart. Rename the static, or hot-restart. Leave '<function>' unchanged while the program runs (edit other functions of the file), rename the static, or hot-restart. / Hot-restart, or rename the static if it really is new. / Leave the helper's source file and its callers unchanged while the program runs (define '<helper>' in a header the edit does not touch, or make it an `inline` function with external linkage), rename the static, or hot-restart. / Leave '<caller>' unchanged while the program runs (edit other functions of the file), define '<helper>' in a header the edit does not touch, or hot-restart. / Compile this file without inlining (/Od, or /Ob0 as chameleon_enable does outside Debug), or link with /OPT:NOREF (a kept call operator records its statics), or hot-restart.  
+- **Raised by:** `broker/cml_core/include/cml/core/bind_diag_ids.h`, `broker/cml_core/src/hook_narrowing.cpp` (WP-53's and WP-57's proofs, WP-60's helpers), `broker/cml_core/src/bind_plan.cpp` and `hook_narrowing.cpp` (WP-64's kept helpers), `broker/cml_core/src/bind_plan.cpp` (WP-69, `refuse_unrecorded_closure_statics`)
 
 ### CML3208
 
@@ -3270,19 +3294,39 @@ licensing hook (`CML5998`, `CML5999`) is never raised by the shipped build.
 - **What to do:** follow the advice printed after the message (`What to do:`); if it does not resolve the problem, re-run with `--verbose` and read the log lines before this diagnostic.  
 - **Raised by:** `core/cml_ipc/include/cml/ipc/control_ids.h`
 
+### CML5987
+
+- **Cause:** (warning) The trial ends within 7 days, the subscription ends within 14 days, or it has ended and the 14 days of grace run. Everything still works.
+- **Message:** `the trial ends on <day> (<n> days left)`, `the licence <id> expires on <day> (<n> days left)`, or `the licence <id> expired on <day>; Chameleon keeps working for <n> days more`
+- **What to do:** Buy or renew a licence and install it with `cml_broker license install <key file>`. Neither the broker nor your program has to be restarted.
+- **Raised by:** `core/cml_license/include/cml/license/license_diag_ids.h`
+
+### CML5988
+
+- **Cause:** The text is not a licence key (cut off, or changed on the way), or it was not signed for this product.
+- **Message:** `'<text>' is neither a licence key nor a file that can be read`, or the reason why the key cannot be used
+- **What to do:** Install the key file exactly as you received it. A key is one word that starts with `CML1.`; line breaks a mail program put into it do no harm, missing characters do. If the file is unchanged, ask the vendor for a new one and name the licence id.
+- **Raised by:** `core/cml_license/include/cml/license/license_diag_ids.h`
+
+### CML5989
+
+- **Cause:** `cml_broker license install` or `remove` could not write or delete the key file (`%APPDATA%\Chameleon\license.key`), or this is a development build of Chameleon, which has no licences.
+- **Message:** `cannot write the licence file '<path>': <reason>`, `cannot remove the licence file '<path>': <reason>`, `this user has no application data folder for the licence`, or `this is a development build of Chameleon: it needs no licence and cannot check one`
+- **What to do:** Make the folder writable, or put the key file anywhere and set `CML_LICENSE_FILE` to its path (build machines: `CML_LICENSE_KEY` holds the key itself).
+- **Raised by:** `core/cml_license/include/cml/license/license_diag_ids.h`
 
 ### CML5998
 
-- **Cause:** The licence check completed and refused this installation. The open build of Chameleon ships a no-op provider that always allows, so this id is only raised by a build that installs its own `cml::license::Provider`.  
-- **Message:** `the licence check refused this installation: <reason>`  
-- **What to do:** Install a valid licence for this version of Chameleon, or contact the vendor. The broker exits with code 1 after logging this diagnostic.  
+- **Cause:** There is no licence that covers this installation: the 30-day trial has ended, a subscription ended more than 14 days ago, this release is newer than a perpetual licence covers, or the licence file cannot be read. The broker runs and answers, but refuses `reload` (compile-on-save included) and `restart`. Your program is not touched, patches that are loaded stay, and `revert` works. A broker that was allowed to reload when it started never begins to refuse while it runs.
+- **Message:** the reason, for example `the 30-day trial ended on <day>`, `the licence <id> of <holder> expired on <day>`
+- **What to do:** Run `cml_broker license install <key file>` with a valid key; the running broker takes it at the next request. If the licence does not cover this release, install the older release it covers, or renew. `cml_broker license` shows what was found.
 - **Raised by:** `core/cml_license/include/cml/license/license_diag_ids.h`
 
 ### CML5999
 
-- **Cause:** The licence check could not be completed (no answer from the licence service, unreadable licence file). Same condition as CML5998: only a build with a non-default provider raises it.  
-- **Message:** `the licence check could not be completed: <reason>`  
-- **What to do:** Check that the licence file or service is reachable and run the broker again. The broker logs this as a warning and keeps running.  
+- **Cause:** (warning) The licence check could not be completed: the day the trial began cannot be read or recorded (`%APPDATA%\Chameleon\trial.json`). The broker runs and reloads all the same.
+- **Message:** `the licence check could not be completed: <reason>`
+- **What to do:** Check that `%APPDATA%\Chameleon` exists and that you may write there, or install a licence.
 - **Raised by:** `core/cml_license/include/cml/license/license_diag_ids.h`
 
 ### CML1700

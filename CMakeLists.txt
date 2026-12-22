@@ -50,6 +50,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 include(CmlToolchain)
 include(CmlWarnings)
 include(CmlTargets)
+include(CmlVersionResource)
 # WP-29: chameleon_enable(), the same function a user project gets from find_package(Chameleon).
 include("${CMAKE_CURRENT_SOURCE_DIR}/integrations/cmake/ChameleonEnable.cmake")
 

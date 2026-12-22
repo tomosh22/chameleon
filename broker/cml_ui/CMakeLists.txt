@@ -39,6 +39,7 @@ if(CML_BUILD_GUI AND WIN32)
     endif()
     set_target_properties(cml_ui PROPERTIES FOLDER "broker")
     add_dependencies(cml_ui cml_broker)
+    cml_add_version_resource(cml_ui "Chameleon" ICON "${CMAKE_CURRENT_SOURCE_DIR}/res/chameleon.ico")
 
     # `cml_ui --self-test`: starts the broker it is given, connects, runs `status`, feeds events through the view
     # model, checks the command table against the advertised capabilities. Creates no window.

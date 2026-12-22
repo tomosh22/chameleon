@@ -1,0 +1,9 @@
+--- a/logic.cpp
++++ b/logic.cpp
+@@ -19,5 +19,5 @@
+ 
+ int mark()
+ {
+-    return 1;
++    return 2;
+ }

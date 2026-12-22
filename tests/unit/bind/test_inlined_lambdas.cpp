@@ -10,6 +10,7 @@
 // Every refusal case below failed on main (23bbe32): main paired the static with the record. The pairing cases (a function
 // that inlined only other code: Jolt's GetRTTIOfType, ImGui's C-linkage main) pair on main and still do.
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -467,6 +468,9 @@ struct GuardCase {
 GuardCase plan_guards(const char* module_compiler, const char* patch_compiler, const std::string& function,
                       const std::vector<std::pair<std::string, std::uint32_t>>& statics, const std::vector<std::pair<std::string, std::uint32_t>>& symbols) {
     SynthWorld w = basic_world(false, module_compiler);
+    if (std::string_view(module_compiler).find("clang") != std::string_view::npos) {
+        w.tu_buildinfo();  // (clang-cl's S_BUILDINFO, with an empty command line: WP-69's exemption (a))
+    }
     w.data(w.tu(), "`anonymous namespace'::s_a", 0x10);
     w.proc_with_statics(w.tu(), function, 0x50, statics);
     w.open();

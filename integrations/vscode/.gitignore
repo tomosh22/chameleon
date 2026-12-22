@@ -1,5 +1,5 @@
 node_modules/
 out/
 *.vsix
-# copied from the repository root by `npm run package`
+# EULA.txt of the repository root, copied by `npm run package`
 LICENSE

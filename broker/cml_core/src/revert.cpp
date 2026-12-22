@@ -265,6 +265,7 @@ Result<RevertReport> revert_module(AgentLink& link, ModuleState& module, RevertS
                 for (auto u = p->registry.rbegin(); u != p->registry.rend(); ++u) {
                     module.registry.restore(u->name, u->previous);
                 }
+                module.patched_types.restore(p->types);
             }
             if (module.index) {
                 module.index->restore_baseline(b->baseline_before);
