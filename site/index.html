@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chameleon: hot reload for native C and C++ on Windows</title>
+<meta name="description" content="Edit a function, save, and the running program uses it. Hot reload for native C and C++ on Windows x64, with MSVC and clang-cl.">
+<link rel="icon" href="chameleon.ico">
+<style>
+:root{color-scheme:light dark;--bg:#fbfcfb;--fg:#17211f;--dim:#53635f;--line:#d5dedb;--deep:#145346;--on-deep:#eef7f2;--accent:#1c7a62;--lime:#a9dc6c;--code:#eef3f1}
+@media(prefers-color-scheme:dark){:root{--bg:#111716;--fg:#e2eae7;--dim:#9aaca7;--line:#2a3633;--accent:#7fd6b4;--code:#1b2422}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.6 "Segoe UI",system-ui,sans-serif}
+.w{max-width:66rem;margin:0 auto;padding:0 1.5rem}
+a{color:var(--accent)}
+.hero{background:var(--deep);color:var(--on-deep);padding:1.25rem 0 4rem}
+.hero a{color:var(--on-deep)}
+.bar{display:flex;align-items:center;gap:1.5rem;flex-wrap:wrap;font-size:.95rem}
+.bar b{display:flex;align-items:center;gap:.6rem;font-size:1.1rem;margin-right:auto}
+.bar img{width:28px;height:28px}
+h1{font-size:clamp(2rem,5.2vw,3.3rem);line-height:1.1;letter-spacing:-.02em;margin:3.5rem 0 1rem;max-width:17ch;text-wrap:balance}
+.hero p{max-width:40rem;font-size:1.15rem;margin:0 0 1.8rem}
+.cta{display:flex;gap:1rem;align-items:center;flex-wrap:wrap}
+.cta a.go{background:var(--lime);color:#16241d;padding:.7rem 1.3rem;border-radius:5px;font-weight:600;text-decoration:none}
+.cta a.go:hover,.cta a.go:focus-visible{background:#c0ea8b}
+.shot{margin:-2.5rem 0 0}
+.shot img{width:100%;height:auto;display:block;border:1px solid var(--line);border-radius:6px}
+.shot figcaption{color:var(--dim);font-size:.9rem;padding-top:.5rem}
+h2{font-size:1.6rem;line-height:1.2;margin:4rem 0 1rem;letter-spacing:-.01em}
+h3{font-size:1.05rem;margin:0 0 .25rem}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(18rem,1fr));gap:1.6rem 2.5rem}
+.two p{margin:0;color:var(--dim)}
+pre{background:var(--code);border:1px solid var(--line);border-radius:5px;padding:1rem;overflow-x:auto;font:.88rem/1.55 Consolas,"Cascadia Mono",monospace}
+.t{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{text-align:left;vertical-align:top;padding:.6rem 1rem .6rem 0;border-bottom:1px solid var(--line)}
+.todo{outline:2px dashed #c2571a;outline-offset:3px}
+footer{border-top:1px solid var(--line);margin-top:4rem;padding:1.5rem 0 3rem;color:var(--dim);font-size:.92rem}
+</style>
+</head>
+<body>
+<!-- DRAFT (docs/SELLING.md). Everything with class="todo" is the owner's to fill in; remove the class afterwards. Every factual claim on this page is
+     checked by the test suite or stated in docs/; do not add others. -->
+<div class="hero"><div class="w">
+  <div class="bar"><b><img src="chameleon.ico" alt="">Chameleon</b><a href="#works">What works</a><a href="#limits">What does not</a><a href="#price">Price</a></div>
+  <h1>Change C++ code while it runs</h1>
+  <p>Edit a function and save. Chameleon recompiles that one file with your own compiler and swaps the function inside the running program. Your
+  level stays loaded, your connection stays open, your variables keep their values.</p>
+  <div class="cta"><a class="go todo" href="#">Download the 30-day trial</a><span>Windows 10 and 11, x64. No account, no activation.</span></div>
+</div></div>
+
+<div class="w">
+<figure class="shot"><img src="screenshot.png" width="1020" height="720" alt="The Chameleon window after a reload: the connected program on the left, the reload's output on the right"><figcaption>The application after a reload. Visual Studio and VS Code have extensions with the same commands.</figcaption></figure>
+
+<h2 id="works">What works</h2>
+<div class="two">
+  <div><h3>MSVC and clang-cl</h3><p>Both are first-class: every change to Chameleon is tested with Visual Studio's compiler and with clang-cl, in Debug and RelWithDebInfo.</p></div>
+  <div><h3>Your build stays yours</h3><p>The compiler command comes from your PDB. With CMake, one line, <code>chameleon_enable(app)</code>, sets the flags; there is no project format to adopt.</p></div>
+  <div><h3>State survives</h3><p>Globals and statics keep their live values. When several old variables could belong to a static, Chameleon refuses the reload instead of guessing. The documentation lists the few cases where a value does start over.</p></div>
+  <div><h3>A reload applies whole, or not at all</h3><p>If one file of an edit cannot be patched, nothing in that process changes. A reload can be taken back with one command.</p></div>
+  <div><h3>Crash, fix, continue</h3><p>After an access violation in your code the thread is held instead of lost. In an unoptimised build you can fix the function, reload, and run it again.</p></div>
+  <div><h3>Hot restart</h3><p>One command starts your program again with the same arguments and puts this session's edits back in, without a full build.</p></div>
+  <div><h3>Errors you can look up</h3><p>Every message has a number, a cause and a next step. <code>cml_broker check app.exe</code> tells you before you start whether your build settings fit.</p></div>
+  <div><h3>Nothing leaves your computer</h3><p>No telemetry, no licence server, no update check. The licence key is checked offline.</p></div>
+</div>
+
+<h2>Three lines to try it</h2>
+<pre>find_package(Chameleon REQUIRED)
+add_executable(app main.cpp logic.cpp)
+chameleon_enable(app)</pre>
+
+<h2 id="limits">What does not</h2>
+<p>Better to know before you download:</p>
+<div class="t"><table>
+<tr><th>Adding, removing or moving members or virtual functions of a class, and longer global arrays</th><td>Refused, with the member named: objects that exist would not fit the new code. Build and start the program again.</td></tr>
+<tr><th>Fully optimised builds</th><td>A function the compiler inlined cannot be replaced where it was inlined. Use Debug, or RelWithDebInfo as <code>chameleon_enable</code> sets it (no inlining).</td></tr>
+<tr><th>Link-time code generation (<code>/GL</code>), Control Flow Guard</th><td>Not supported. Turn them off in the configuration you develop in.</td></tr>
+<tr><th>ARM64, Linux, consoles, Unreal Engine</th><td>Not supported today.</td></tr>
+</table></div>
+
+<h2 id="price">Price</h2>
+<p class="todo">[Prices, what a seat is, subscription or perpetual, and the link to the shop.]</p>
+<p>The trial has every feature for 30 days. When a licence ends, a session that is running goes on; the programs you built never need Chameleon.</p>
+
+<footer>
+<p><span class="todo">[Seller's name and address, contact, imprint if your country requires one]</span></p>
+<p>Visual Studio and Windows are trademarks of Microsoft. Chameleon is not affiliated with Microsoft.</p>
+</footer>
+</div>
+</body>
+</html>
