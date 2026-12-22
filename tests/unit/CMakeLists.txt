@@ -71,6 +71,7 @@ cml_add_unit_test(proc SOURCES lib/test_proc.cpp lib/test_proc_address_space.cpp
 if(WIN32)
     # WP-11: named-pipe transport tests (real pipes, in-process client and server threads).
     target_sources(cml_test_ipc PRIVATE lib/test_ipc_pipe.cpp)
+    target_sources(cml_test_proc PRIVATE lib/test_crash_dump.cpp)
     set_tests_properties(unit.ipc unit.proc PROPERTIES TIMEOUT 120)
 endif()
 add_subdirectory(toolchain)  # WP-05: unit.toolchain

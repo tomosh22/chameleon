@@ -1,0 +1,31 @@
+// Made from cmake/version.rc.in by cml_add_version_resource().
+@CML_RC_ICON@
+
+1 VERSIONINFO
+FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE @CML_RC_FILETYPE@
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "@CML_COMPANY_NAME@"
+            VALUE "FileDescription", "@CML_RC_DESCRIPTION@"
+            VALUE "FileVersion", "@PROJECT_VERSION@"
+            VALUE "InternalName", "@CML_RC_NAME@"
+            VALUE "LegalCopyright", "Copyright (c) 2026 @CML_COMPANY_NAME@. All rights reserved."
+            VALUE "OriginalFilename", "@CML_RC_FILE@"
+            VALUE "ProductName", "Chameleon"
+            VALUE "ProductVersion", "@PROJECT_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

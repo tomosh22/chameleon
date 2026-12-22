@@ -1,0 +1,7 @@
+{
+  "name": "chameleon-docs",
+  "private": true,
+  "description": "Build-time only: turns the shipped Markdown documents into HTML (package.ps1).",
+  "type": "module",
+  "dependencies": { "marked": "15.0.12" }
+}

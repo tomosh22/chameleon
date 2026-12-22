@@ -343,7 +343,7 @@ bool App::create_device() {
     D3D_FEATURE_LEVEL level;
     HRESULT result = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &desc,
                                                    &swap_chain_, &device_, &level, &context_);
-    if (result == DXGI_ERROR_UNSUPPORTED) {
+    if (FAILED(result)) {  // no usable GPU (virtual machines, some remote sessions): the software renderer
         result = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &desc, &swap_chain_,
                                                &device_, &level, &context_);
     }
@@ -391,7 +391,7 @@ bool App::create_window() {
     wc.style = CS_CLASSDC;
     wc.lpfnWndProc = &App::window_proc;
     wc.hInstance = instance_;
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(1));  // cml_add_version_resource
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kWindowClass;
     wc.hIconSm = wc.hIcon;
@@ -415,7 +415,7 @@ void App::add_tray_icon() {
     nid.uID = static_cast<UINT>(kTrayId);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = kTrayMessage;
-    nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    nid.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(1));  // cml_add_version_resource
     lstrcpynW(nid.szTip, L"Chameleon", static_cast<int>(sizeof nid.szTip / sizeof nid.szTip[0]));
     if (Shell_NotifyIconW(NIM_ADD, &nid)) {
         tray_added_ = true;

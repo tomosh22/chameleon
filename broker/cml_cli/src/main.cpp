@@ -39,6 +39,7 @@
 
 #include "cml/ipc/control.h"
 #include "cml/ipc/pipe.h"
+#include "cml/proc/crash_dump.h"
 #include "cml/proc/proc.h"
 #endif
 
@@ -201,6 +202,7 @@ BOOL WINAPI on_console_event(DWORD type) {
 }
 
 int run_headless(const Options& options) {
+    cml::proc::install_crash_dumps(L"cml_broker");
     std::FILE* out = stdout;
     if (!options.log_file.empty()) {
         const std::wstring wide = cml::proc::wide_from_utf8(options.log_file);

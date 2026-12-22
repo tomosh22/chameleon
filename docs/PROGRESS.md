@@ -180,3 +180,12 @@ the first reload's hooks stage drops from 0.3–0.4 s to 4 ms and a Godot hot-re
 own static never takes an inlined, deleted lambda's static (R-54). New findings went to R-56..R-63; R-60 (a nested lambda's
 bound static constructed again) and R-61 (the mirror of R-54) are pairing-correctness items and lead wave 13.
 **Wave 11 progress (2026-11-25):** WP-43 (#71) and WP-42 (#70) merged; WP-45 and WP-44 launched into the freed slots; WP-46 waits for WP-40.
+
+**Wave 17 complete (2026-12-22):** WP-68 merged (#105); WP-69 (#104), WP-70 (#103) and WP-71 (#106) merged together, with two fixes to WP-71's checks (CMake
+wraps long failure messages; a replay counted one input twice). A lambda's static that cl's `/OPT:REF` left without a record is refused, never reset (R-80); cl reads nests of inlined
+lambdas (R-77, R-78); the planner, the toolchain parser and the user-hook scanner are fuzzed (R-41). The one red ci job on main (`planner_pairing_o2`) was the harness reading a
+half-written TICK line. New findings: R-80b, R-82..R-86.
+
+**Ready to sell, engineering part (2026-12-22, ADR-0050):** offline licences and a trial (R-32), the application in the package (R-34), an installer (R-35), signing and a release
+workflow (R-33), local crash dumps, a support bundle, HTML documents, a draft EULA (R-31) and a privacy statement. What only the owner can do is in `docs/SELLING.md`.
+

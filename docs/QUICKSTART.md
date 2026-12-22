@@ -21,6 +21,9 @@ Tools"). It has `cl.exe`, CMake and Ninja on `PATH`, which Chameleon needs when 
 
 ## 1. Unpack
 
+(With the installer, `chameleon-<version>-win64-setup.exe`, instead of the zip: run it, set `CML` to `%LOCALAPPDATA%\Programs\Chameleon`, use
+`C:\chameleon-demo` as an empty working folder, and go on with step 2. `find_package(Chameleon)` then works without `CMAKE_PREFIX_PATH`.)
+
 ```bat
 mkdir C:\chameleon-demo
 cd /d C:\chameleon-demo
@@ -123,7 +126,8 @@ into the running program, and prints a JSON answer with `"ok":true`. In the prom
 changes from `value=1` to `value=2` without a restart.
 
 Instead of `cml-reload.ps1` you can use the VS Code or Visual Studio extension (install the `.vsix` files from
-`%CML%\integrations`; they talk to the same broker) or `cml_ui` when your package has it.
+`%CML%\integrations`; they talk to the same broker) or the application, `%CML%\bin\cml_ui.exe`: it starts
+the broker by itself, shows processes, changes and errors, and reloads with a button or a hotkey.
 
 ## 6. If something does not work
 

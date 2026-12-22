@@ -1,7 +1,11 @@
 name: package
 
 # WP-32 (ADR-0038): builds the release zip, then smoke-tests it from the UNZIPPED tree only:
-# find_package(Chameleon) example build, cml_broker check, one reload. Greppable lines: WP32-PACKAGE, WP32-CHECK, WP32-SMOKE.
+# find_package(Chameleon) example build, cml_broker check, one reload. Greppable lines: WP32-PACKAGE, WP32-CHECK, WP32-SMOKE,
+# CML-LICENCE, CML-UI, CML-SETUP.
+#
+# The zip and the installer made here are for testing: the licence key pair and the signing certificate are made for the run and
+# thrown away. What customers get is made by release.yml.
 on:
   workflow_dispatch:
   push:
@@ -14,6 +18,9 @@ on:
       - 'docs/QUICKSTART.md'
       - 'docs/TROUBLESHOOTING.md'
       - 'docs/BUILD_REQUIREMENTS.md'
+      - 'docs/PRIVACY.md'
+      - 'EULA.txt'
+      - 'tools/licensing/**'
       - 'README.md'
       - 'LICENSE'
       - '.github/workflows/package.yml'
@@ -60,15 +67,35 @@ jobs:
       - name: TROUBLESHOOTING.md covers every diagnostic id
         run: cmake -DCML_SOURCE_DIR="$env:GITHUB_WORKSPACE" -P tools/package/check_troubleshooting.cmake
 
+      - name: The files that state the version agree
+        run: node tools/package/check_versions.mjs
+
+      - name: NSIS
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}/NSIS/makensis.exe")) { choco install nsis -y --no-progress }
+          & "${env:ProgramFiles(x86)}/NSIS/makensis.exe" /VERSION
+
+      - name: A licence key pair and a signing certificate for this run
+        run: |
+          node tools/licensing/license.mjs keygen --out "$env:RUNNER_TEMP/licence"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CML_LICENSE_PUBLIC_KEYS=$((Get-Content -Raw "$env:RUNNER_TEMP/licence/public.hex").Trim())" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Chameleon CI test, not a release' -CertStoreLocation Cert:\CurrentUser\My
+          "CML_SIGN_THUMBPRINT=$($cert.Thumbprint)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          'CML_SIGN_TIMESTAMP=none' | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
       - name: Build the package
         run: |
           New-Item -ItemType Directory -Force -Path package-logs | Out-Null
-          ./tools/package/package.ps1 -OutDir build/package -Strict *>&1 | Tee-Object -FilePath package-logs/package.log
+          ./tools/package/package.ps1 -OutDir build/package -Strict -Installer -RequireSigned *>&1 | Tee-Object -FilePath package-logs/package.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = Join-Path $env:RUNNER_TEMP 'chameleon-setup.exe'
+          Copy-Item (Get-ChildItem build/package -Filter 'chameleon-*-setup.exe' | Select-Object -First 1).FullName $setup
+          "CML_SETUP=$setup" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           $zip = Get-ChildItem build/package -Filter 'chameleon-*-win64.zip' | Select-Object -First 1
           if (-not $zip) { throw 'package.ps1 produced no chameleon-*-win64.zip' }
           "CML_ZIP=$($zip.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          Select-String -Path package-logs/package.log -Pattern 'WP32-'
+          Select-String -Path package-logs/package.log -Pattern 'WP32-', 'CML-SIGN'
 
       - name: Upload the zip
         uses: actions/upload-artifact@v4
@@ -93,6 +120,29 @@ jobs:
           ./tools/package/smoke.ps1 -Root $env:CML_ROOT -Work (Join-Path $env:RUNNER_TEMP 'smoke') *>&1 | Tee-Object -FilePath package-logs/smoke.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Select-String -Path package-logs/smoke.log -Pattern 'WP32-SMOKE'
+
+      - name: Licensing of the packaged broker (trial, refusal, installing a key, removal)
+        run: |
+          ./tools/package/license_smoke.ps1 -Root $env:CML_ROOT -PrivateKey "$env:RUNNER_TEMP/licence/private.pem" *>&1 | Tee-Object -FilePath package-logs/licence.log
+          exit $LASTEXITCODE
+
+      - name: The application on a desktop, with screenshots
+        run: |
+          ./tools/package/ui_smoke.ps1 -Root $env:CML_ROOT -App (Join-Path $env:RUNNER_TEMP 'smoke/smoke-build/smoke_app.exe') `
+            -Source (Join-Path $env:RUNNER_TEMP 'smoke/hello-src') -Shots package-logs/ui *>&1 | Tee-Object -FilePath package-logs/ui.log
+          exit $LASTEXITCODE
+
+      - name: The installer (install, use, in use, reinstall, support bundle, uninstall)
+        run: |
+          ./tools/package/installer_smoke.ps1 -Setup $env:CML_SETUP *>&1 | Tee-Object -FilePath package-logs/setup.log
+          exit $LASTEXITCODE
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: chameleon-win64-setup
+          path: ${{ env.CML_SETUP }}
+          if-no-files-found: error
 
       - name: Upload logs
         if: always()
