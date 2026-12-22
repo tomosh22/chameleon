@@ -62,10 +62,10 @@ $script:window = [IntPtr]::Zero
 $ui = Start-Process -FilePath (Join-Path $Root 'bin\cml_ui.exe') -PassThru -ArgumentList @('--settings', (Join-Path $Shots 'ui.json'))
 for ($i = 0; $i -lt 100 -and $script:window -eq [IntPtr]::Zero; $i++) {
     if ($ui.HasExited) { Fail "cml_ui exited with code $($ui.ExitCode)" }
-    $script:window = [CmlUiWindow]::FindWindowW($null, 'Chameleon')
+    $script:window = [CmlUiWindow]::FindWindowW('ChameleonUiWindow', [NullString]::Value)
     Start-Sleep -Milliseconds 200
 }
-if ($script:window -eq [IntPtr]::Zero) { Fail 'no window titled Chameleon' }
+if ($script:window -eq [IntPtr]::Zero) { Fail 'no Chameleon window after 20 s' }
 [void][CmlUiWindow]::MoveWindow($script:window, 0, 0, 1020, 720, $true)
 [void][CmlUiWindow]::SetForegroundWindow($script:window)
 Note 'window'
