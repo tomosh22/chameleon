@@ -18,9 +18,9 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
 New-Item -ItemType Directory -Force -Path $Shots | Out-Null
 $Shots = (Resolve-Path $Shots).Path
-$ui = $null; $app = $null
+$ui = $null; $program = $null  # not $app: names ignore case, and that is the parameter -App
 function Stop-All {
-    foreach ($p in @($script:app, $script:ui)) { if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() } }
+    foreach ($p in @($script:program, $script:ui)) { if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() } }
     Get-Process -Name cml_broker -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($Root, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { try { $_.Kill() } catch { } }
 }
 function Fail([string]$what) { Write-Host "CML-UI FAIL $what"; try { Save-Shot 'failure' } catch { Write-Host "  (no screenshot: $($_.Exception.Message))" }; Stop-All; exit 1 }
@@ -76,9 +76,9 @@ if ($status.Exit -ne 0) { Fail "the UI started no broker: $($status.Text)" }
 Note 'broker-started-by-ui'
 
 $out = Join-Path $Shots 'app.out'
-$app = Start-Process -FilePath $App -PassThru -WindowStyle Hidden -WorkingDirectory (Split-Path $App) -RedirectStandardOutput $out -ArgumentList @('--agent-dir', (Join-Path $Root 'bin'), '--seconds', '300')
+$program = Start-Process -FilePath $App -PassThru -WindowStyle Hidden -WorkingDirectory (Split-Path $App) -RedirectStandardOutput $out -ArgumentList @('--agent-dir', (Join-Path $Root 'bin'), '--seconds', '300')
 for ($i = 0; $i -lt 100 -and -not ((Test-Path $out) -and (Select-String -Path $out -Pattern 'SMOKE enabled=1' -Quiet)); $i++) { Start-Sleep -Milliseconds 300 }
-if ($app.HasExited) { Fail "the program exited with code $($app.ExitCode)" }
+if ($program.HasExited) { Fail "the program exited with code $($program.ExitCode)" }
 $wait = Control 'wait'
 if ($wait.Exit -ne 0) { Fail "wait: $($wait.Text)" }
 $logic = Join-Path $Source 'logic.cpp'
