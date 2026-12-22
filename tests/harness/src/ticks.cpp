@@ -11,9 +11,11 @@ std::vector<long long> tick_values(std::string_view output, std::string_view key
     std::vector<long long> values;
     std::size_t pos = 0;
     while (pos < output.size()) {
-        std::size_t end = output.find('\n', pos);
+        const std::size_t end = output.find('\n', pos);
         if (end == std::string_view::npos) {
-            end = output.size();
+            // The fixture is still writing this line. A number cut short ("nest=7000" of "nest=700034") reads as a smaller
+            // value, which check_monotonic would report as lost state, so only finished lines count.
+            break;
         }
         std::string_view line = output.substr(pos, end - pos);
         pos = end + 1;

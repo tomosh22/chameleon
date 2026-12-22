@@ -15,6 +15,7 @@ namespace cmltest {
 
 // The values of `key=` on every line that starts with "TICK ", in order. Lines without the key, or with a value
 // that is not an integer, are skipped. The key matches whole words only ("calls" does not match "recalls=").
+// A last line without its newline is still being written and does not count.
 std::vector<long long> tick_values(std::string_view output, std::string_view key);
 
 // Checks that the series of `key` never decreases, increases at least once, and has at least `min_samples`
