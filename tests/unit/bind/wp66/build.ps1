@@ -3,7 +3,8 @@
 #                           link /DEBUG:FULL /OPT:REF /OPT:ICF without a CRT; <case>.noref.* the same with /OPT:NOREF /OPT:NOICF
 #   <case>.patch.obj        the patch: <case>.new.cpp
 # The committed files were built on windows-2022 (cl 19.44) by the probe of WP-66 (CI run 46179428170, docs/wp/WP-66.md); cl
-# 19.52 (windows-2025) wrote the same shapes. Absolute paths of the build directory stay in the debug information.
+# 19.52 (windows-2025) wrote the same shapes. WP-70's (n1, n2, e4, e5, y1-y3) by its probe (docs/wp/WP-70.md). Absolute paths
+# of the build directory stay in the debug information.
 # Usage: tests/unit/bind/wp66/build.ps1 -Work <empty work dir>
 param([Parameter(Mandatory = $true)][string]$Work)
 $ErrorActionPreference = 'Stop'
@@ -24,11 +25,20 @@ $sets = @(
                # with a static of the name (k3), inner lambdas tied by resolved names (k4), own statics initialised by inlined code (z1, z2)
                'k1_elsewhere', 'k3_op_helper', 'k4_resolved', 'z1_init_lambda', 'z2_init_helper',
                # WP-68 (R-76 (3)): a lambda renumbered by the edit whose only record lies in its site in a kept `call<lambda_2>` (k5)
-               'k5_renumbered');
-     noref = @('c9_own_and_lambda', 'k1_elsewhere', 'k3_op_helper', 'k4_resolved', 'z1_init_lambda', 'z2_init_helper', 'k5_renumbered') },
+               'k5_renumbered',
+               # WP-70 (R-77): an own static of a procedure without inline sites in a compiland with sites (y1), a lambda new to
+               # the edit (y2), an own static whose candidates the filter would cut to site records (y3)
+               'y1_own_nosite', 'y2_new_lambda', 'y3_filter_sites');
+     noref = @('c9_own_and_lambda', 'k1_elsewhere', 'k3_op_helper', 'k4_resolved', 'z1_init_lambda', 'z2_init_helper', 'k5_renumbered', 'y1_own_nosite') },
+  # WP-70 (R-78): WP-56's nested lambdas (n1: another function edited, n2: f edited), built by cl
+  @{ name = 'wp56'; src = @("$bind\wp56\src"); std = 'c++20'; def = @('/DSPIKE_NOCRT'); cases = @('n1_r66_other', 'n2_r66_edited');
+     noref = @('n1_r66_other', 'n2_r66_edited') },
   @{ name = 'wp57'; src = @("$bind\wp57\src"); std = 'c++17'; def = @(); cases = @('s12_r54_layout'); noref = @() },
   @{ name = 'wp60'; src = @("$bind\wp60\src", "$here\src\wp60"); std = 'c++17'; def = @();
-     cases = @('h1_r57', 'h4_helper_edit', 'h13_external_global', 'e1_helper_static_edit'); noref = @() }
+     # WP-70 (R-79): e1 with f unchanged (e4), h's signature changed (e5); review: a function template switched from ctr<1> to
+     # ctr<2> (e6), ctr<1> kept with f edited (e7), the template instance h<1> replaced by a plain h (e8; e9 with f edited)
+     cases = @('h1_r57', 'h4_helper_edit', 'h13_external_global', 'e1_helper_static_edit', 'e4_helper_same', 'e5_helper_overload',
+               'e6_template_switch', 'e7_template_same', 'e8_template_to_plain', 'e9_template_to_plain_edit'); noref = @() }
 )
 foreach ($s in $sets) {
   $dir = Join-Path $Work $s.name
