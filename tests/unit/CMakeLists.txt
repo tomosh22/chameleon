@@ -120,6 +120,7 @@ cml_add_unit_test(broker_core
 # WP-49: hook narrowing on switch objects of this cell's compiler at /Od and /O2 (broker/jump_tables/objects.cmake). Local
 # override for portable syntax-check builds: CML_TEST_JUMP_TABLE_OBJECTS = a directory holding switches_<Od|O2>_<plain|swapped>.obj.
 if(MSVC)
+    target_compile_options(cml_test_broker_core PRIVATE /bigobj)  # test_reload.cpp: over 65,279 sections with some versions of cl (C1128)
     include(broker/jump_tables/objects.cmake)
 elseif(CML_TEST_JUMP_TABLE_OBJECTS)
     target_sources(cml_test_broker_core PRIVATE broker/test_jump_tables.cpp)

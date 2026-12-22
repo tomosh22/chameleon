@@ -1,6 +1,6 @@
 // WP-72 (ADR-0051): an edit that existing objects or variables do not fit is refused, and an edit that they do fit is not.
 //
-// The inputs are real: wp72/types.pdb and wp72/plain.pdb are the running programs, wp72/<source>.<edit>.patch.obj the patches, built
+// The inputs are real: wp72/types.pdb and wp72/plain.pdb are the running programs, wp72/<source>_<edit>.patch.obj the patches, built
 // by wp72/build.sh (clang-cl 18, lld-link) from one source per program with one macro per edit. cl is covered by the scenario
 // type_layouts (tests/harness/scenarios), which runs with both compilers.
 #include <algorithm>
@@ -25,7 +25,7 @@ TypeLayoutCheck check(const std::string& program, const std::string& edit, const
     const std::string dir = std::string(CML_BIND_WP72_DIR) + "/";
     auto pdb = pdb::PdbIndex::open_pdb(dir + program + ".pdb");
     REQUIRE_MESSAGE(pdb.has_value(), pdb.error().message);
-    std::ifstream in(dir + program + "." + edit + ".patch.obj", std::ios::binary);
+    std::ifstream in(dir + program + "_" + edit + ".patch.obj", std::ios::binary);
     REQUIRE_MESSAGE(in.good(), edit);
     const std::vector<char> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     std::vector<std::byte> bytes(raw.size());

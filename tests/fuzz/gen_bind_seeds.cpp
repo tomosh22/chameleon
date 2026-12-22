@@ -5,7 +5,8 @@
 // Every `<case>.patch.obj` of tests/unit/bind/wp*/ becomes one container (bind_container.h) with the old image and its
 // PDB that the unit tests plan it against: `<case>.exe` + `<case>.pdb`, and also `<case>.noref.exe` + `.pdb` where WP-66
 // built an image without /OPT:REF; a case without an image of its own uses the image of the longest stem that its name
-// begins with (wp64: fx_keep_9 is planned against fx.exe). The compiland is `<case>.old.obj`, as the tests name it, except
+// begins with (wp64: fx_keep_9 is planned against fx.exe). The compiland is `<case>.old.obj`, as the tests name it, or that of the
+// borrowed image when its PDB has no such module (wp72: many edits of the one types.old.obj), except
 // where kCompilandOverrides (the unit tests' own choices) names another image or compiland; the flags set PlanInput::prove_inlined_owners (the
 // pipeline always does); the label is "<set>/<case>[@<image>]". The output directory's *.bin files are replaced.
 //
@@ -142,12 +143,14 @@ int main(int argc, char** argv) {
             if (over != nullptr && *over->image != 0) {
                 mine = {over->image};
             }
+            std::string borrowed;
             if (mine.empty()) {
                 std::string best;
                 for (const std::string& stem : images) {
                     if (stem.find('.') == std::string::npos && c.rfind(stem + "_", 0) == 0 && stem.size() > best.size()) best = stem;
                 }
                 if (!best.empty()) mine.push_back(best);
+                borrowed = best;
             }
             std::vector<std::uint8_t> obj;
             if (mine.empty() || !read_all(set / (c + ".patch.obj"), &obj)) {
@@ -155,7 +158,7 @@ int main(int argc, char** argv) {
                 ++missing;
                 continue;
             }
-            const std::string compiland = over != nullptr && *over->compiland != 0 ? std::string(over->compiland) : c + ".old.obj";
+            std::string compiland = over != nullptr && *over->compiland != 0 ? std::string(over->compiland) : c + ".old.obj";
             for (const std::string& stem : mine) {
                 std::vector<std::uint8_t> pdb;
                 std::vector<std::uint8_t> exe;
@@ -163,7 +166,11 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "gen_bind_seeds: cannot read %s/%s.pdb or .exe\n", set_name.c_str(), stem.c_str());
                     return 2;
                 }
-                if (!has_module(cml::fuzz::bind::module_object_names(pdb.data(), pdb.size()), compiland)) {
+                const std::vector<std::string> modules = cml::fuzz::bind::module_object_names(pdb.data(), pdb.size());
+                if (over == nullptr && stem == borrowed && !has_module(modules, compiland)) {
+                    compiland = stem + ".old.obj";
+                }
+                if (!has_module(modules, compiland)) {
                     std::fprintf(stderr, "gen_bind_seeds: %s/%s.pdb has no compiland '%s' (the case %s could never plan; add the unit test's "
                                          "compiland to kCompilandOverrides)\n",
                                  set_name.c_str(), stem.c_str(), compiland.c_str(), c.c_str());

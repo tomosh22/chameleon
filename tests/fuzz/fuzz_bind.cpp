@@ -75,6 +75,7 @@
 #include "cml/core/bind_names.h"
 #include "cml/core/bind_plan.h"
 #include "cml/core/hook_narrowing.h"
+#include "cml/core/type_layouts.h"
 #include "cml/pdb/pdb.h"
 #include "cml/pe/pe.h"
 #include "cml/util/log.h"
@@ -885,6 +886,32 @@ Planned run_pipeline(const Inputs& in, bool* accepted) {
     return first;
 }
 
+// WP-72: the comparison of the object's types and variables with the PDB's, as the pipeline runs it after the plan; then the same again
+// with what it introduced remembered, as the next reload would see it: nothing may differ from itself.
+void check_layouts(const Inputs& in, const BindPlan& plan, Counters& c) {
+    TypeLayoutInput li;
+    li.object = in.object;
+    li.object_name = in.object_name;
+    li.module_pdb = in.pdb.get();
+    li.plan = &plan;
+    const TypeLayoutCheck first = check_type_layouts(li);
+    c.counts["layouts.compared"] += first.types + first.variables != 0 ? 1 : 0;
+    c.counts["layouts.refused"] += first.changes.empty() ? 0 : 1;
+    const TypeLayoutCheck again = check_type_layouts(li);
+    const auto text = [](const TypeLayoutCheck& k) {
+        std::string out = std::to_string(k.types) + "/" + std::to_string(k.variables);
+        for (const std::vector<Diag>* list : {&k.changes, &k.warnings}) {
+            for (const Diag& d : *list) out += "\n" + d.format();
+        }
+        return out;
+    };
+    if (text(first) != text(again)) {
+        violated(Violation::Determinism, "type-layouts", Subject{}, "the type comparison differs between two runs: " + text(first) + " | " + text(again));
+    }
+    li.patched.add(first.introduced);
+    fuzz::use(check_type_layouts(li).types);
+}
+
 void run_container(const std::uint8_t* data, const fuzz::bind::Layout& l) {
     Counters& c = counters();
     ++c.containers;
@@ -970,6 +997,7 @@ void run_container(const std::uint8_t* data, const fuzz::bind::Layout& l) {
     if (mode().verbose) {
         std::fprintf(stderr, "WP71-PLANNED %s\n", label.c_str());
     }
+    check_layouts(in, final_plan.plan, c);
     check_pairings(final_plan.plan, *in.pdb, accepted, "input='" + label + "' compiland='" + in.compiland + "'");
 }
 

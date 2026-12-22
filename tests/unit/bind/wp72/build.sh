@@ -1,7 +1,7 @@
 #!/bin/bash
 # WP-72: rebuilds the inputs of test_type_layouts.cpp from src/ (Linux, LLVM 18: clang-cl and lld-link).
-#   types.pdb, plain.pdb         the running program (its image is not needed)
-#   <source>.<edit>.patch.obj    the patch of one edit; `same` is no edit
+#   types.*, plain.*             the running program (.exe, .pdb); the image is for the fuzz seeds only
+#   <source>_<edit>.patch.obj    the patch of one edit; `same` is no edit
 # Usage: tests/unit/bind/wp72/build.sh <new, empty work dir> [clang-cl] [lld-link]
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -16,9 +16,9 @@ build() {  # source file, language switch, edits...
   shift 2
   "${CL[@]}" $lang "$src" "/Fo$name.old.obj"
   "${LLD:-lld-link}" /DEBUG /NODEFAULTLIB /ENTRY:start /SUBSYSTEM:console '/pdbsourcepath:C:\wp72' "/OUT:$name.exe" "/PDB:$name.pdb" "/PDBALTPATH:$name.pdb" "$name.old.obj"
-  cp "$name.pdb" "$HERE"/
+  cp "$name.exe" "$name.pdb" "$HERE"/
   for e in same "$@"; do
-    "${CL[@]}" $lang "/DEDIT_$e" "$src" "/Fo$HERE/$name.$e.patch.obj"
+    "${CL[@]}" $lang "/DEDIT_$e" "$src" "/Fo$HERE/${name}_$e.patch.obj"
   done
 }
 LLD=${3:-lld-link}
