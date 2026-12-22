@@ -198,7 +198,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 Record r = module.records[i];
                 if ((flags & 8) != 0) r.key = "D:\\other\\" + r.key;  // another spelling of the same file
                 if ((flags & 16) != 0 && i % 2 == 0) r.key += "_added";  // a hook the patch added
-                r.fn += 0x1000 * (p + 1);
+                r.fn = patch.base + (r.fn - kModuleBase);  // in the patch's own range: check_selection tells patches apart by it
                 patch.records.push_back(std::move(r));
             }
         }
