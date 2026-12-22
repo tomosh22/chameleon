@@ -235,13 +235,13 @@ add_test(NAME fuzz.replay.exit_code_check
          COMMAND ${CMAKE_COMMAND} "-DEXE=${CMAKE_COMMAND}" "-DARGS=-P|${CMAKE_CURRENT_SOURCE_DIR}/replay_exit_check.cmake" -DTARGET=check
                  -P "${CMAKE_CURRENT_SOURCE_DIR}/run_replay.cmake")
 set_tests_properties(fuzz.replay.exit_code_check PROPERTIES TIMEOUT 60
-    PASS_REGULAR_EXPRESSION "run_replay.cmake: [^\n]* exited with '1' \\(expected 0\\)")
+    PASS_REGULAR_EXPRESSION "run_replay.cmake:.*exited[ \r\n]+with[ \r\n]+'1'[ \r\n]+\\(expected[ \r\n]+0\\)")  # CMake wraps the message
 # ... and one that exits with code 0 without the pass line must fail it as well.
 add_test(NAME fuzz.replay.pass_line_check
          COMMAND ${CMAKE_COMMAND} "-DEXE=${CMAKE_COMMAND}" "-DARGS=-P|${CMAKE_CURRENT_SOURCE_DIR}/replay_pass_line_check.cmake" -DTARGET=check
                  -P "${CMAKE_CURRENT_SOURCE_DIR}/run_replay.cmake")
 set_tests_properties(fuzz.replay.pass_line_check PROPERTIES TIMEOUT 60
-    PASS_REGULAR_EXPRESSION "run_replay.cmake: [^\n]* did not print 'WP71-EXPECT target=check")  # CMake wraps the message
+    PASS_REGULAR_EXPRESSION "run_replay.cmake:.*did[ \r\n]+not[ \r\n]+print[ \r\n]+'WP71-EXPECT[ \r\n]+target=check")  # CMake wraps the message
 
 # WP-38: the length decoder's sources come from agent/src; with CML_ZYDIS_DIR the target also asks the reference.
 target_include_directories(cml_fuzz_lde PRIVATE "${PROJECT_SOURCE_DIR}/agent/src")

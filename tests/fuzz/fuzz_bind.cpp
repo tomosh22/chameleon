@@ -47,7 +47,7 @@
 // When the process ends normally it prints:
 //   WP71-BIND inputs=N containers=N opened=N planned=N pairs=N scope_checked=N scope_proven=N scope_no_record=N aliases=N
 //             shared_address=N violations_pairing=N violations_scope=N violations_determinism=N known=N
-//   WP71-KNOWN <item> key=<key> invariant=<kind> shape=<shape> patch=<static> matched=N   (one per bind_known_findings.h entry)
+//   WP71-KNOWN <item> key=<key> invariant=<kind> shape=<shape> patch=<static> matched=N   (one per bind_known_findings.h entry; N = distinct inputs)
 //   WP71-COUNT target=bind <key>=N    (inputs, planned, inputs.<set>, planned.<set> by the containers' labels, known.<key> per
 //                                      entry, violations, and the statistics above)
 //   WP71-EXPECT target=bind result=pass|fail   (with CML_FUZZ_EXPECT, see fuzz_expect.h)
@@ -116,6 +116,7 @@ struct Counters {
     unsigned long long violations[3] = {0, 0, 0};  // not known (pairing, scope, determinism)
     unsigned long long known = 0;
     unsigned long long matched[std::size(fuzz::bind::kKnownFindings)] = {};
+    std::set<std::uint64_t> matched_inputs[std::size(fuzz::bind::kKnownFindings)];  // hashes of the inputs counted in `matched`
     std::map<std::string, unsigned long long> counts;  // fuzz_expect.h: inputs.<set>, planned.<set>
     ~Counters() {
         std::fprintf(stderr,
@@ -237,6 +238,10 @@ void violated(Violation kind, const char* shape, const Subject& subject, const s
     for (std::size_t i = 0; i < std::size(fuzz::bind::kKnownFindings); ++i) {
         const fuzz::bind::KnownFinding& k = fuzz::bind::kKnownFindings[i];
         if (known_matches(k, kind, shape, subject)) {
+            // libFuzzer runs some inputs more than once (also under -runs=0): an entry counts the inputs that match it, not the runs.
+            if (!c.matched_inputs[i].insert(fnv1a(g_input, g_input_size)).second) {
+                return;
+            }
             ++c.known;
             if (c.matched[i]++ < 4) {
                 std::fprintf(stderr, "WP71-INVARIANT %s shape=%s %s known=%s\n", to_string(kind), shape, what.c_str(), k.item);
